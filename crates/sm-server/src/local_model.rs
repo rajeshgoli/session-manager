@@ -1271,12 +1271,20 @@ impl ModelHost {
                 ModelReloadBlock::None => "",
             })
         });
-        Ok(serde_json::json!({"state":state,"model_text":model_text,
+        // The Queue page's Load button re-sends the last model sm knew (sm#2692),
+        // with its saved reservation: a model without a measured peak needs it.
+        let load_request = model.as_ref().map(|m| {
+            serde_json::json!({"key":m.key,"seats":m.seats,"context":m.context,
+                "reservation":m.reservation_bytes as f64 / GB as f64})
+        });
+        Ok(
+            serde_json::json!({"state":state,"model_text":model_text,"load_request":load_request,
             "seats_used":agents.len(),"seats_total":seats,"agents":names,
             "seats_text":format!("{} of {}{}", agents.len(), seats, if names.is_empty() { String::new() } else { format!(": {}", names.join(", ")) }),
             "available_bytes":available,"yield_line_bytes":self.yield_line(),"memory_text":memory_text,
             "reload_required_bytes":required,"reload_hold_seconds":self.config.reload_hold,
-            "reload_held_seconds":held,"perf_blocked":perf_blocked,"reload_text":reload_text}))
+            "reload_held_seconds":held,"perf_blocked":perf_blocked,"reload_text":reload_text}),
+        )
     }
 }
 pub(crate) fn queue_card_with_queue_conn(
