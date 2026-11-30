@@ -115,17 +115,18 @@
 <p><b>Terms.</b> A <i>review doc</i> is a published doc with a pull request (PR), the kind Rajesh reviews with comments. Its page shows a PR badge ("#2667 · open"), and its <i>state</i> (open, merged or closed) decides the comment bar's wording ("PR merged — commenting opens a new PR"). The <i>PR cache</i> is sm's in-memory copy of each PR's state, kept for 30 seconds (<code>DOC_PR_CACHE_TTL</code>, <code>crates/sm-server/src/http/docs.rs:1332</code>). The <i>head check</i> is the request the page makes on load and then once a minute for the doc's latest revision and PR state (<code>pollHead</code>, <code>crates/sm-server/src/http/doc_client.js:1153</code>). A <i>switch</i> is an on/off setting sm reads live; off means exactly today's behaviour.</p>
 
 <h3>Evidence</h3>
-<p>Owner opens of review docs, web and Android, from the activity log (the server's handler time):</p>
+<p>Owner opens of review docs, web and Android, by doc id or by readable address, from the activity log (the server's handler time):</p>
 <table>
-<thead><tr><th>Period</th><th>Opens</th><th>Mean</th><th>1 s or more</th></tr></thead>
+<thead><tr><th>Period</th><th>Opens</th><th>Mean</th><th>Under 60 ms</th><th>Mean of the rest</th><th>1 s or more</th></tr></thead>
 <tbody>
-<tr><td>Nov 16 – 22</td><td>39</td><td>0.65 s</td><td>10</td></tr>
-<tr><td>Nov 23 – 29</td><td>65</td><td>0.40 s</td><td>8</td></tr>
+<tr><td>Nov 16 – 22</td><td>80</td><td>0.47 s</td><td>22</td><td>0.64 s</td><td>10</td></tr>
+<tr><td>Nov 23 – 29</td><td>135</td><td>0.41 s</td><td>44</td><td>0.60 s</td><td>12</td></tr>
 </tbody>
 </table>
+<p>The log records three requests as a doc open: the drawn page, a quick details request (<code>?format=json</code>), and files beside the doc. Only the drawn page asks GitHub. The other two take under 60 ms, and the change leaves them alone. They make up about 30% of the rows, so they dilute the measured gain without biasing it.</p>
 <p>I timed the slowest review docs on a throwaway copy of the server, with live data and real GitHub. Each doc's first open took 0.39–0.46 s, and repeats within 30 seconds took 0.01–0.04 s. After a 35-second pause the same doc took 0.43 s again. The difference is the GitHub PR lookup, which runs whenever the 30-second cache is empty. Rajesh's opens of the same doc in Oct 26 – Nov 22 were never less than a minute apart (210 repeat opens), so in practice every open pays for the lookup. The page is drawn only after it returns (<code>view_doc_response</code>, <code>docs.rs:1521</code>).</p>
 
-<p>Size, honestly: half a second per open, on the screen where Rajesh does his reviews, about 50 times a week. It is small but certain, and it costs about 2 Codex points that would otherwise expire.</p>
+<p>Size, honestly: half a second per open, on the screen where Rajesh does his reviews, about 70 times a week. It is small but certain, and it costs about 2 Codex points that would otherwise expire.</p>
 
 <h3>The change</h3>
 <p>With the switch on, the doc page uses the cached PR state whatever its age, and asks GitHub only when nothing is cached: the first open of a doc after a server restart, or a doc no request has looked up yet. The head check is unchanged. It already runs the moment the page loads, makes its own lookup once the cache is 30 seconds old, and updates the badge and comment bar from what it gets. Every other lookup is unchanged too, including the fresh one before a review is submitted and the one that matches a "view the PR head" link. Nothing on screen changes except timing. In the rare case that a PR merged since its last lookup, the badge reads "open" for about half a second and then flips to "merged". Submitting a review always re-reads GitHub first, so a stale badge cannot misroute a comment. There is no new screen, so there is nothing to mock.</p>
@@ -134,9 +135,9 @@
 <table>
 <tbody>
 <tr><td>Path</td><td><b>Switch, ships alone.</b> Key <code>autopm.doc-open-cached-pr</code>. Off is today's code path. No rows rewritten, no messages, no text agents rely on.</td></tr>
-<tr><td>Metric</td><td>Mean milliseconds per owner open of a review doc, from the activity log. Lower is better; the bar is 25% lower in both weeks. Baseline 489 ms (Nov 16–29, 104 opens). I predict about 0.1 s, 70–80% lower.</td></tr>
+<tr><td>Metric</td><td>Mean milliseconds per owner open of a review doc, from the activity log. Lower is better; the bar is 25% lower in both weeks. Baseline 430 ms (Nov 16–29, 215 opens). I predict about 0.15 s, about 65% lower, because a third of the rows are already fast and do not change.</td></tr>
 <tr><td>Guards</td><td>(1) Owner opens of review docs that fail with a server error, per day: baseline 0. (2) Bug reports about docs that mention PRs, merging, read-only or comments, per day: baseline 0 since Oct 14. Plus the built-in ones: any 👎, or Rajesh switching it off.</td></tr>
-<tr><td>Window</td><td>14 days, measured by sm from the committed queries. About 50 opens a week clears the 10-open floor per week.</td></tr>
+<tr><td>Window</td><td>14 days, measured by sm from the committed queries. About 100 opens a week clears the 10-open floor per week.</td></tr>
 <tr><td>Timeline</td><td>Plan review now; build ticket on merge; deploy dark, switch on the same day; measure 14 days after go-live.</td></tr>
 <tr><td>Lasting side effects</td><td>None. The cache is in memory and empties on restart.</td></tr>
 <tr><td>Cost</td><td>One build ticket, Mid tier, Codex <code>gpt-6-sol</code> medium: 2 Codex points. No Claude build points.</td></tr>
@@ -165,7 +166,7 @@
 
 <h3>C. Measurement</h3>
 <p>The query files carry no comments: the runner requires the text to begin with <code>SELECT</code> or <code>WITH</code>.</p>
-<p><b>C.1 Metric</b> <code>docs/autopm/metrics/x-2026w49-doc-open-cached-pr.sql</code>: one row per owner <code>doc.open</code> (web or Android, status 200) whose target is a doc with a PR, value = handler milliseconds. <code>{"query": "docs/autopm/metrics/x-2026w49-doc-open-cached-pr.sql", "stat": "mean", "direction": "lower", "min_change_pct": 25}</code>. On Nov 16–29 snapshots: n = 104, mean 489 ms. The join to <code>owner_docs</code> keeps only opens by doc id; readable-path opens (<code>repo/path</code> targets) do not join and are excluded.</p>
+<p><b>C.1 Metric</b> <code>docs/autopm/metrics/x-2026w49-doc-open-cached-pr.sql</code>: one row per owner <code>doc.open</code> (web or Android, status 200) whose target is a doc with a PR, value = handler milliseconds. A target matches when it is the doc's id (<code>/docs/{id}</code> and its subpaths), or when it is a readable address <code>repo-name/path</code> (<code>owner_events.rs:812</code>) whose path equals the doc's path and whose repo-name equals the doc's repo or its last segment. <code>{"query": "docs/autopm/metrics/x-2026w49-doc-open-cached-pr.sql", "stat": "mean", "direction": "lower", "min_change_pct": 25}</code>. On Nov 16–29 snapshots: n = 215, mean 430 ms; 66 rows under 60 ms. The log does not separate the drawn page from the details request (<code>?format=json</code>, <code>docs.rs:1228</code> and <code>docs.rs:2072</code>) or files beside the doc, which are all <code>doc.open</code>. Neither calls <code>view_doc_response</code>, so both are unchanged by A.1 and only dilute the change. With about 70% of rows drawn pages losing about 400 ms, the expected mean is about 150 ms, well past the 25% bar. The error guard uses the same target match.</p>
 <p><b>C.2 Guards.</b> <code>[{"query": "docs/autopm/metrics/x-2026w49-doc-open-cached-pr.guard-errors.sql", "stat": "per_day", "bad_direction": "higher", "max_worse_pct": 25}, {"query": "docs/autopm/metrics/x-2026w49-doc-open-cached-pr.guard-bugs.sql", "stat": "per_day", "bad_direction": "higher", "max_worse_pct": 25}]</code>. Both return 0 rows on Nov 16–29; the bug guard returns 0 rows since Oct 14. With a zero baseline, the measurement contract fails either guard at 2 or more rows per day in a half.</p>
 <p><b>C.3 Why mean.</b> The cost sits on almost every open, and the slow tail (one in six over 1 s) adds to it. The mean captures both.</p>
 
