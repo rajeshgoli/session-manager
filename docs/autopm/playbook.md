@@ -19,6 +19,8 @@ merge or drop the weakest entries. Keep these six sections.
   of 3+ quick switches are modest (83 in two weeks). (readout 2026-W47)
 
 ## What worked
+- Answering an owner retire before worktree cleanup: mean 2.83 s → 0.21 s and 0.24 s in the two halves
+  (13 and 21 retires), 1 undo, no bugs; kept 2026-11-30 for under 1 Codex point. (x-2026w47-retire-no-wait)
 
 ## What did not
 - Decision cards for stalled doc asks: 18 of 154 asks waited ≥4 h, 5 of them overnight; ask load barely moves
@@ -61,9 +63,13 @@ merge or drop the weakest entries. Keep these six sections.
   nav on 2026-11-02 (23–36 on other days). Exclude both from counts. (readout 2026-W47)
 - After `sm autopm start`, move the experiment `planned → building` yourself; sm moves only
   `building → dark`, on its timer. x-2026w47 sat in planned after its build deployed. (2026-11-16)
-- `doc.open` covers both the doc page and `GET /docs/{id}` details; each doc's first row averages 21 ms.
-  Separate them before using `doc.open` as a metric. (readout 2026-W48)
+- `doc.open` covers the page, `GET /docs/{id}` details, files beside a doc, and readable opens whose target is
+  `repo-name/path` (the apps' main route). Match both target forms to `owner_docs`. (plan #2688, 2026-11-30)
+- Time a slow route on a scratch server before concluding from pooled log means: W48 ruled out the GitHub PR
+  lookup from pooled rows; scratch timing showed it was ~0.4 s of every open. (readout 2026-W49)
+- `sm task-complete` cancels your pending `sm remind` reminders; set measurement reminders after it, or rely on
+  sm's own measurement wake. (2026-11-23)
 
 ## Open hypotheses
-1. Doc review opens are slow: about 0.6 s mean on by-id opens, one in eight over 1 s, Oct 26–Nov 22; docs
-   without a PR are slower (0.8 s), so not the PR lookup. Time each step first. (readout 2026-W48)
+1. Docs without a PR open slowly on the live server (~0.8 s mean, 26 opens Nov 16–29) but in under 0.05 s on a
+   scratch copy, apart from one uncached file. Cause unknown; time the live path next. (readout 2026-W49)
