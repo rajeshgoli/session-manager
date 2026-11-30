@@ -1271,10 +1271,12 @@ impl ModelHost {
                 ModelReloadBlock::None => "",
             })
         });
-        // The Queue page's Load button re-sends the last model sm knew (sm#2692).
-        let load_request = model
-            .as_ref()
-            .map(|m| serde_json::json!({"key":m.key,"seats":m.seats,"context":m.context}));
+        // The Queue page's Load button re-sends the last model sm knew (sm#2692),
+        // with its saved reservation: a model without a measured peak needs it.
+        let load_request = model.as_ref().map(|m| {
+            serde_json::json!({"key":m.key,"seats":m.seats,"context":m.context,
+                "reservation":m.reservation_bytes as f64 / GB as f64})
+        });
         Ok(
             serde_json::json!({"state":state,"model_text":model_text,"load_request":load_request,
             "seats_used":agents.len(),"seats_total":seats,"agents":names,

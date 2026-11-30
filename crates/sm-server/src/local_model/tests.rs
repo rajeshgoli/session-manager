@@ -746,7 +746,8 @@ fn queue_card_reports_free_full_draining_and_yielded_reload_hold() {
     let model = host.record().unwrap().unwrap();
     assert_eq!(
         card["load_request"],
-        serde_json::json!({"key":model.key,"seats":model.seats,"context":model.context})
+        serde_json::json!({"key":model.key,"seats":model.seats,"context":model.context,
+            "reservation":model.reservation_bytes as f64 / GB as f64})
     );
     assert!(card["memory_text"]
         .as_str()
