@@ -1339,6 +1339,16 @@ pub(super) fn doc_pull_request(
     pr_number: i64,
     fresh: bool,
 ) -> Result<DocPullRequest, String> {
+    doc_pull_request_with_cache(state, repo, pr_number, fresh, false)
+}
+
+fn doc_pull_request_with_cache(
+    state: &AppState,
+    repo: &str,
+    pr_number: i64,
+    fresh: bool,
+    accept_stale: bool,
+) -> Result<DocPullRequest, String> {
     let key = (repo.to_owned(), pr_number);
     if !fresh {
         if let Some((at, pr)) = state
@@ -1347,7 +1357,7 @@ pub(super) fn doc_pull_request(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&key)
         {
-            if at.elapsed() < DOC_PR_CACHE_TTL {
+            if accept_stale || at.elapsed() < DOC_PR_CACHE_TTL {
                 return Ok(pr.clone());
             }
         }
@@ -1365,13 +1375,16 @@ async fn doc_pull_request_async(
     state: &Arc<AppState>,
     doc: &OwnerDoc,
     fresh: bool,
+    accept_stale: bool,
 ) -> Option<Result<DocPullRequest, String>> {
     let pr_number = doc.pr_number?;
     let (state, repo) = (state.clone(), doc.repo.clone());
     Some(
-        tokio::task::spawn_blocking(move || doc_pull_request(&state, &repo, pr_number, fresh))
-            .await
-            .unwrap_or_else(|error| Err(format!("PR lookup task failed: {error}"))),
+        tokio::task::spawn_blocking(move || {
+            doc_pull_request_with_cache(&state, &repo, pr_number, fresh, accept_stale)
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("PR lookup task failed: {error}"))),
     )
 }
 
@@ -1511,6 +1524,17 @@ async fn view_doc_response(
     commit_sha: &str,
     browser: bool,
 ) -> Result<Response, ApiError> {
+    let accept_stale = crate::autopm::switches::is_on("autopm.doc-open-cached-pr");
+    view_doc_response_with_cache_mode(state, doc, commit_sha, browser, accept_stale).await
+}
+
+async fn view_doc_response_with_cache_mode(
+    state: &Arc<AppState>,
+    doc: &OwnerDoc,
+    commit_sha: &str,
+    browser: bool,
+    accept_stale: bool,
+) -> Result<Response, ApiError> {
     let bytes = load_doc_bytes_async(state, doc, commit_sha).await?;
     let store = owner_doc_store(state);
     if let Err(error) = store.record_view(&doc.id, &git_blob_sha(&bytes)) {
@@ -1518,7 +1542,7 @@ async fn view_doc_response(
     }
     let publishes = store.publishes(&doc.id)?;
     let latest_sha = publishes.last().map(|publish| publish.commit_sha.clone());
-    let pull_request = doc_pull_request_async(state, doc, false).await;
+    let pull_request = doc_pull_request_async(state, doc, false, accept_stale).await;
     let (pr_state, pr_url, can_comment) = match &pull_request {
         // Submitting finds or opens a PR for it (sm#1946).
         None => (Value::Null, Value::Null, true),
@@ -1884,7 +1908,7 @@ async fn doc_head_response(
         "review_submission": review::review_submission_json(state, &doc.id)?,
         "undelivered_review": review::undelivered_review_json(state, &doc.id)?,
     });
-    match doc_pull_request_async(state, doc, false).await {
+    match doc_pull_request_async(state, doc, false, false).await {
         None => {}
         Some(Err(error)) => {
             response["pr_state"] = json!("unknown");
@@ -2129,7 +2153,7 @@ async fn readable_pr_head(
         return Ok(None);
     };
     for doc in owner_doc_store(state).pr_docs_named(name, path)? {
-        if let Some(Ok(pr)) = doc_pull_request_async(state, &doc, false).await {
+        if let Some(Ok(pr)) = doc_pull_request_async(state, &doc, false, false).await {
             if is_full_commit_sha(&pr.head_sha) && pr.head_sha.starts_with(&version) {
                 return Ok(Some((doc, pr.head_sha)));
             }
@@ -2587,6 +2611,172 @@ pub(super) fn obligation_doc_entry(summary: &OwnerDocSummary, browser_base: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PrSource {
+        calls: AtomicUsize,
+        result: Mutex<Result<DocPullRequest, String>>,
+    }
+
+    impl OwnerDocSource for PrSource {
+        fn fetch_doc(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, DocFetchError> {
+            Ok(b"# Decision memo\n\nBuy.\n".to_vec())
+        }
+
+        fn fetch_doc_with_blob_sha(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(Vec<u8>, String), DocFetchError> {
+            let bytes = self.fetch_doc("", "", "")?;
+            let blob = git_blob_sha(&bytes);
+            Ok((bytes, blob))
+        }
+
+        fn pull_request(&self, _: &str, _: i64) -> Result<DocPullRequest, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.result.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn doc_pr_cache_modes_keep_head_and_submit_fresh() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-doc-pr-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = dir.join("sessions.json").display().to_string();
+        config.sm_send.db_path = dir.join("queue.db").display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        let open = DocPullRequest {
+            node_id: "PR_12".into(),
+            state: "open".into(),
+            head_sha: "a".repeat(40),
+            url: "https://github.com/acme/widgets/pull/12".into(),
+        };
+        let merged = DocPullRequest {
+            state: "merged".into(),
+            ..open.clone()
+        };
+        let source = Arc::new(PrSource {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Ok(merged.clone())),
+        });
+        let state = Arc::new(AppState::new(config).with_owner_doc_source(source.clone()));
+        let commit_sha = "a".repeat(40);
+        let doc = owner_doc_store(&state)
+            .publish(
+                PublishOwnerDoc {
+                    repo: "acme/widgets".into(),
+                    path: "specs/memo.md".into(),
+                    pr_number: Some(12),
+                    session_id: "agent001".into(),
+                    session_name: None,
+                    title: "Decision memo".into(),
+                    note: None,
+                    commit_sha: commit_sha.clone(),
+                    blob_sha: git_blob_sha(b"# Decision memo\n\nBuy.\n"),
+                    review_requested: false,
+                    checkout_root: None,
+                },
+                |_| true,
+            )
+            .unwrap()
+            .doc;
+        let key = ("acme/widgets".to_owned(), 12);
+        let stale = || (Instant::now() - Duration::from_secs(31), open.clone());
+
+        // Switch off: the normal 30-second rule refreshes a stale entry.
+        state
+            .owner_doc_pr_cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), stale());
+        let page = view_doc_response_with_cache_mode(&state, &doc, &commit_sha, false, false)
+            .await
+            .unwrap();
+        let html = axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&html).contains("\"prState\":\"merged\""));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+
+        // Switch on: drawing the page uses the stale state without GitHub.
+        state
+            .owner_doc_pr_cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), stale());
+        let page = view_doc_response_with_cache_mode(&state, &doc, &commit_sha, false, true)
+            .await
+            .unwrap();
+        let html = axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&html).contains("\"prState\":\"open\""));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+
+        // An empty cache still calls GitHub and saves the result.
+        state.owner_doc_pr_cache.lock().unwrap().clear();
+        let page = view_doc_response_with_cache_mode(&state, &doc, &commit_sha, false, true)
+            .await
+            .unwrap();
+        let html = axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&html).contains("\"prState\":\"merged\""));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state
+                .owner_doc_pr_cache
+                .lock()
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .1,
+            merged
+        );
+
+        // Errors are not cached, so the next page view retries.
+        state.owner_doc_pr_cache.lock().unwrap().clear();
+        *source.result.lock().unwrap() = Err("GitHub unavailable".into());
+        for expected in [3, 4] {
+            let page = view_doc_response_with_cache_mode(&state, &doc, &commit_sha, false, true)
+                .await
+                .unwrap();
+            let html = axum::body::to_bytes(page.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&html).contains("\"prState\":\"unknown\""));
+            assert_eq!(source.calls.load(Ordering::SeqCst), expected);
+            assert!(!state.owner_doc_pr_cache.lock().unwrap().contains_key(&key));
+        }
+
+        // The head check expires a stale entry; submit bypasses even a fresh one.
+        *source.result.lock().unwrap() = Ok(merged.clone());
+        state
+            .owner_doc_pr_cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), stale());
+        let head = doc_head_response(&state, &doc, None).await.unwrap();
+        let bytes = axum::body::to_bytes(head.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let head: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(head["pr_state"], "merged");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 5);
+        assert_eq!(doc_pull_request(&state, &key.0, 12, true), Ok(merged));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn contents_endpoint_encodes_path_segments() {
