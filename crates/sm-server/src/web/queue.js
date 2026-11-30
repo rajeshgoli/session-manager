@@ -76,9 +76,45 @@ function ReviewRow({ review, now }) {
   </div>`;
 }
 
+/**
+ * Load and Unload on the Local model card (sm#2692). Unload keeps the model
+ * off: sm reloads on its own only after a yield, never after an owner unload.
+ * A yielded model offers Load now, or Keep unloaded to cancel that reload.
+ */
+export function modelActions(card) {
+  switch (card?.state) {
+    case 'ready': return [{ kind: 'unload', label: 'Unload' }];
+    case 'yielded': return [{ kind: 'load', label: 'Load now' }, { kind: 'unload', label: 'Keep unloaded' }];
+    case 'loading': return [{ kind: 'busy', label: 'Loading…' }];
+    case 'draining': return [{ kind: 'busy', label: 'Unloading…' }];
+    default: return card?.load_request ? [{ kind: 'load', label: 'Load' }] : [];
+  }
+}
+
 export function LocalModelCard({ card }) {
+  const [asking, setAsking] = useState(false), [busy, setBusy] = useState(null);
   if (!card) return null;
-  return html`<section class="q-card"><h2>Local model</h2><dl class="q-details">
+  const run = async (kind) => {
+    setAsking(false); setBusy(kind);
+    try {
+      // Both calls hold until the model is ready or stopped: a cold load or a drain takes minutes.
+      if (kind === 'load') await api('/client/model/load', { method: 'POST', body: card.load_request });
+      else await api('/client/model/unload', { method: 'POST', body: {} });
+      toast(kind === 'load' ? 'Local model loaded.' : 'Local model unloaded. It stays off until you press Load.');
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      setBusy(null); bus.emit('queue-changed');
+    }
+  };
+  // Unloading a model with seated agents parks them until it loads again.
+  const press = (kind) => (kind === 'unload' && card.state === 'ready' && card.seats_used ? setAsking(true) : run(kind));
+  const buttons = busy ? [{ kind: 'busy', label: busy === 'load' ? 'Loading…' : 'Unloading…' }] : modelActions(card);
+  return html`<section class="q-card"><div class="q-heading"><h2>Local model</h2><span class="q-model-act">${buttons.map((b, i) => html`<button type="button" class=${`btn sm${i === 0 && b.kind !== 'busy' ? ' pri' : ''}`} disabled=${b.kind === 'busy'} onClick=${() => press(b.kind)}>${b.label}</button>`)}</span></div>
+    ${asking ? html`<div class="q-review-ask" role="group" aria-label="Unload the local model?"><span>Unloading parks ${card.seats_used === 1 ? 'the local agent' : `${card.seats_used} local agents`}; ${card.seats_used === 1 ? 'it resumes' : 'they resume'} when the model loads again.</span>
+      <button type="button" class="btn sm pri" onClick=${() => run('unload')}>Unload</button>
+      <button type="button" class="btn sm" onClick=${() => setAsking(false)}>Keep</button></div>` : null}
+    <dl class="q-details">
     <dt>Model</dt><dd>${card.model_text}</dd>
     <dt>Seats</dt><dd>${card.seats_text}</dd>
     <dt>Memory headroom</dt><dd>${card.memory_text}</dd>

@@ -743,6 +743,11 @@ fn queue_card_reports_free_full_draining_and_yielded_reload_hold() {
         .unwrap();
     assert_eq!(card["model_text"], "loaded (qwen3.8-flash-next)");
     assert_eq!(card["seats_text"], "0 of 1");
+    let model = host.record().unwrap().unwrap();
+    assert_eq!(
+        card["load_request"],
+        serde_json::json!({"key":model.key,"seats":model.seats,"context":model.context})
+    );
     assert!(card["memory_text"]
         .as_str()
         .unwrap()
