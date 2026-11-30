@@ -985,7 +985,10 @@
     var holdCheck = el('input', {type:'checkbox'});
     // A standing hold shows ticked; unticking it releases the hold with
     // the review (sm#2685).
-    holdCheck.checked = !!S.mergeHold;
+    // Only the hold shown here can be released: one placed after the form
+    // opened is left alone.
+    var shownHold = !!S.mergeHold;
+    holdCheck.checked = shownHold;
     var body = el('textarea', { placeholder: 'Overall comment (optional)' });
     if (attempt) { body.value = attempt.body; body.disabled = true; }
     var submit = el('button', { class: 'p', text: attempt ? 'Submit again' : S.reopenTarget && S.reopenTarget.kind === 'new_pr' ? 'Open PR from ' + S.reopenTarget.base + ' and submit' : S.reopenTarget && S.reopenTarget.kind === 'reopen' ? 'Reopen PR #' + S.reopenTarget.pr + ' and submit' : S.reopenTarget && S.reopenTarget.kind === 'attach' ? 'Submit to PR #' + S.reopenTarget.pr : 'Submit review', onclick: function () {
@@ -998,7 +1001,7 @@
           renderReview('The drafts changed on another device. Check them, then submit.');
           return;
         }
-        if (!S.attempt) S.attempt = { id: newId(), verdict: picked ? picked.value : 'comment', body: body.value, hold: holdCheck.checked, release_hold: !!S.mergeHold && !holdCheck.checked };
+        if (!S.attempt) S.attempt = { id: newId(), verdict: picked ? picked.value : 'comment', body: body.value, hold: holdCheck.checked, release_hold: shownHold && !holdCheck.checked };
         return api('POST', '/review', { submission_id: S.attempt.id, sha: CONFIG.sha, verdict: S.attempt.verdict, body: S.attempt.body, hold: !!S.attempt.hold, release_hold: !!S.attempt.release_hold })
           .then(function (res) {
             S.attempt = null;
