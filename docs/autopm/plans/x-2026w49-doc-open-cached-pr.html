@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open a review doc without waiting on GitHub</title>
+<!--
+  House format for owner-facing design documents.
+
+  Provenance: the stylesheet is lifted verbatim from
+  docs/working/359_sweep_and_toward_pivot.html, which the owner named as the best of the
+  lot and the standard for this repo. It lives here rather than there because docs/working
+  is deleted at arc close, and a standard that points at an ephemeral file stops existing.
+
+  Structure, per AGENTS.md section 1:
+    - The memo is the owner's entire decision surface, 6-9 printed pages. If a decision is
+      not in the memo, he will not make it.
+    - A FAQ *inside* the memo carries what changed between revisions. It counts against the
+      same page budget.
+    - Appendices are unlimited and must be exhaustive enough that an implementing agent
+      cannot come back with a blocking question.
+    - Present tense throughout. No tombstones. Define every term before using it.
+    - Charts inline wherever one beats a paragraph. Keep the file self-contained: embed
+      images as data URIs, no external stylesheets or scripts.
+    - The memo-dark-mode block at the end of this file adds a screen-only dark theme with
+      a fixed toggle (remembered per browser via localStorage). Keep it at the end of any
+      new memo; print always uses the light palette.
+    - Print stops at the appendix divider by default (memo-print-scope rule in the print
+      block): the memo is what the owner reads on paper. The on-screen "Print: memo only /
+      all" toggle sets <html data-print="all"> for the rare full print.
+-->
+<style>
+:root {
+    --ink:        #0b0b0b;
+    --ink-2:      #52514e;
+    --ink-3:      #8a8880;
+    --surface:    #fcfcfb;
+    --surface-2:  #f4f3f0;
+    --rule:       #e2e1dc;
+    --blue:       #2a78d6;   /* price / entries */
+    --orange:     #eb6834;   /* sweep rungs / attention */
+    --red:        #e34948;   /* stops, death levels */
+    --green:      #008300;   /* targets, recovery */
+    --violet:     #4a3aa7;   /* toward-pivot accents */
+  }
+  html { background: var(--surface); }
+  body {
+    margin: 0 auto; padding: 2.5rem 1.25rem 6rem;
+    max-width: 50rem;
+    color: var(--ink); background: var(--surface);
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: 1.02rem; line-height: 1.55;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  h1, h2, h3, h4, .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  h1 { font-size: 1.55rem; line-height: 1.25; margin: 0 0 .25rem; }
+  h2 { font-size: 1.22rem; margin: 2.4rem 0 .6rem; border-bottom: 2px solid var(--ink); padding-bottom: .25rem; }
+  h3 { font-size: 1.02rem; margin: 1.6rem 0 .4rem; }
+  h4 { font-size: .95rem; margin: 1.2rem 0 .3rem; }
+  p { margin: .55rem 0; }
+  .meta { color: var(--ink-2); font-size: .88rem; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; margin-bottom: 1.6rem; }
+  .meta b { color: var(--ink); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; background: var(--surface-2); padding: .05em .3em; border-radius: 3px; }
+  pre { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .7rem .9rem; overflow-x: auto; font-size: .82rem; line-height: 1.45; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: .8rem 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .86rem; }
+  th { text-align: left; border-bottom: 2px solid var(--ink); padding: .3rem .5rem; vertical-align: bottom; }
+  td { border-bottom: 1px solid var(--rule); padding: .3rem .5rem; vertical-align: top; }
+  tr:last-child td { border-bottom: 1px solid var(--ink-3); }
+  figure { margin: 1.4rem 0; }
+  figcaption { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .84rem; color: var(--ink-2); margin-top: .45rem; line-height: 1.45; }
+  svg, img { max-width: 100%; height: auto; display: block; }
+  .vocab { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem 1rem; font-size: .92rem; }
+  .vocab dt { font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; margin-top: .5rem; }
+  .vocab dd { margin: .1rem 0 0 0; }
+  .callout { border-left: 4px solid var(--blue); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .ruling { border-left: 4px solid var(--green); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .appendix-divider { margin: 3.5rem 0 2rem; border: none; border-top: 4px double var(--ink); }
+  .toc { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; column-count: 2; column-gap: 2rem; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .9rem 1.2rem; }
+  .toc a { color: var(--blue); text-decoration: none; }
+  .toc div { break-inside: avoid; margin: .18rem 0; }
+  a { color: var(--blue); }
+  @media print {
+    /* memo-print-scope: printing stops at the appendix divider. To print appendices too,
+       set <html data-print="all"> (the on-screen "Print: memo only / all" toggle does this). */
+    :root:not([data-print="all"]) .appendix-divider,
+    :root:not([data-print="all"]) .appendix-divider ~ * { display: none !important; }
+    body { font-size: 10.5pt; max-width: none; padding: 0; }
+    h2, h3, h4 { break-after: avoid; }
+    /* memo-print-breaks: `break-inside: avoid` is a trap on anything that can
+       grow past one page — a decision table, a long code block, a ruling. The
+       browser obeys by moving the element to a fresh page, blanking the rest of
+       the current one, and then splits it anyway because it still does not fit.
+       So prose and tables break in place, with orphans/widows holding at least
+       two lines either side of the break, and a table's <thead> repeating on
+       the continuation page. Put the header row in <thead> for that to work. */
+    table { break-inside: auto; }
+    thead { display: table-header-group; }
+    p, li, dd, td, th, pre, .callout, .ruling, .vocab { orphans: 2; widows: 2; }
+    /* Figures keep the avoid: half a diagram on each page is unreadable, and
+       moving a whole figure to its own page is right where a table's move is
+       wrong. A diagram taller than a page still needs capping, but the cap
+       depends on the figure's own layout, so it belongs in the document: give
+       that figure's diagram a print `max-height` a little under the page. */
+    figure { break-inside: avoid; }
+    .toc { column-count: 2; }
+    a { color: var(--ink); text-decoration: none; }
+  }
+</style>
+
+<h1>Auto PM plan — open a review doc without waiting on GitHub</h1>
+<p class="sans"><small>Author: Auto PM, Claude Opus 5.5 <code>ba0294dd</code> · Experiment <code>x-2026w49-doc-open-cached-pr</code> · Cycle #2687 · Goal #2170 · 2026-11-30</small></p>
+
+<h2>Memo</h2>
+<p><b>When Rajesh opens a doc that has a pull request, sm should draw the page from the pull-request state it already knows instead of asking GitHub first.</b> Today nearly every such open waits about 0.4 seconds on GitHub before anything appears. The page already asks for fresh state as soon as it loads, so a stale badge corrects itself within a second. The change ships behind a switch, so no yes is needed.</p>
+
+<p><b>Terms.</b> A <i>review doc</i> is a published doc with a pull request (PR), the kind Rajesh reviews with comments. Its page shows a PR badge ("#2667 · open"), and its <i>state</i> (open, merged or closed) decides the comment bar's wording ("PR merged — commenting opens a new PR"). The <i>PR cache</i> is sm's in-memory copy of each PR's state, kept for 30 seconds (<code>DOC_PR_CACHE_TTL</code>, <code>crates/sm-server/src/http/docs.rs:1332</code>). The <i>head check</i> is the request the page makes on load and then once a minute for the doc's latest revision and PR state (<code>pollHead</code>, <code>crates/sm-server/src/http/doc_client.js:1153</code>). A <i>switch</i> is an on/off setting sm reads live; off means exactly today's behaviour.</p>
+
+<h3>Evidence</h3>
+<p>Owner opens of review docs, web and Android, by doc id or by readable address, from the activity log (the server's handler time):</p>
+<table>
+<thead><tr><th>Period</th><th>Opens</th><th>Mean</th><th>Under 60 ms</th><th>Mean of the rest</th><th>1 s or more</th></tr></thead>
+<tbody>
+<tr><td>Nov 16 – 22</td><td>80</td><td>0.47 s</td><td>22</td><td>0.64 s</td><td>10</td></tr>
+<tr><td>Nov 23 – 29</td><td>135</td><td>0.41 s</td><td>44</td><td>0.60 s</td><td>12</td></tr>
+</tbody>
+</table>
+<p>The log records three requests as a doc open: the drawn page, a quick details request (<code>?format=json</code>), and files beside the doc. Only the drawn page asks GitHub. The other two take under 60 ms, and the change leaves them alone. They make up about 30% of the rows, so they dilute the measured gain without biasing it.</p>
+<p>I timed the slowest review docs on a throwaway copy of the server, with live data and real GitHub. Each doc's first open took 0.39–0.46 s, and repeats within 30 seconds took 0.01–0.04 s. After a 35-second pause the same doc took 0.43 s again. The difference is the GitHub PR lookup, which runs whenever the 30-second cache is empty. Rajesh's opens of the same doc in Oct 26 – Nov 22 were never less than a minute apart (210 repeat opens), so in practice every open pays for the lookup. The page is drawn only after it returns (<code>view_doc_response</code>, <code>docs.rs:1521</code>).</p>
+
+<p>Size, honestly: half a second per open, on the screen where Rajesh does his reviews, about 70 times a week. It is small but certain, and it costs about 2 Codex points that would otherwise expire.</p>
+
+<h3>The change</h3>
+<p>With the switch on, the doc page uses the cached PR state whatever its age, and asks GitHub only when nothing is cached: the first open of a doc after a server restart, or a doc no request has looked up yet. The head check is unchanged. It already runs the moment the page loads, makes its own lookup once the cache is 30 seconds old, and updates the badge and comment bar from what it gets. Every other lookup is unchanged too, including the fresh one before a review is submitted and the one that matches a "view the PR head" link. Nothing on screen changes except timing. In the rare case that a PR merged since its last lookup, the badge reads "open" for about half a second and then flips to "merged". Submitting a review always re-reads GitHub first, so a stale badge cannot misroute a comment. There is no new screen, so there is nothing to mock.</p>
+
+<h3>Path, test and timing</h3>
+<table>
+<tbody>
+<tr><td>Path</td><td><b>Switch, ships alone.</b> Key <code>autopm.doc-open-cached-pr</code>. Off is today's code path. No rows rewritten, no messages, no text agents rely on.</td></tr>
+<tr><td>Metric</td><td>Mean milliseconds per owner open of a review doc, from the activity log. Lower is better; the bar is 25% lower in both weeks. Baseline 430 ms (Nov 16–29, 215 opens). I predict about 0.15 s, about 65% lower, because a third of the rows are already fast and do not change.</td></tr>
+<tr><td>Guards</td><td>(1) Owner opens of review docs that fail with a server error, per day: baseline 0. (2) Bug reports about docs that mention PRs, merging, read-only or comments, per day: baseline 0 since Oct 14. Plus the built-in ones: any 👎, or Rajesh switching it off.</td></tr>
+<tr><td>Window</td><td>14 days, measured by sm from the committed queries. About 100 opens a week clears the 10-open floor per week.</td></tr>
+<tr><td>Timeline</td><td>Plan review now; build ticket on merge; deploy dark, switch on the same day; measure 14 days after go-live.</td></tr>
+<tr><td>Lasting side effects</td><td>None. The cache is in memory and empties on restart.</td></tr>
+<tr><td>Cost</td><td>One build ticket, Mid tier, Codex <code>gpt-6-sol</code> medium: 2 Codex points. No Claude build points.</td></tr>
+</tbody>
+</table>
+
+<hr class="appendix-divider">
+<h2>Appendices</h2>
+
+<h3>A. Behaviour</h3>
+<p><b>A.1 What changes.</b> Add a lookup mode to the PR cache that returns any cached entry regardless of age, and falls through to today's GitHub lookup (and cache insert) only when the key is absent. <code>view_doc_response</code> (<code>crates/sm-server/src/http/docs.rs</code>, the <code>doc_pull_request_async(state, doc, false)</code> call at line 1521) uses that mode when <code>switches::is_on("autopm.doc-open-cached-pr")</code>, read once per request. Errors are never cached, as today, so a lookup that failed is retried on the next open. No background refresh is added: the head check refreshes the cache.</p>
+<p><b>A.2 What does not change.</b> All other callers keep today's 30-second rule or fresh lookup: the doc head response (<code>docs.rs:1887</code>), the PR-head version match (<code>readable_pr_head</code>, <code>docs.rs:2132</code>), and the fresh lookups (<code>docs.rs:990</code>, <code>docs/review.rs:414</code>, <code>docs/review.rs:817</code>). Cache insertion and keys are unchanged. <code>doc_client.js</code> is unchanged.</p>
+<p><b>A.3 Off equals today.</b> With the switch off, <code>view_doc_response</code> calls the lookup exactly as on main: a cached entry is used only if younger than 30 seconds.</p>
+<p><b>A.4 Example.</b> Doc <code>6e54c57c</code> has PR #2667. At 10:00 the head check caches state "open". The PR merges at 10:20. Rajesh opens the doc at 10:30. Switch off: the server asks GitHub (0.4 s), then draws the page with "merged". Switch on: the page is drawn at once with "#2667 · open"; its head check, which starts on load, finds the cache 30 minutes old, asks GitHub, and the badge and comment bar switch to merged about 0.4 s later. If the doc was never looked up since the last restart, both cases ask GitHub first.</p>
+
+<h3>B. Tests</h3>
+<p>Through <code>scripts/test-rust-isolated.sh</code>, with the PR source stubbed to count calls and return a set state:</p>
+<ol>
+<li><b>Off equals today:</b> switch off; a cache entry 31 s old with state "open", source returns "merged": the view calls the source once and the page config has <code>prState: "merged"</code>.</li>
+<li><b>On, stale entry:</b> switch on; same setup: the view calls the source zero times and the config has <code>prState: "open"</code>.</li>
+<li><b>On, empty cache:</b> switch on, no entry: the view calls the source once, caches the result and renders it.</li>
+<li><b>On, error not cached:</b> switch on, no entry, source fails: the view renders <code>prState: "unknown"</code> as today; the next view calls the source again.</li>
+<li><b>Head unchanged:</b> switch on; a 31 s old entry: <code>GET /docs/{id}/head</code> calls the source once and returns the fresh state.</li>
+<li><b>Submit unchanged:</b> switch on; a stale "open" entry: the review submit path calls the source with <code>fresh</code> and acts on the returned state.</li>
+</ol>
+
+<h3>C. Measurement</h3>
+<p>The query files carry no comments: the runner requires the text to begin with <code>SELECT</code> or <code>WITH</code>.</p>
+<p><b>C.1 Metric</b> <code>docs/autopm/metrics/x-2026w49-doc-open-cached-pr.sql</code>: one row per owner <code>doc.open</code> (web or Android, status 200) whose target is a doc with a PR, value = handler milliseconds. A target matches when it is the doc's id (<code>/docs/{id}</code> and its subpaths), or when it is a readable address <code>repo-name/path</code> (<code>owner_events.rs:812</code>) whose path equals the doc's path and whose repo-name equals the doc's repo or its last segment. <code>{"query": "docs/autopm/metrics/x-2026w49-doc-open-cached-pr.sql", "stat": "mean", "direction": "lower", "min_change_pct": 25}</code>. On Nov 16–29 snapshots: n = 215, mean 430 ms; 66 rows under 60 ms. The log does not separate the drawn page from the details request (<code>?format=json</code>, <code>docs.rs:1228</code> and <code>docs.rs:2072</code>) or files beside the doc, which are all <code>doc.open</code>. Neither calls <code>view_doc_response</code>, so both are unchanged by A.1 and only dilute the change. With about 70% of rows drawn pages losing about 400 ms, the expected mean is about 150 ms, well past the 25% bar. The error guard uses the same target match.</p>
+<p><b>C.2 Guards.</b> <code>[{"query": "docs/autopm/metrics/x-2026w49-doc-open-cached-pr.guard-errors.sql", "stat": "per_day", "bad_direction": "higher", "max_worse_pct": 25}, {"query": "docs/autopm/metrics/x-2026w49-doc-open-cached-pr.guard-bugs.sql", "stat": "per_day", "bad_direction": "higher", "max_worse_pct": 25}]</code>. Both return 0 rows on Nov 16–29; the bug guard returns 0 rows since Oct 14. With a zero baseline, the measurement contract fails either guard at 2 or more rows per day in a half.</p>
+<p><b>C.3 Why mean.</b> The cost sits on almost every open, and the slow tail (one in six over 1 s) adds to it. The mean captures both.</p>
+
+<h3>D. Build ticket</h3>
+<p>One ticket, <code>Tier: Mid</code>, Codex <code>gpt-6-sol</code> medium, 2 points. Body: experiment id, switch key, A.1–A.3, the tests in B, metric path C.1. No visible change, so no screenshots. Usual workflow: worktree, PR with <code>Closes #N</code>, <code>sm request-review</code>, merge on a clean review, <code>scripts/restart-rust-server.sh</code>, cleanup. Do not turn the switch on.</p>
+
+<h3>E. FAQ</h3>
+<p><b>Why not lengthen the 30-second cache for everyone?</b> The head check uses it to notice a new PR head and show the "unpublished changes" banner. A longer cache would delay that banner on every page. Only the first draw can safely use old state, because the head check follows it at once.</p>
+<p><b>Why not refresh in the background?</b> The head check already does it within a second of the page loading. A second refresh would double the GitHub calls for no gain.</p>
+<p><b>Why not docs without a PR?</b> They never ask GitHub for PR state. On the throwaway server they opened in 0.01–0.05 s, apart from one whose file was not cached yet. Their slower live times (about 0.8 s, 26 opens) have another cause, which this change does not address.</p>
+
+<!-- memo-dark-mode: screen-only dark theme + toggle. Print always uses the light palette.
+     The block is self-contained and appended to every memo that uses the house tokens;
+     it only overrides custom properties, so the original stylesheet stays untouched. -->
+<style id="memo-dark-style">
+  :root[data-theme="dark"] {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+  }
+  @media screen and (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+    }
+  }
+  #memo-theme-toggle, #memo-print-toggle {
+    position: fixed; top: .8rem; right: .8rem; z-index: 10;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: .78rem; line-height: 1;
+    color: var(--ink-2); background: var(--surface-2);
+    border: 1px solid var(--rule); border-radius: 999px;
+    padding: .45em .9em; cursor: pointer;
+  }
+  #memo-print-toggle { right: 6.2rem; }
+  #memo-theme-toggle:hover, #memo-print-toggle:hover { color: var(--ink); border-color: var(--ink-3); }
+  @media print {
+    #memo-theme-toggle, #memo-print-toggle { display: none; }
+    :root[data-theme="dark"] {
+      --ink: #0b0b0b; --ink-2: #52514e; --ink-3: #8a8880; --ink2: #52514e;
+      --surface: #fcfcfb; --surface-2: #f4f3f0; --surface2: #f4f3f0;
+      --rule: #e2e1dc;
+      --blue: #2a78d6; --orange: #eb6834; --red: #e34948;
+      --green: #008300; --violet: #4a3aa7;
+    }
+  }
+</style>
+<script>
+(function () {
+  var root = document.documentElement;
+  var KEY = 'memo-theme';
+  var saved = null;
+  if (!window.frameElement) {
+    try { saved = localStorage.getItem(KEY); } catch (e) {}
+    if (saved === 'dark' || saved === 'light') root.setAttribute('data-theme', saved);
+  }
+  function isDark() {
+    return root.getAttribute('data-theme') === 'dark' ||
+      (!root.hasAttribute('data-theme') && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+  var btn = document.createElement('button');
+  btn.id = 'memo-theme-toggle';
+  btn.type = 'button';
+  function label() {
+    btn.textContent = isDark() ? '☀︎ Light' : '☾ Dark';
+  }
+  btn.onclick = function () {
+    var dark = isDark();
+    root.setAttribute('data-theme', dark ? 'light' : 'dark');
+    if (!window.frameElement) {
+      try { localStorage.setItem(KEY, dark ? 'light' : 'dark'); } catch (e) {}
+    }
+    label();
+  };
+  new MutationObserver(label).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', label);
+  label();
+  document.body.appendChild(btn);
+  var pbtn = document.createElement('button');
+  pbtn.id = 'memo-print-toggle';
+  pbtn.type = 'button';
+  function plabel() {
+    pbtn.textContent = root.getAttribute('data-print') === 'all' ? '⎙ Print: all' : '⎙ Print: memo only';
+  }
+  pbtn.onclick = function () {
+    if (root.getAttribute('data-print') === 'all') { root.removeAttribute('data-print'); } else { root.setAttribute('data-print', 'all'); }
+    plabel();
+  };
+  plabel();
+  document.body.appendChild(pbtn);
+})();
+</script>
