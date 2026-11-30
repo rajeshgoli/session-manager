@@ -193,6 +193,9 @@ pub(super) fn assigned_review_recipient(state: &AppState, doc: &OwnerDoc) -> Opt
 pub(super) struct SubmitReviewRequest {
     #[serde(default)]
     hold: bool,
+    /// The owner unticked the hold box while a hold stood (sm#2685).
+    #[serde(default)]
+    release_hold: bool,
     submission_id: String,
     sha: String,
     verdict: String,
@@ -389,6 +392,7 @@ pub(super) async fn submit_owner_doc_review(
         verdict,
         body.as_deref(),
         payload.hold,
+        payload.release_hold && !payload.hold,
         now_ms(),
     )?;
     state.owner_doc_review_wake.notify_one();
@@ -453,6 +457,30 @@ async fn start_queued(state: &Arc<AppState>, review: OwnerDocReview) -> Result<(
             true,
         )
         .await?;
+    } else if let Some((pr_number, _)) = pr.as_ref().filter(|_| review.schedule.release_hold) {
+        // Released before the review posts, so its wake carries no hold
+        // line. A retry, or a release from another control, finds none.
+        match super::super::merge_holds::change(
+            state.clone(),
+            super::super::merge_holds::HoldRequest {
+                repo: doc.repo.clone(),
+                pr: *pr_number,
+                reason: None,
+                requester_session_id: None,
+            },
+            true,
+            false,
+        )
+        .await
+        {
+            Err(ApiError::Status {
+                status: StatusCode::NOT_FOUND,
+                ..
+            }) => {}
+            other => {
+                other?;
+            }
+        }
     }
     let bytes = load_doc_bytes_async(state, &doc, &review.commit_sha).await?;
     let review = store.start_review(&review.id, &git_blob_sha(&bytes), target.as_ref())?;

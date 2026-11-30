@@ -120,7 +120,7 @@ fn event(
 impl MergeHold {
     pub fn placed_message(&self) -> String {
         let mut s = format!(
-            "[sm hold] Merge hold on PR #{} ({}) requested by {}: do not merge until released.",
+            "[sm hold] Merge hold on PR #{} ({}) requested by {}: do not merge until released. `sm merge-hold` lists holds.",
             self.pr,
             repo_name(&self.repo),
             self.placed_by_name
