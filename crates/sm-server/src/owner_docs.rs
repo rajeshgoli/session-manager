@@ -201,6 +201,8 @@ pub struct OwnerDocReview {
 pub struct ReviewSchedule {
     /// The merge hold the owner asked for with the review.
     pub hold: bool,
+    /// The owner unticked a standing hold: the review releases it (sm#2685).
+    pub release_hold: bool,
     /// Transient failures since the row was last queued.
     pub attempts: i64,
     /// Epoch milliseconds before which the worker leaves the row alone.
@@ -612,6 +614,11 @@ pub fn init_owner_docs_schema(conn: &Connection) -> Result<()> {
         ("owner_doc_reviews", "target_tip", "TEXT"),
         ("owner_doc_reviews", "target_pr", "INTEGER"),
         ("owner_doc_reviews", "hold", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "owner_doc_reviews",
+            "release_hold",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
         ("owner_doc_reviews", "error", "TEXT"),
         ("owner_doc_reviews", "queued_at", "TEXT"),
         ("owner_doc_reviews", "queued_ms", "INTEGER"),
@@ -1642,6 +1649,7 @@ impl OwnerDocStore {
         verdict: OwnerDocVerdict,
         body: Option<&str>,
         hold: bool,
+        release_hold: bool,
         now_ms: i64,
     ) -> Result<(OwnerDocReview, bool)> {
         let conn = self.open_write()?;
@@ -1650,8 +1658,8 @@ impl OwnerDocStore {
             "INSERT OR IGNORE INTO owner_doc_reviews
              (id, status, pending_review_node_id, doc_id, commit_sha, blob_sha, verdict, body,
               line_comment_count, file_comment_count, github_review_id, github_review_url,
-              submitted_at, delivered_to_session_id, hold, queued_at, queued_ms, attempts)
-             VALUES (?1, 'queued', NULL, ?2, ?3, '', ?4, ?5, 0, 0, NULL, NULL, ?6, NULL, ?7, ?6, ?8, 0)",
+              submitted_at, delivered_to_session_id, hold, queued_at, queued_ms, attempts, release_hold)
+             VALUES (?1, 'queued', NULL, ?2, ?3, '', ?4, ?5, 0, 0, NULL, NULL, ?6, NULL, ?7, ?6, ?8, 0, ?9)",
             params![
                 submission_id,
                 doc_id,
@@ -1661,6 +1669,7 @@ impl OwnerDocStore {
                 now,
                 hold as i64,
                 now_ms,
+                release_hold as i64,
             ],
         )? > 0;
         let review = get_review_conn(&conn, submission_id)?.context("review row vanished")?;
@@ -2046,7 +2055,7 @@ impl OwnerDocStore {
 const REVIEW_COLUMNS: &str = "id, status, pending_review_node_id, doc_id, commit_sha, blob_sha, \
      verdict, body, line_comment_count, file_comment_count, github_review_id, github_review_url, \
      submitted_at, delivered_to_session_id, posted_at, error, queued_at, hold, attempts, \
-     next_attempt_ms, queued_ms";
+     next_attempt_ms, queued_ms, release_hold";
 const DRAFT_COLUMNS: &str = "id, doc_id, commit_sha, line, quote, body, created_at, updated_at";
 
 fn review_from_row(row: &Row<'_>) -> rusqlite::Result<OwnerDocReview> {
@@ -2073,6 +2082,7 @@ fn review_from_row(row: &Row<'_>) -> rusqlite::Result<OwnerDocReview> {
             attempts: row.get(18)?,
             next_attempt_ms: row.get(19)?,
             queued_ms: row.get(20)?,
+            release_hold: row.get::<_, i64>(21)? != 0,
         },
     })
 }

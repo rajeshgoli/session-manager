@@ -23687,6 +23687,65 @@ async fn submit_review(app: &axum::Router, doc_id: &str, payload: Value) -> (Sta
     (status, posted)
 }
 
+/// One open PR whose draft flag a merge hold flips.
+#[derive(Default)]
+struct DraftFlag(std::sync::Mutex<bool>);
+impl sm_server::work_claims::merge_holds::MergeHoldSource for DraftFlag {
+    fn pull_request(
+        &self,
+        _: &str,
+        pr: i64,
+    ) -> Result<sm_server::work_claims::merge_holds::HoldPr, String> {
+        Ok(sm_server::work_claims::merge_holds::HoldPr {
+            node_id: pr.to_string(),
+            state: "open".into(),
+            is_draft: *self.0.lock().unwrap(),
+        })
+    }
+    fn set_draft(&self, _: &str, draft: bool) -> Result<(), String> {
+        *self.0.lock().unwrap() = draft;
+        Ok(())
+    }
+}
+
+/// Unticking the hold box on the review form releases a standing hold
+/// before the review posts, so the wake carries no "do not merge" (sm#2685).
+#[tokio::test]
+async fn owner_doc_review_with_hold_unticked_releases_the_hold() {
+    let c1 = "a".repeat(40);
+    let source = review_memo_source(&c1);
+    let drafts = Arc::new(DraftFlag::default());
+    let (state, dir) = owner_docs_state_with(source, |_| {});
+    let app = router(state.with_merge_hold_source(drafts.clone()));
+    let doc = publish_review_memo(&app, "specs/memo.html", &c1, "author01", true).await;
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let (status, held) = post_json(app.clone(), &format!("/docs/{id}/merge-hold"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{held}");
+    assert!(*drafts.0.lock().unwrap());
+    let (_, head) = get_json(app.clone(), &format!("/docs/{id}/head")).await;
+    assert!(head["merge_hold"].is_object(), "{head}");
+
+    let submit = json!({"submission_id": "sub-release1", "sha": c1, "verdict": "approve",
+                        "body": "You may merge.", "hold": false, "release_hold": true});
+    let (status, review) = submit_review(&app, &id, submit.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    assert_eq!(review["status"], "posted");
+    let (_, head) = get_json(app.clone(), &format!("/docs/{id}/head")).await;
+    assert!(head["merge_hold"].is_null(), "{head}");
+    assert!(
+        !*drafts.0.lock().unwrap(),
+        "the PR is ready for review again"
+    );
+    let wakes = queued_wakes(&dir, "[sm review] Rajesh's review");
+    assert_eq!(wakes.len(), 1);
+    assert!(!wakes[0].1.contains("[sm hold]"), "{}", wakes[0].1);
+
+    // A retry of the same submission finds the hold already gone.
+    let (status, again) = post_json(app.clone(), &format!("/docs/{id}/review"), submit).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A schedule that parks a row after its first transient failure, so a test
 /// can look at it mid-retry and then retry it with [`retry_review_now`].
 fn parked_review_retry() -> ReviewRetryPolicy {
@@ -25347,6 +25406,7 @@ async fn owner_doc_review_worker_finishes_rows_a_restart_left() {
             &c1,
             OwnerDocVerdict::Comment,
             None,
+            false,
             false,
             0,
         )
