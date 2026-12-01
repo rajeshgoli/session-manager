@@ -225,14 +225,8 @@ fn create_locked(
     if let Err(e) = ssh_transport::reconcile_locked(state, false) {
         eprintln!("shell SSH listener: {e:#}");
     }
-    let push_state = state.clone();
-    let notice = t.clone();
-    // Push delivery never delays creation or holds the lifecycle lock.
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = push_opened(&push_state, &notice) {
-            eprintln!("shell opened push: {e:#}");
-        }
-    });
+    // No push: the owner just opened it, so a phone alert tells them nothing
+    // (sm#2697). SSH logins over the tunnel still push.
     Ok((StatusCode::CREATED,Json(json!({"id":t.id,"tmux_session":t.tmux_session,"cwd":t.cwd,"tmux_socket_name":state.runtime().socket_name()}))).into_response())
 }
 
@@ -445,32 +439,6 @@ pub(super) async fn route(
             status: StatusCode::SERVICE_UNAVAILABLE,
             detail: "away_unavailable".into(),
         })?
-}
-
-fn push_opened(state: &AppState, t: &Terminal) -> anyhow::Result<()> {
-    let Some(sender) = &state.push_sender else {
-        return Ok(());
-    };
-    let store = follows::push_store(state);
-    let notice = crate::owner_push::Notification {
-        kind: "shell_opened".into(),
-        title: "Shell opened".into(),
-        body: format!(
-            "Shell opened · {} · from {}",
-            t.cwd,
-            t.created_by_device.as_deref().unwrap_or("CLI")
-        ),
-        reader_path: Some(format!("/terminal/{}", t.id)),
-    };
-    let data = notice.data(None);
-    for token in store.valid_tokens(&t.created_by_user)? {
-        if let Err(error) = sender.send(&token.token, &data) {
-            let invalid = matches!(error, crate::owner_push::PushError::InvalidToken(_))
-                .then_some(OffsetDateTime::now_utc());
-            store.record_token_error(&token, &error.to_string(), invalid)?;
-        }
-    }
-    Ok(())
 }
 
 fn retire_locked(state: &AppState, t: &Terminal, reason: &str) -> anyhow::Result<()> {

@@ -175,6 +175,30 @@ export function clientNavState(now = () => Date.now()) {
   };
 }
 export const clientNav = clientNavState();
+
+/** How often an active page tells sm the owner is here (sm#2697). */
+export const WEB_ACTIVE_EVERY_MS = 60000;
+/**
+ * Owner input on a visible page, sent at most once a minute to
+ * POST /client/web-active. While it keeps arriving, sm holds phone pushes:
+ * the owner is at the web already. `send` makes the request.
+ */
+export function webActivity(send, now = () => Date.now()) {
+  let last = -Infinity;
+  return (hidden) => {
+    if (hidden || now() - last < WEB_ACTIVE_EVERY_MS) return false;
+    last = now();
+    send();
+    return true;
+  };
+}
+if (typeof window !== 'undefined') {
+  const present = webActivity(() => {
+    fetch('/client/web-active', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'x-sm-bg': '1' } }).catch(() => {});
+  });
+  const here = () => present(document.hidden);
+  for (const kind of ['pointerdown', 'keydown', 'wheel', 'touchstart']) window.addEventListener(kind, here, { capture: true, passive: true });
+}
 if (typeof window !== 'undefined') {
   try {
     const entry = performance.getEntriesByType('navigation')[0];

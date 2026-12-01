@@ -409,6 +409,8 @@ a.term-ticket { text-decoration: none; color: inherit; }
 .term-you .pulse { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; animation: term-you-pulse 2.4s ease-out infinite; }
 .term-you.on .pulse { animation: none; }
 .term-you .age { font-weight: 500; opacity: .75; font-variant-numeric: tabular-nums; }
+.term-you .ttl { font-weight: 500; max-width: 18rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app.with-panel .term-you .ttl { display: none; }
 .term-you kbd { font: inherit; font-size: .8rem; font-weight: 500; padding: 3px 6px; border-radius: 9px; background: color-mix(in srgb, currentColor 12%, transparent); }
 .term-bar:not(.wide) .term-you { padding-right: 10px; }
 @keyframes term-you-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--magenta) 55%, transparent); } 70%, 100% { box-shadow: 0 0 0 6px transparent; } }
@@ -966,6 +968,13 @@ a.term-ticket:hover .tk, a.term-ticket:hover .ttl { text-decoration: underline; 
 .hidden-shell-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .hidden-shell-fact { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-3); font-size: .8rem; }
 .hidden-shell .btn { flex: none; }
+/* The terminal bar's Docs menu (sm#2697): every doc the agent published, newest first. */
+.pop.term-docs-pop { width: min(24rem, calc(100vw - 24px)); padding: 6px; gap: 2px; }
+.term-doc { display: flex; flex-direction: column; gap: 2px; padding: 7px 8px; border: 0; border-radius: 6px; background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.term-doc:hover { background: var(--panel-2); }
+.term-doc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.term-doc-fact { color: var(--ink-3); font-size: .8rem; }
+.term-doc-fact.review { color: var(--magenta); }
 .term-bar .shell-close-confirm { top: 44px; display: flex; flex-direction: column; align-items: stretch; text-align: left; gap: 8px; padding: 16px; width: min(21rem, calc(100vw - 24px)); max-width: min(21rem, calc(100vw - 24px)); box-shadow: var(--shadow); }
 .shell-close-confirm > span { font-size: .9rem; color: var(--ink-2); }
 .shell-close-confirm .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }

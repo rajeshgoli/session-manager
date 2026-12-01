@@ -18,7 +18,20 @@ const autopm = load(`${root}/autopm.js`);
 await autopm.link(link);
 await autopm.evaluate();
 const { liveSummary, changeMeta, skipPatch, budgetText } = autopm.namespace;
-const { clientNavState, screenFor, loadNav, FOREGROUND_MS } = modules.get(`${root}/ui.js`).namespace;
+const { clientNavState, screenFor, loadNav, FOREGROUND_MS, webActivity, WEB_ACTIVE_EVERY_MS } = modules.get(`${root}/ui.js`).namespace;
+
+test('owner input on a visible page reports web activity at most once a minute (sm#2697)', () => {
+  let now = 1000;
+  let sent = 0;
+  const present = webActivity(() => { sent += 1; }, () => now);
+  assert.equal(present(true), false, 'a hidden page is not the owner at the web');
+  assert.equal(present(false), true);
+  now += WEB_ACTIVE_EVERY_MS - 1;
+  assert.equal(present(false), false, 'within the minute: no second request');
+  now += 1;
+  assert.equal(present(false), true);
+  assert.equal(sent, 2);
+});
 
 test('owner requests carry the screen and how they began; later ones are background', () => {
   let now = 1000;

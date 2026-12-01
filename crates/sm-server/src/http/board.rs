@@ -404,6 +404,7 @@ async fn process_auto_starts(
                         record.model.as_deref().unwrap_or("default model"),
                         record.effort.as_deref().unwrap_or("default effort")
                     ),
+                    false,
                     now,
                 );
             }
@@ -437,6 +438,7 @@ async fn process_auto_starts(
                     state,
                     &key,
                     &format!("Could not start #{}: {message}", key.1),
+                    true,
                     now,
                 );
             }
@@ -470,7 +472,15 @@ fn authorization_current(
         == Some(record))
 }
 
-fn auto_start_notice(state: &AppState, key: &Key, message: &str, now: time::OffsetDateTime) {
+/// A start the owner turned on is news only on the Board; a failed start
+/// also goes to the phone (sm#2697).
+fn auto_start_notice(
+    state: &AppState,
+    key: &Key,
+    message: &str,
+    push: bool,
+    now: time::OffsetDateTime,
+) {
     let owner = follows::follow_owner_id(&state.config, None);
     let event_id = match board::record_event(
         &board_store(state),
@@ -498,7 +508,13 @@ fn auto_start_notice(state: &AppState, key: &Key, message: &str, now: time::Offs
         reader_path: "/board".to_owned(),
         blocking: false,
     };
-    if let Err(error) = follows::push_store(state).create_notice(&notice, now) {
+    let store = follows::push_store(state);
+    let created = if push {
+        store.create_notice(&notice, now)
+    } else {
+        store.create_board_only_notice(&notice, now)
+    };
+    if let Err(error) = created {
         eprintln!("auto-start notice failed: {error:#}");
     }
 }

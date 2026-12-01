@@ -89,6 +89,16 @@ pub(super) async fn answer_session_needs_you(
         "message" | "blocked" => {
             let _guard = state.owner_message_lock.lock().await;
             owner_answered(&state, &session_id, "manual")?;
+            // The card may show unanswered ordinary messages too (sm#2697):
+            // ✓ clears the ones it showed.
+            if kind == shown {
+                let store = owner_message_store(&state);
+                for id in facts["you"]["message_ids"].as_array().into_iter().flatten() {
+                    if let Some(id) = id.as_str() {
+                        store.mark_handled_via(id, "manual")?;
+                    }
+                }
+            }
         }
         "doc_review" => {
             if let Some(doc_id) = facts["you"]["doc_id"].as_str() {

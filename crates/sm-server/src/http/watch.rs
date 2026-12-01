@@ -181,6 +181,7 @@ pub(super) fn watch_state(state: &AppState, params: &WatchParams) -> Result<Valu
         .filter(|entry| entry.state == crate::owner_messages::OwnerMessageState::NeedsYou)
         .map(|entry| (entry.message.id.clone(), entry.message.clone()))
         .collect();
+    let outstanding = outstanding_messages(state, &inputs.messages);
     let colliding = colliding_sessions(state, &directory)?;
     let notes = crate::agent_notes::AgentNoteStore::new(expand_home(&state.config.sm_send.db_path))
         .all()?;
@@ -222,6 +223,7 @@ pub(super) fn watch_state(state: &AppState, params: &WatchParams) -> Result<Valu
     let config = &state.config;
     let fact_context = FactContext {
         messages: &messages,
+        outstanding: &outstanding,
         finished: &finished,
         notes: &notes,
         config,
@@ -492,8 +494,64 @@ fn ordinal(position: u64) -> String {
     format!("{position}{suffix}")
 }
 
+/// Each sender's messages to the owner that are still unanswered: new or
+/// read, not replied to or marked answered, and newer than the owner's last
+/// input typed to that agent, which answers them in practice (sm#2697).
+/// Blocking ones are already the agent's Needs-you asks.
+fn outstanding_messages(
+    state: &AppState,
+    messages: &[super::messages::ObligationMessage],
+) -> BTreeMap<String, Vec<crate::owner_messages::OwnerMessage>> {
+    use crate::owner_messages::OwnerMessageState;
+    let open: Vec<&crate::owner_messages::OwnerMessage> = messages
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                OwnerMessageState::New | OwnerMessageState::Read
+            )
+        })
+        .map(|entry| &entry.message)
+        .collect();
+    let Some(oldest) = open
+        .iter()
+        .filter_map(|message| crate::owner_push::parse_ts(&message.created_at))
+        .min()
+    else {
+        return BTreeMap::new();
+    };
+    let since_ms = (oldest.unix_timestamp_nanos() / 1_000_000) as i64;
+    let typed = super::owner_events::store(state)
+        .last_input_by_session(since_ms)
+        .unwrap_or_else(|error| {
+            eprintln!("owner input times for watch state failed: {error:#}");
+            BTreeMap::new()
+        });
+    let mut out: BTreeMap<String, Vec<crate::owner_messages::OwnerMessage>> = BTreeMap::new();
+    for message in open {
+        let created_ms = crate::owner_push::parse_ts(&message.created_at)
+            .map(|at| (at.unix_timestamp_nanos() / 1_000_000) as i64);
+        let answered = typed
+            .get(&message.sender_session_id)
+            .zip(created_ms)
+            .is_some_and(|(typed, created)| *typed >= created);
+        if !answered {
+            out.entry(message.sender_session_id.clone())
+                .or_default()
+                .push(message.clone());
+        }
+    }
+    for list in out.values_mut() {
+        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    }
+    out
+}
+
 struct FactContext<'a> {
     messages: &'a BTreeMap<String, crate::owner_messages::OwnerMessage>,
+    /// Each agent's unanswered ordinary messages to the owner, oldest first
+    /// (sm#2697).
+    outstanding: &'a BTreeMap<String, Vec<crate::owner_messages::OwnerMessage>>,
     /// Each session's newest Finished row (spec 1782 D2).
     finished: &'a BTreeMap<String, crate::turn_messages::FinishedRow>,
     /// Notes the owner pinned to agents (sm#1851).
@@ -534,6 +592,7 @@ fn agent_facts(
 ) -> (Value, Value) {
     let FactContext {
         messages,
+        outstanding,
         finished,
         notes,
         config,
@@ -766,6 +825,13 @@ fn agent_facts(
         .collect();
     let doc_review = doc_reviews.first().copied();
     let prompt = s(session, "activity_state") == "waiting_permission";
+    // Unanswered ordinary messages from a live agent stay on its card, read
+    // or not, until the owner replies, types to it, or marks them (sm#2697).
+    let unanswered: &[crate::owner_messages::OwnerMessage] = if stopped {
+        &[]
+    } else {
+        outstanding.get(s(session, "id")).map_or(&[], Vec::as_slice)
+    };
     let you = if !open_messages.is_empty() {
         let oldest = open_messages
             .iter()
@@ -781,19 +847,25 @@ fn agent_facts(
         let preview: String = shown.body_markdown.chars().take(120).collect();
         json!({"kind": if blocked.is_some() { "blocked" } else { "message" },
             "since": blocked.map_or(&oldest.created_at, |message| &message.created_at), "text": preview,
-            "more": open_messages.len() - 1 + doc_reviews.len() + usize::from(prompt),
+            "more": open_messages.len() - 1 + doc_reviews.len() + usize::from(prompt) + unanswered.len(),
             "message_ids": open_messages.iter().map(|message| &message.id).collect::<Vec<_>>(),
             "dismissible": true})
     } else if let Some(doc) = doc_review {
         // ✓ answers it with "No review needed", as Inbox Done does (sm#1851).
         json!({"kind": "doc_review", "since": doc["since"],
             "text": format!("Review: {}", s(doc, "label").trim_start_matches("Owner review · ")),
-            "more": doc_reviews.len() - 1 + usize::from(prompt), "message_ids": [],
+            "more": doc_reviews.len() - 1 + usize::from(prompt) + unanswered.len(), "message_ids": [],
             "doc_id": doc["id"], "dismissible": true})
     } else if prompt {
         json!({"kind": "prompt", "since": activity_since,
-            "text": "Allow prompt in its terminal", "more": 0,
+            "text": "Allow prompt in its terminal", "more": unanswered.len(),
             "message_ids": [], "dismissible": false})
+    } else if let Some(newest) = unanswered.last() {
+        let preview: String = newest.body_markdown.chars().take(120).collect();
+        json!({"kind": "message", "since": newest.created_at, "text": preview,
+            "more": unanswered.len() - 1,
+            "message_ids": unanswered.iter().map(|message| &message.id).collect::<Vec<_>>(),
+            "read": newest.first_viewed_at.is_some(), "dismissible": true})
     } else {
         Value::Null
     };
@@ -1346,6 +1418,7 @@ mod facts_tests {
         let config = AppConfig::default();
         let context = FactContext {
             messages: &BTreeMap::new(),
+            outstanding: &BTreeMap::new(),
             finished: &BTreeMap::new(),
             notes: &BTreeMap::new(),
             config: &config,
@@ -1375,6 +1448,7 @@ mod facts_tests {
         let config = AppConfig::default();
         let context = FactContext {
             messages: &BTreeMap::new(),
+            outstanding: &BTreeMap::new(),
             finished: &BTreeMap::new(),
             notes: &BTreeMap::new(),
             config: &config,
@@ -1420,6 +1494,7 @@ mod facts_tests {
         let finished = BTreeMap::new();
         let context = FactContext {
             messages: &messages,
+            outstanding: &BTreeMap::new(),
             finished: &finished,
             notes: &BTreeMap::new(),
             config: &config,
@@ -1529,6 +1604,7 @@ mod facts_tests {
         let (messages, finished, notes) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let context = FactContext {
             messages: &messages,
+            outstanding: &BTreeMap::new(),
             finished: &finished,
             notes: &notes,
             config: &config,
@@ -1621,6 +1697,7 @@ mod facts_tests {
         let finished = BTreeMap::new();
         let context = FactContext {
             messages: &messages,
+            outstanding: &BTreeMap::new(),
             finished: &finished,
             notes: &BTreeMap::new(),
             config: &config,
@@ -1654,6 +1731,67 @@ mod facts_tests {
         assert_eq!(attention["section"], "you");
     }
 
+    /// sm#2697: an ordinary message the owner opened but has not answered
+    /// stays on a live agent's card, after its doc review, until it stops.
+    #[test]
+    fn unanswered_message_stays_on_a_live_agent_after_doc_review() {
+        let now = OffsetDateTime::parse("2026-11-30T23:00:00Z", &Rfc3339).unwrap();
+        let message =
+            |id: &str, at: &str, viewed: Option<&str>| crate::owner_messages::OwnerMessage {
+                id: id.to_owned(),
+                human: "rajesh".to_owned(),
+                sender_session_id: "flea".to_owned(),
+                sender_session_name: "the-flea".to_owned(),
+                title: "Trial done".to_owned(),
+                body_markdown: format!("Body of {id}"),
+                blocking: false,
+                blocked: false,
+                created_at: at.to_owned(),
+                first_viewed_at: viewed.map(str::to_owned),
+                handled_at: None,
+                handled_via: None,
+            };
+        let outstanding = BTreeMap::from([(
+            "flea".to_owned(),
+            vec![
+                message("msg_00000001", "2026-11-30T22:00:00Z", None),
+                message(
+                    "msg_00000002",
+                    "2026-11-30T22:30:00Z",
+                    Some("2026-11-30T22:31:00Z"),
+                ),
+            ],
+        )]);
+        let config = AppConfig::default();
+        let context = FactContext {
+            messages: &BTreeMap::new(),
+            outstanding: &outstanding,
+            finished: &BTreeMap::new(),
+            notes: &BTreeMap::new(),
+            config: &config,
+            now,
+        };
+        let live = json!({"id": "flea", "status": "active", "activity_state": "idle"});
+        let (facts, _) = agent_facts(&live, &json!([]), &json!([]), &[], None, &context);
+        assert_eq!(facts["you"]["kind"], "message");
+        assert_eq!(facts["you"]["text"], "Body of msg_00000002");
+        assert_eq!(facts["you"]["read"], true);
+        assert_eq!(facts["you"]["more"], 1);
+        assert_eq!(
+            facts["you"]["message_ids"],
+            json!(["msg_00000001", "msg_00000002"])
+        );
+        assert_eq!(facts["you"]["dismissible"], true);
+        let review = json!([{"kind": "owner_review", "id": "doc1", "since": "2026-11-30T21:35:00Z",
+            "label": "Owner review · Memo"}]);
+        let (facts, _) = agent_facts(&live, &review, &json!([]), &[], None, &context);
+        assert_eq!(facts["you"]["kind"], "doc_review");
+        assert_eq!(facts["you"]["more"], 2);
+        let stopped = json!({"id": "flea", "status": "stopped", "activity_state": "idle"});
+        let (facts, _) = agent_facts(&stopped, &json!([]), &json!([]), &[], None, &context);
+        assert!(facts["you"].is_null());
+    }
+
     /// sm-1784 waits for a clean midnight window: idle 34m with a ticket,
     /// nothing running. Stalled, until the owner pins a note (sm#1851).
     #[test]
@@ -1668,6 +1806,7 @@ mod facts_tests {
         let facts_with = |notes: &BTreeMap<String, crate::agent_notes::AgentNote>| {
             let context = FactContext {
                 messages: &messages,
+                outstanding: &BTreeMap::new(),
                 finished: &finished,
                 notes,
                 config: &config,
@@ -1716,6 +1855,7 @@ mod facts_tests {
         let mut finished = BTreeMap::from([("far1855".to_owned(), row.clone())]);
         let context = FactContext {
             messages: &messages,
+            outstanding: &BTreeMap::new(),
             finished: &finished,
             notes: &BTreeMap::new(),
             config: &config,
@@ -1751,6 +1891,7 @@ mod facts_tests {
         finished.get_mut("far1855").unwrap().read_at = Some(row.completed_at.clone());
         let context = FactContext {
             messages: &messages,
+            outstanding: &BTreeMap::new(),
             finished: &finished,
             notes: &BTreeMap::new(),
             config: &config,
@@ -1766,6 +1907,7 @@ mod facts_tests {
         finished.get_mut("far1855").unwrap().text = None;
         let context = FactContext {
             messages: &messages,
+            outstanding: &BTreeMap::new(),
             finished: &finished,
             notes: &BTreeMap::new(),
             config: &config,

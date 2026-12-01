@@ -289,7 +289,9 @@ mod tests {
         // main at 9a327f4 had reached 528.3 KiB unbudgeted; review tiers by
         // model name (#2674) add under 0.1 KiB.
         // An agent's own review policy in its ⋯ menu (#2672) adds ~2 KiB.
-        const BUDGET: usize = 532 * 1024;
+        // main had since reached 532.2 KiB; web activity for the push hold,
+        // the named doc pill and the terminal bar's Docs menu (#2697) add ~3.3 KiB.
+        const BUDGET: usize = 536 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",
