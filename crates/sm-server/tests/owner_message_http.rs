@@ -85,6 +85,15 @@ fn fixture_with(
     sender: Option<Arc<RecordingSender>>,
     tweak: impl FnOnce(&mut AppConfig),
 ) -> Fixture {
+    fixture_with_live(sender, tweak, &[])
+}
+
+/// As `fixture_with`, plus more live sessions with no parent.
+fn fixture_with_live(
+    sender: Option<Arc<RecordingSender>>,
+    tweak: impl FnOnce(&mut AppConfig),
+    extra_live: &[&str],
+) -> Fixture {
     let dir = temp_dir();
     let state_file = dir.join("sessions.json");
     let session = |id: &str, parent: Option<&str>, completion: Option<&str>| {
@@ -101,17 +110,14 @@ fn fixture_with(
         }
         record
     };
-    fs::write(
-        &state_file,
-        json!({"sessions": [
-            session("eng00001", None, None),
-            session("child001", Some("eng00001"), Some("retired")),
-            session("orphan01", None, Some("retired")),
-            session("killed01", Some("orphan01"), Some("killed")),
-        ]})
-        .to_string(),
-    )
-    .unwrap();
+    let mut sessions = vec![
+        session("eng00001", None, None),
+        session("child001", Some("eng00001"), Some("retired")),
+        session("orphan01", None, Some("retired")),
+        session("killed01", Some("orphan01"), Some("killed")),
+    ];
+    sessions.extend(extra_live.iter().map(|id| session(id, None, None)));
+    fs::write(&state_file, json!({ "sessions": sessions }).to_string()).unwrap();
     let bridge = dir.join("email_send.yaml");
     fs::write(&bridge, BRIDGE).unwrap();
     let mut config = AppConfig {
@@ -1122,6 +1128,260 @@ async fn pinged_board_events_collect_in_one_board_row() {
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
     assert_eq!(row(&inbox(&f, "open").await, "board")["group"], "earlier");
+}
+
+// ---- Waiting list and history (sm#2700 C.1–C.5) ------------------------------
+
+async fn layout_two(f: &Fixture, query: &str) -> Value {
+    let (status, body) = request(
+        &f.app,
+        "GET",
+        &format!("/inbox?format=json&layout=2{query}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+fn set_time(f: &Fixture, db: &str, sql: &str, id: &str, minutes_ago: i64) {
+    let at = sm_server::owner_push::format_ts(
+        time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes_ago),
+    );
+    let changed = Connection::open(f.dir.join(db))
+        .unwrap()
+        .execute(sql, params![at, id])
+        .unwrap();
+    assert_eq!(changed, 1, "{sql} {id}");
+}
+
+/// The C.1 example: blk00001 ran `sm blocked` 25 min ago, ask00001 asked
+/// 12 min ago, one Board Ready ping from 40 min ago is unseen, doc00001
+/// asked for a review 2 h ago, and eng00001's ordinary message is read.
+async fn waiting_example() -> Fixture {
+    use sm_server::owner_push::{NewNotice, OwnerPushStore};
+    let f = fixture_with_live(None, |_| {}, &["blk00001", "ask00001", "doc00001"]);
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        "/owner/blocked",
+        Some(json!({"sender_session_id": "blk00001", "reason": "Which **venue**?"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let blocked = body["id"].as_str().unwrap().to_owned();
+    let ask = created_id(
+        &f,
+        "ask00001",
+        "# Retry three times or once?\nx",
+        json!({"blocking": true}),
+    )
+    .await;
+    let read = created_id(&f, "eng00001", "# Progress\nx", json!({})).await;
+    send(&f.app, "GET", "/inbox/thread/agent%3Aeng00001", None).await;
+    publish_doc(&f, "doc00001", "docs/guide.md", true);
+    OwnerPushStore::new(f.dir.join("owner_push.db"))
+        .create_notice(
+            &NewNotice::message(
+                "local_bypass",
+                "board",
+                "sm board",
+                "board:1:1",
+                "Ready",
+                false,
+            ),
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    Connection::open(f.dir.join("owner_push.db"))
+        .unwrap()
+        .execute(
+            "UPDATE owner_notices SET kind = 'board_ready', notified_via = 'push', \
+             title = 'Ready in lane 3', body = '#2838 can start', reader_path = '/board#lane-3' \
+             WHERE subject_id = 'board:1:1'",
+            [],
+        )
+        .unwrap();
+    let message_at = "UPDATE owner_messages SET created_at = ?1 WHERE id = ?2";
+    set_time(&f, "message_queue.db", message_at, &blocked, 25);
+    set_time(&f, "message_queue.db", message_at, &ask, 12);
+    set_time(&f, "message_queue.db", message_at, &read, 30);
+    set_time(
+        &f,
+        "message_queue.db",
+        "UPDATE owner_doc_publishes SET published_at = ?1 WHERE session_id = ?2",
+        "doc00001",
+        120,
+    );
+    set_time(
+        &f,
+        "owner_push.db",
+        "UPDATE owner_notices SET created_at = ?1 WHERE subject_id = ?2",
+        "board:1:1",
+        40,
+    );
+    f
+}
+
+#[tokio::test]
+async fn one_waiting_list_blocked_first_then_newest() {
+    let f = waiting_example().await;
+    let listing = layout_two(&f, "").await;
+    let waiting = listing["waiting"].as_array().unwrap();
+    let summary: Vec<(String, String, String, String)> = waiting
+        .iter()
+        .map(|item| {
+            let field = |key: &str| item[key].as_str().unwrap_or("").to_owned();
+            (field("who"), field("kind"), field("tone"), field("clear"))
+        })
+        .collect();
+    let line = |who: &str, kind: &str, tone: &str, clear: &str| {
+        (who.into(), kind.into(), tone.into(), clear.into())
+    };
+    assert_eq!(
+        summary,
+        vec![
+            line("blk00001-agent", "blocked", "red", "answered"),
+            line("ask00001-agent", "ask", "magenta", "answered"),
+            line("Board", "ready", "magenta", "none"),
+            line("doc00001-agent", "review", "magenta", "answered"),
+        ],
+        "{listing:#}"
+    );
+    assert_eq!(waiting[0]["what"], "Which venue?");
+    assert_eq!(waiting[0]["open"], "/inbox?open=work:agent:blk00001");
+    assert_eq!(waiting[0]["thread_key"], "agent:blk00001");
+    assert_eq!(waiting[0]["session_id"], "blk00001");
+    assert_eq!(waiting[2]["open"], "/board#lane-3");
+    assert_eq!(waiting[2]["what"], "Ready in lane 3 · #2838 can start");
+    assert!(waiting[2]["key"].as_str().unwrap().starts_with("board:"));
+
+    // History holds what is not waiting: eng00001's read message, with no
+    // dot. Waiting threads and the Board row are not repeated there.
+    let history = keys(&listing);
+    assert_eq!(history, vec!["agent:eng00001".to_owned()], "{listing:#}");
+    assert_eq!(row(&listing, "agent:eng00001")["unread"], false);
+    assert!(row(&listing, "agent:eng00001")["waiting_tone"].is_null());
+    assert!(listing["next_before"].is_null());
+
+    // The sidebar values keep today's meaning.
+    let old = inbox(&f, "open").await;
+    for key in ["needs_you_count", "blocked_count", "has_new"] {
+        assert_eq!(listing[key], old[key], "{key}");
+    }
+    assert_eq!(listing["blocked_count"], 1);
+    // The old shape is untouched without layout=2.
+    assert!(old.get("waiting").is_none());
+    assert!(old["rows"][0].get("unread").is_none());
+    assert_eq!(old["filter"], "open");
+}
+
+#[tokio::test]
+async fn search_and_docs_include_waiting_threads_with_their_tone() {
+    let f = waiting_example().await;
+    let docs = layout_two(&f, "&kind=doc").await;
+    assert!(docs.get("waiting").is_none(), "{docs:#}");
+    assert_eq!(keys(&docs), vec!["pr:acme/widgets#12".to_owned()]);
+    assert_eq!(row(&docs, "pr:acme/widgets#12")["waiting_tone"], "magenta");
+
+    for q in ["12", "%2312", "REVIEW%20requested"] {
+        let found = layout_two(&f, &format!("&q={q}")).await;
+        assert_eq!(keys(&found), vec!["pr:acme/widgets#12".to_owned()], "{q}");
+    }
+    let blocked = layout_two(&f, "&q=venue").await;
+    assert_eq!(keys(&blocked), vec!["agent:blk00001".to_owned()]);
+    assert_eq!(row(&blocked, "agent:blk00001")["waiting_tone"], "red");
+    assert!(keys(&layout_two(&f, "&q=nothing-matches").await).is_empty());
+
+    let (status, _) = request(&f.app, "GET", "/inbox?format=json&layout=2&kind=x", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = request(&f.app, "GET", "/inbox?format=json&layout=3", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn history_pages_back_with_a_cursor() {
+    let f = waiting_example().await;
+    // Every thread, waiting or not, newest first, one page at a time.
+    let mut seen = Vec::new();
+    let mut query = "&q=agent&limit=2".to_owned();
+    loop {
+        let page = layout_two(&f, &query).await;
+        let page_keys = keys(&page);
+        assert!(page_keys.len() <= 2, "{page:#}");
+        seen.extend(page_keys);
+        match page["next_before"].as_str() {
+            Some(cursor) => {
+                query = format!("&q=agent&limit=2&before={}", urlencoding(cursor));
+            }
+            None => break,
+        }
+    }
+    let all = keys(&layout_two(&f, "&q=agent&limit=200").await);
+    assert_eq!(seen, all);
+    assert_eq!(all.len(), 4, "{all:?}");
+}
+
+fn urlencoding(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_thread_names_the_item_that_waits() {
+    let f = waiting_example().await;
+    let listing = layout_two(&f, "").await;
+    let ask_id = {
+        let (_, thread) = request(
+            &f.app,
+            "GET",
+            "/inbox/thread/agent%3Aask00001?format=json",
+            None,
+        )
+        .await;
+        let id = thread["waiting_item_id"].as_str().unwrap().to_owned();
+        assert!(
+            thread["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == id.as_str() && item["needs_you"] == true),
+            "{thread:#}"
+        );
+        id
+    };
+    assert!(ask_id.starts_with("msg_"));
+    let (_, doc) = request(
+        &f.app,
+        "GET",
+        "/inbox/thread/pr%3Aacme%2Fwidgets%2312?format=json",
+        None,
+    )
+    .await;
+    let rev = doc["waiting_item_id"].as_str().unwrap();
+    assert!(rev.starts_with("rev-"), "{doc:#}");
+    assert!(doc["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["type"] == "doc_revision" && item["id"] == rev));
+    // A read ordinary message does not wait.
+    let (_, read) = request(
+        &f.app,
+        "GET",
+        "/inbox/thread/agent%3Aeng00001?format=json",
+        None,
+    )
+    .await;
+    assert!(read["waiting_item_id"].is_null(), "{read:#}");
+    assert!(listing["waiting"].as_array().unwrap().len() == 4);
 }
 
 #[tokio::test]

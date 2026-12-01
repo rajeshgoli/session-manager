@@ -22,7 +22,7 @@ fn pinged(state: &AppState) -> Result<Vec<crate::owner_push::Notice>, ApiError> 
         .collect())
 }
 
-fn line(notice: &crate::owner_push::Notice) -> String {
+pub(super) fn line(notice: &crate::owner_push::Notice) -> String {
     if notice.body.is_empty() || notice.body == notice.title {
         notice.title.clone()
     } else {
@@ -30,12 +30,12 @@ fn line(notice: &crate::owner_push::Notice) -> String {
     }
 }
 
-/// The Board row, or none when no board event pinged the owner this week.
-pub(super) fn board_row(state: &AppState) -> Result<Option<InboxRow>, ApiError> {
-    let notices = pinged(state)?;
-    let Some(newest) = notices.first() else {
-        return Ok(None);
-    };
+/// Pinged notices newer than both the owner's last look at the Board and
+/// their last read of the Board row, newest first.
+fn unread_among(
+    state: &AppState,
+    notices: &[crate::owner_push::Notice],
+) -> Result<Vec<crate::owner_push::Notice>, ApiError> {
     let owner = super::super::follows::follow_owner_id(&state.config, None);
     let board_seen = super::super::board::board_store(state)
         .seen(&owner)?
@@ -46,13 +46,29 @@ pub(super) fn board_row(state: &AppState) -> Result<Option<InboxRow>, ApiError> 
         .and_then(|marks| marks.last_read_at)
         .map(|at| norm(&at));
     let seen = board_seen.max(row_read);
-    let unread = notices
+    Ok(notices
         .iter()
         .filter(|notice| {
             seen.as_deref()
                 .is_none_or(|seen| norm(&notice.created_at).as_str() > seen)
         })
-        .count();
+        .cloned()
+        .collect())
+}
+
+/// The Board events still waiting on the owner (sm#2700 C.1): one waiting
+/// item each.
+pub(super) fn unread_pinged(state: &AppState) -> Result<Vec<crate::owner_push::Notice>, ApiError> {
+    unread_among(state, &pinged(state)?)
+}
+
+/// The Board row, or none when no board event pinged the owner this week.
+pub(super) fn board_row(state: &AppState) -> Result<Option<InboxRow>, ApiError> {
+    let notices = pinged(state)?;
+    let Some(newest) = notices.first() else {
+        return Ok(None);
+    };
+    let unread = unread_among(state, &notices)?.len();
     Ok(Some(InboxRow {
         thread_key: BOARD_THREAD.to_owned(),
         kind: "board",
@@ -63,6 +79,7 @@ pub(super) fn board_row(state: &AppState) -> Result<Option<InboxRow>, ApiError> 
         pr_number: None,
         author: None,
         group: if unread > 0 { "new" } else { "earlier" },
+        unfolded_group: if unread > 0 { "new" } else { "earlier" },
         preview: line(newest),
         newest_at: norm(&newest.created_at),
         message_count: notices.len(),

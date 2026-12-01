@@ -665,6 +665,7 @@ impl ThreadCatalog {
                 pr_number,
                 author,
                 group: if folded_by.is_some() { "folded" } else { group },
+                unfolded_group: group,
                 preview,
                 newest_at,
                 message_count: messages,
@@ -687,6 +688,41 @@ impl ThreadCatalog {
             });
         }
         Ok(rows)
+    }
+
+    /// The id of the newest item that makes the thread wait (sm#2700 C.5):
+    /// an open ask, else an unread message from a live agent, else a doc
+    /// revision whose review is still requested.
+    fn waiting_item_id(&self, entries: &[ThreadEntry<'_>]) -> Option<String> {
+        let newest_message = |wanted: &dyn Fn(&OwnerMessage, OwnerMessageState) -> bool| {
+            entries.iter().rev().find_map(|entry| match &entry.item {
+                Item::Message(message, state) if wanted(message, *state) => {
+                    Some(message.id.clone())
+                }
+                _ => None,
+            })
+        };
+        newest_message(&|_, state| state == OwnerMessageState::NeedsYou)
+            .or_else(|| {
+                newest_message(&|message, state| {
+                    state == OwnerMessageState::New && self.world.live(&message.sender_session_id)
+                })
+            })
+            .or_else(|| {
+                entries.iter().rev().find_map(|entry| match &entry.item {
+                    Item::Doc(doc, publish)
+                        if publish.review_requested
+                            && self.docs.iter().any(|data| {
+                                data.summary.doc.id == doc.id
+                                    && data.summary.state == OwnerDocState::ReviewRequested
+                                    && self.world.live(&data.facts.latest_session_id)
+                            }) =>
+                    {
+                        Some(doc_revision_id(publish))
+                    }
+                    _ => None,
+                })
+            })
     }
 
     fn entries_for(&self, key: &str) -> Vec<ThreadEntry<'_>> {
@@ -811,6 +847,11 @@ pub(crate) fn key_for_agent(state: &AppState, session_id: &str) -> Result<String
         .map_or_else(|| agent_thread_key(session_id), |entry| entry.key))
 }
 
+/// A doc revision's id in the thread JSON: the DOM id its card carries.
+fn doc_revision_id(publish: &OwnerDocPublish) -> String {
+    format!("rev-{}", publish.id)
+}
+
 pub(crate) fn path_for_key(key: &str) -> String {
     thread_path(key)
 }
@@ -835,6 +876,9 @@ pub(crate) fn thread_page(
         .into_iter()
         .find(|row| row.thread_key == key)
         .ok_or(ApiError::NotFound("Thread not found"))?;
+    // Read before opening marks the messages viewed: an unread message is
+    // what made the thread wait.
+    let waiting_item_id = catalog.waiting_item_id(&entries);
     let store = owner_message_store(state);
     for entry in &entries {
         if let Item::Message(message, _) = &entry.item {
@@ -873,6 +917,7 @@ pub(crate) fn thread_page(
             value["sender"] = sender.unwrap_or(Value::Null);
             if let Item::Doc(doc, publish) = &entry.item {
                 value["type"] = json!("doc_revision");
+                value["id"] = json!(doc_revision_id(publish));
                 value["doc_id"] = json!(doc.id);
                 value["pr"] = json!(doc.pr_number.or(publish.pr_number));
                 value["sha"] = json!(publish.commit_sha);
@@ -910,7 +955,8 @@ pub(crate) fn thread_page(
         return Ok(Json(
             json!({"thread_key": key, "title": row.title, "status": row.status,
             "doc_url": row.doc_url, "repo": row.repo, "can_send": reply_to.is_some(), "reply_to": reply_to,
-            "reply_options": options, "items": items, "review_asks": review_actions, "assign": assign}),
+            "reply_options": options, "items": items, "review_asks": review_actions, "assign": assign,
+            "waiting_item_id": waiting_item_id}),
         )
         .into_response());
     }
