@@ -19,7 +19,11 @@
 //!
 //! [`plan`] is pure; [`PacerStore`] keeps targets, launches and ticks.
 
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -52,6 +56,9 @@ pub struct Target {
     pub env: BTreeMap<String, String>,
     /// Seats one launch runs at once.
     pub seats: u32,
+    /// Allow only one queued or running launch across all accounts.
+    #[serde(default)]
+    pub serial: bool,
     pub timeout_seconds: i64,
     /// Model rotation per provider (`claude`, `codex`); repeats set the mix.
     pub rotations: BTreeMap<String, Vec<String>>,
@@ -315,11 +322,25 @@ pub fn plan(
         .iter()
         .map(|target| (target.name.clone(), target.cursors.clone()))
         .collect::<BTreeMap<_, _>>();
+    let mut occupied = in_flight
+        .iter()
+        .map(|flight| flight.target.clone())
+        .collect();
     let accounts = report
         .accounts
         .iter()
         .filter(|account| account.active && weekly_kind(&account.provider).is_some())
-        .map(|account| plan_account(account, report, targets, in_flight, &mut cursors, now))
+        .map(|account| {
+            plan_account(
+                account,
+                report,
+                targets,
+                in_flight,
+                &mut cursors,
+                &mut occupied,
+                now,
+            )
+        })
         .collect();
     Plan {
         generated_at: now.format(&Rfc3339).unwrap_or_default(),
@@ -334,6 +355,7 @@ fn plan_account(
     targets: &[Target],
     in_flight: &[InFlight],
     cursors: &mut BTreeMap<String, BTreeMap<String, usize>>,
+    occupied: &mut BTreeSet<String>,
     now: OffsetDateTime,
 ) -> AccountPlan {
     let provider = account.provider.as_str();
@@ -473,6 +495,13 @@ fn plan_account(
                 next_active.push(target.name.clone());
                 continue;
             }
+            if target.serial && occupied.contains(&target.name) {
+                result.notes.push(format!(
+                    "{}: serial launch already queued, running or planned",
+                    target.name
+                ));
+                continue;
+            }
             let rotation = &target.rotations[provider];
             let cursor = cursors
                 .entry(target.name.clone())
@@ -520,7 +549,11 @@ fn plan_account(
                 points_per_hour: costs[0].1,
             });
             *cursor = (*cursor + 1) % rotation.len();
-            next_active.push(target.name.clone());
+            if target.serial {
+                occupied.insert(target.name.clone());
+            } else {
+                next_active.push(target.name.clone());
+            }
         }
         active = next_active;
     }

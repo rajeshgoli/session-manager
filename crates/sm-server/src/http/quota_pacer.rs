@@ -14,25 +14,30 @@ fn queue_dir(state: &AppState) -> PathBuf {
     expand_home(&state.config.queue_runner_state_dir().to_string_lossy())
 }
 
-/// Records the end of every launch whose job ended, and returns the ones
-/// still running.
-fn reconcile(state: &AppState, store: &PacerStore) -> anyhow::Result<Vec<InFlight>> {
+#[derive(Default)]
+struct QueueSnapshot {
+    running: Vec<InFlight>,
+    // Launch and observed terminal queue state, pending reconciliation.
+    ended: Vec<(Launch, String)>,
+}
+
+fn queue_snapshot(state: &AppState, store: &PacerStore) -> anyhow::Result<QueueSnapshot> {
     let db = queue_dir(state).join("queue_runner.db");
-    let mut running = Vec::new();
+    let mut snapshot = QueueSnapshot::default();
     for launch in store.open_launches()? {
         let job_id = launch.job_id.as_deref().unwrap_or_default();
         match RetainedQueueStore::get_queue_job_strict_from_path(&db, job_id)? {
-            Some(job) if !is_terminal_queue_state(&job.state) => running.push(InFlight {
+            Some(job) if !is_terminal_queue_state(&job.state) => snapshot.running.push(InFlight {
                 target: launch.target,
                 account_key: launch.account_key,
                 model: launch.model,
                 seats: launch.seats,
             }),
-            Some(job) => store.set_ended(&launch.id, &job.state)?,
-            None => store.set_ended(&launch.id, "missing")?,
+            Some(job) => snapshot.ended.push((launch, job.state)),
+            None => snapshot.ended.push((launch, "missing".into())),
         }
     }
-    Ok(running)
+    Ok(snapshot)
 }
 
 /// Pauses every target whose last launches all failed.
@@ -56,15 +61,25 @@ static TICK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One pacer tick. A dry run plans without launching or moving cursors.
 pub(super) fn tick(state: &AppState, dry_run: bool) -> anyhow::Result<Plan> {
-    let _tick = TICK_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _tick = lock_tick();
     let store = store(state);
-    let in_flight = reconcile(state, &store)?;
-    if !dry_run {
-        pause_failing(&store)?;
-    }
-    let targets = store.targets()?;
+    let snapshot = queue_snapshot(state, &store)?;
+    run_tick(state, &store, snapshot, dry_run, false)
+}
+
+fn lock_tick() -> std::sync::MutexGuard<'static, ()> {
+    TICK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn run_tick(
+    state: &AppState,
+    store: &PacerStore,
+    snapshot: QueueSnapshot,
+    dry_run: bool,
+    follow_up: bool,
+) -> anyhow::Result<Plan> {
     let report = state
         .session_store
         .usage_report_for_accounts(UsageReportOptions {
@@ -74,7 +89,17 @@ pub(super) fn tick(state: &AppState, dry_run: bool) -> anyhow::Result<Plan> {
         })?
         .context("usage reporting is unavailable")?;
     let now = OffsetDateTime::now_utc();
-    let mut plan = quota_pacer::plan(&report, &targets, &in_flight, now);
+    if !dry_run {
+        for (launch, ended_state) in &snapshot.ended {
+            store.set_ended(&launch.id, ended_state)?;
+        }
+        pause_failing(store)?;
+    }
+    let mut targets = store.targets()?;
+    if follow_up {
+        targets.retain(|target| needs_follow_up(target, &snapshot));
+    }
+    let mut plan = quota_pacer::plan(&report, &targets, &snapshot.running, now);
     if dry_run {
         return Ok(plan);
     }
@@ -120,7 +145,9 @@ pub(super) fn tick(state: &AppState, dry_run: bool) -> anyhow::Result<Plan> {
             eprintln!("quota pacer: admission deferred: {error:#}");
         }
     }
-    store.record_tick(&plan, false)?;
+    if !follow_up {
+        store.record_tick(&plan, false)?;
+    }
     Ok(plan)
 }
 
@@ -186,7 +213,42 @@ fn launch(
     }
 }
 
-/// Ticks hourly while any target is registered.
+fn needs_follow_up(target: &Target, snapshot: &QueueSnapshot) -> bool {
+    target.serial
+        && target.paused_reason.is_none()
+        && snapshot
+            .ended
+            .iter()
+            .any(|(launch, state)| launch.target == target.name && state == "succeeded")
+}
+
+fn scheduled_tick(state: &AppState) -> anyhow::Result<()> {
+    let _tick = lock_tick();
+    let store = store(state);
+    let targets = store.targets()?;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let hourly = quota_pacer::tick_due(store.last_tick()?.as_ref(), OffsetDateTime::now_utc());
+    if !hourly
+        && !targets
+            .iter()
+            .any(|target| target.serial && target.paused_reason.is_none())
+    {
+        return Ok(());
+    }
+    let snapshot = queue_snapshot(state, &store)?;
+    if hourly
+        || targets
+            .iter()
+            .any(|target| needs_follow_up(target, &snapshot))
+    {
+        run_tick(state, &store, snapshot, false, !hourly)?;
+    }
+    Ok(())
+}
+
+/// Check for hourly ticks and completed serial work every minute.
 pub(super) fn spawn(state: Arc<AppState>) {
     if !state.config.usage.enabled || !state.config.rust_core.runtime_enabled {
         return;
@@ -200,19 +262,7 @@ pub(super) fn spawn(state: Arc<AppState>) {
                 return;
             }
             let state = state.clone();
-            let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                let store = store(&state);
-                if store.targets()?.is_empty()
-                    || !quota_pacer::tick_due(
-                        store.last_tick()?.as_ref(),
-                        OffsetDateTime::now_utc(),
-                    )
-                {
-                    return Ok(());
-                }
-                tick(&state, false).map(|_| ())
-            })
-            .await;
+            let result = tokio::task::spawn_blocking(move || scheduled_tick(&state)).await;
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => eprintln!("quota pacer tick failed: {error:#}"),
