@@ -3643,6 +3643,10 @@ fn run_what(client: &ApiClient, args: WhatArgs) -> Result<()> {
     let target_id = lookup_identifier_exact(client, &args.session_id)?
         .ok_or_else(|| anyhow!("No agent named '{}' is reachable.", args.session_id))?;
     let requester_session_id = optional_current_session_id();
+    if let Some(message) = what_self_message(&target_id, requester_session_id.as_deref()) {
+        println!("{message}");
+        return Ok(());
+    }
     let managed_caller = requester_session_id.is_some();
     let prompt = args.prompt.join(" ");
     let response = client.post_json(
@@ -3684,6 +3688,13 @@ fn run_what(client: &ApiClient, args: WhatArgs) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// An agent asking `sm what` about itself already knows the answer; reply
+/// locally instead of spending a side question on its own session.
+fn what_self_message(target_id: &str, requester_session_id: Option<&str>) -> Option<String> {
+    (requester_session_id == Some(target_id))
+        .then(|| format!("Agent {target_id} is you; sm what does not summarize your own session."))
 }
 
 fn run_reparent(client: &ApiClient, args: ReparentArgs) -> Result<()> {
@@ -6838,6 +6849,16 @@ mod tests {
                 .to_string()
                 .contains("interactive terminal"));
         }
+    }
+
+    #[test]
+    fn what_on_self_answers_locally() {
+        assert_eq!(
+            what_self_message("abc12345", Some("abc12345")).as_deref(),
+            Some("Agent abc12345 is you; sm what does not summarize your own session.")
+        );
+        assert_eq!(what_self_message("abc12345", Some("def12345")), None);
+        assert_eq!(what_self_message("abc12345", None), None);
     }
 
     #[test]
