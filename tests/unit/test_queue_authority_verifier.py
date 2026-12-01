@@ -5,6 +5,7 @@ import sys
 import threading
 import uuid
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -91,6 +92,37 @@ def test_not_found_probe_requires_consistent_top_level_fields():
         verifier._require_not_found_response(
             {"ok": True, "job": {"id": "job_000000000000"}, "error": {"code": "not_found"}}
         )
+
+
+@pytest.mark.parametrize(
+    "failures, probe, expected_calls, final_error",
+    [
+        ([BrokenPipeError, ConnectionResetError], True, 3, None),
+        ([BrokenPipeError] * 3, True, 3, BrokenPipeError),
+        ([BrokenPipeError, verifier.AuthorityVerificationError], True, 2,
+         verifier.AuthorityVerificationError),
+        ([BrokenPipeError], False, 1, BrokenPipeError),
+    ],
+)
+def test_cli_retries_interrupted_deploy_probe(monkeypatch, failures, probe,
+                                            expected_calls, final_error):
+    args = ["verifier", "job_000000000000", "--socket", "/tmp/test.sock",
+            "--executable", "/test", "--launchd-label", "test", "--signing-id", "test"]
+    if probe:
+        args.append("--expect-not-found")
+    monkeypatch.setattr(sys, "argv", args)
+    response = {"ok": False, "job": None, "error": {"code": "not_found"}}
+    query = Mock(side_effect=[*failures, response])
+    monkeypatch.setattr(verifier, "query_attested_queue_job", query)
+    sleep = Mock()
+    monkeypatch.setattr(verifier.time, "sleep", sleep)
+    if final_error:
+        with pytest.raises(final_error):
+            verifier.main()
+    else:
+        assert verifier.main() == 0
+    assert query.call_count == expected_calls
+    assert sleep.call_count == expected_calls - 1
 
 
 def _listener():
