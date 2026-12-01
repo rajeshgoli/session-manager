@@ -17232,6 +17232,7 @@ async fn runtime_core_spawn_brief_accepts_file_and_stdin_sources_after_delayed_c
     );
 
     let boundary_prompt = format!("{};tail;", "x".repeat(127));
+    let multiline_prompt = format!("{}FINAL_LINE", "Unicode 計画; line\n".repeat(520));
     for (id, prompt, source) in [
         (
             "brieffile",
@@ -17240,7 +17241,7 @@ async fn runtime_core_spawn_brief_accepts_file_and_stdin_sources_after_delayed_c
         ),
         (
             "briefstdin",
-            "STDIN_BRIEF_SENTINEL",
+            multiline_prompt.as_str(),
             json!({"kind": "stdin"}),
         ),
     ] {
@@ -17258,7 +17259,7 @@ async fn runtime_core_spawn_brief_accepts_file_and_stdin_sources_after_delayed_c
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{payload}");
-        wait_for_output_contains(app.clone(), id, &format!("received:{prompt}")).await;
+        wait_for_output_contains(app.clone(), id, prompt.lines().last().unwrap()).await;
     }
 
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
@@ -22143,19 +22144,39 @@ fn runtime_app_with_codex_fork_initial_brief_provider(
     } else {
         format!("sleep {}\n", composer_delay.as_secs_f64())
     };
-    let acknowledgement = if acknowledge {
-        r#"printf '{"event_type":"op_submitted","payload":{"UserTurn":{"items":[{"type":"text","text":"%s"}]}}}\n' "$line" >> "$event_stream"
-"#
-    } else {
-        ""
-    };
     let script = [
         "#!/bin/sh\nif [ \"$1\" = \"debug\" ] && [ \"$2\" = \"models\" ]; then printf '{\"models\":[{\"slug\":\"opus\",\"visibility\":\"list\"}]}' ; exit 0; fi\nevent_stream=''\nprevious=''\nfor arg in \"$@\"; do\n  if [ \"$previous\" = \"--event-stream\" ]; then event_stream=\"$arg\"; fi\n  previous=\"$arg\"\ndone\nprintf '{\"event_type\":\"thread/started\",\"payload\":{\"thread\":{\"id\":\"initial-brief-thread\"}}}\n' >> \"$event_stream\"\n",
         trust,
         delay.as_str(),
-        "printf '› '\nwhile IFS= read -r line; do\n  printf 'received:%s\\n' \"$line\"\n",
-        acknowledgement,
-        "  case \"$line\" in\n    natural-child-prompt) sleep 0.5; exit 0 ;;\n    active-child-prompt) for i in 1 2 3 4 5 6 7 8; do printf 'runtime:heartbeat-%s\\n' \"$i\"; sleep 0.2; done; exit 0 ;;\n  esac\n  printf '› '\ndone\n",
+        if acknowledge { "ack=yes\n" } else { "ack=no\n" },
+        r#"exec python3 -u - "$event_stream" "$ack" <<'PYTHON'
+import json, os, sys, time, tty
+path, ack = sys.argv[1:]
+fd = os.open('/dev/tty', os.O_RDWR)
+tty.setraw(fd)
+start, end = b'\x1b[200~', b'\x1b[201~\r'
+while True:
+    print('› ', end='', flush=True)
+    pending = bytearray()
+    while not pending.endswith(end):
+        pending.extend(os.read(fd, 4096))
+    assert pending.startswith(start)
+    line = pending[len(start):-len(end)].decode()
+    print('received:' + line, flush=True)
+    if ack == 'yes':
+        event = dict(event_type='op_submitted', payload=dict(UserTurn=dict(items=[dict(type='text', text=line)])))
+        with open(path, 'a') as stream:
+            print(json.dumps(event), file=stream)
+    if line == 'natural-child-prompt':
+        time.sleep(0.5)
+        break
+    if line == 'active-child-prompt':
+        for i in range(1, 9):
+            print(f'runtime:heartbeat-{i}', flush=True)
+            time.sleep(0.2)
+        break
+PYTHON
+"#,
     ]
     .concat();
     fs::write(&provider, script).unwrap();

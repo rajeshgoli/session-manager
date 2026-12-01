@@ -1870,6 +1870,16 @@ impl TmuxRuntime {
                     }
                     .into());
                 }
+                // An unframed burst lets Codex absorb Enter as a pasted newline.
+                // Delimit the paste so submission is a separate input event.
+                self.run_tmux([
+                    "send-keys",
+                    "-t",
+                    &spec.tmux_session,
+                    "-l",
+                    "--",
+                    "\x1b[200~",
+                ])?;
                 // tmux parses a trailing semicolon in an argument as a command
                 // separator even with send-keys -l. Hex input preserves every
                 // byte, including semicolons at a chunk boundary.
@@ -1887,8 +1897,16 @@ impl TmuxRuntime {
                     self.run_tmux(args.iter().map(String::as_str))?;
                     thread::sleep(duration_from_millis(self.send_keys_chunk_gap_ms));
                 }
+                self.run_tmux([
+                    "send-keys",
+                    "-t",
+                    &spec.tmux_session,
+                    "-l",
+                    "--",
+                    "\x1b[201~",
+                ])?;
                 thread::sleep(self.compute_settle_delay(prompt));
-                self.send_key(&spec.tmux_session, "Enter")?;
+                self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])?;
                 self.wait_for_codex_fork_initial_brief_acceptance(
                     &spec.tmux_session,
                     &artifacts.event_stream_path,
