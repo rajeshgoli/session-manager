@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2700 — Web Inbox: what waits on you, then history</title>
+<!--
+  House format for owner-facing design documents.
+
+  Provenance: the stylesheet is lifted verbatim from
+  docs/working/359_sweep_and_toward_pivot.html, which the owner named as the best of the
+  lot and the standard for this repo. It lives here rather than there because docs/working
+  is deleted at arc close, and a standard that points at an ephemeral file stops existing.
+
+  Structure, per AGENTS.md section 1:
+    - The memo is the owner's entire decision surface, 6-9 printed pages. If a decision is
+      not in the memo, he will not make it.
+    - A FAQ *inside* the memo carries what changed between revisions. It counts against the
+      same page budget.
+    - Appendices are unlimited and must be exhaustive enough that an implementing agent
+      cannot come back with a blocking question.
+    - Present tense throughout. No tombstones. Define every term before using it.
+    - Charts inline wherever one beats a paragraph. Keep the file self-contained: embed
+      images as data URIs, no external stylesheets or scripts.
+    - The memo-dark-mode block at the end of this file adds a screen-only dark theme with
+      a fixed toggle (remembered per browser via localStorage). Keep it at the end of any
+      new memo; print always uses the light palette.
+    - Print stops at the appendix divider by default (memo-print-scope rule in the print
+      block): the memo is what the owner reads on paper. The on-screen "Print: memo only /
+      all" toggle sets <html data-print="all"> for the rare full print.
+-->
+<style>
+:root {
+    --ink:        #0b0b0b;
+    --ink-2:      #52514e;
+    --ink-3:      #8a8880;
+    --surface:    #fcfcfb;
+    --surface-2:  #f4f3f0;
+    --rule:       #e2e1dc;
+    --blue:       #2a78d6;   /* price / entries */
+    --orange:     #eb6834;   /* sweep rungs / attention */
+    --red:        #e34948;   /* stops, death levels */
+    --green:      #008300;   /* targets, recovery */
+    --violet:     #4a3aa7;   /* toward-pivot accents */
+  }
+  html { background: var(--surface); }
+  body {
+    margin: 0 auto; padding: 2.5rem 1.25rem 6rem;
+    max-width: 50rem;
+    color: var(--ink); background: var(--surface);
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: 1.02rem; line-height: 1.55;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  h1, h2, h3, h4, .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  h1 { font-size: 1.55rem; line-height: 1.25; margin: 0 0 .25rem; }
+  h2 { font-size: 1.22rem; margin: 2.4rem 0 .6rem; border-bottom: 2px solid var(--ink); padding-bottom: .25rem; }
+  h3 { font-size: 1.02rem; margin: 1.6rem 0 .4rem; }
+  h4 { font-size: .95rem; margin: 1.2rem 0 .3rem; }
+  p { margin: .55rem 0; }
+  .meta { color: var(--ink-2); font-size: .88rem; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; margin-bottom: 1.6rem; }
+  .meta b { color: var(--ink); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; background: var(--surface-2); padding: .05em .3em; border-radius: 3px; }
+  pre { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .7rem .9rem; overflow-x: auto; font-size: .82rem; line-height: 1.45; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: .8rem 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .86rem; }
+  th { text-align: left; border-bottom: 2px solid var(--ink); padding: .3rem .5rem; vertical-align: bottom; }
+  td { border-bottom: 1px solid var(--rule); padding: .3rem .5rem; vertical-align: top; }
+  tr:last-child td { border-bottom: 1px solid var(--ink-3); }
+  figure { margin: 1.4rem 0; }
+  figcaption { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .84rem; color: var(--ink-2); margin-top: .45rem; line-height: 1.45; }
+  svg, img { max-width: 100%; height: auto; display: block; }
+  .vocab { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem 1rem; font-size: .92rem; }
+  .vocab dt { font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; margin-top: .5rem; }
+  .vocab dd { margin: .1rem 0 0 0; }
+  .callout { border-left: 4px solid var(--blue); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .ruling { border-left: 4px solid var(--green); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .appendix-divider { margin: 3.5rem 0 2rem; border: none; border-top: 4px double var(--ink); }
+  .toc { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; column-count: 2; column-gap: 2rem; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .9rem 1.2rem; }
+  .toc a { color: var(--blue); text-decoration: none; }
+  .toc div { break-inside: avoid; margin: .18rem 0; }
+  a { color: var(--blue); }
+  @media print {
+    /* memo-print-scope: printing stops at the appendix divider. To print appendices too,
+       set <html data-print="all"> (the on-screen "Print: memo only / all" toggle does this). */
+    :root:not([data-print="all"]) .appendix-divider,
+    :root:not([data-print="all"]) .appendix-divider ~ * { display: none !important; }
+    body { font-size: 10.5pt; max-width: none; padding: 0; }
+    h2, h3, h4 { break-after: avoid; }
+    /* memo-print-breaks: `break-inside: avoid` is a trap on anything that can
+       grow past one page — a decision table, a long code block, a ruling. The
+       browser obeys by moving the element to a fresh page, blanking the rest of
+       the current one, and then splits it anyway because it still does not fit.
+       So prose and tables break in place, with orphans/widows holding at least
+       two lines either side of the break, and a table's <thead> repeating on
+       the continuation page. Put the header row in <thead> for that to work. */
+    table { break-inside: auto; }
+    thead { display: table-header-group; }
+    p, li, dd, td, th, pre, .callout, .ruling, .vocab { orphans: 2; widows: 2; }
+    /* Figures keep the avoid: half a diagram on each page is unreadable, and
+       moving a whole figure to its own page is right where a table's move is
+       wrong. A diagram taller than a page still needs capping, but the cap
+       depends on the figure's own layout, so it belongs in the document: give
+       that figure's diagram a print `max-height` a little under the page. */
+    figure { break-inside: avoid; }
+    .toc { column-count: 2; }
+    a { color: var(--ink); text-decoration: none; }
+  }
+</style>
+
+<style>
+/* Mock screens: the web app's own tokens (crates/sm-server/src/web/app.css), drawn at real size and scaled. */
+.shot { margin: 1.4rem 0; }
+.shot .zoom { zoom: .5; border: 2px solid #c9c8c2; border-radius: 8px; overflow: hidden; width: max-content; }
+.shot .zoom.ph { zoom: .62; border: 0; overflow: visible; }
+.shot .phones { display: flex; gap: 36px; align-items: flex-start; }
+.shot .phones .cap { font: 600 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; color: #52514e; margin: 0 0 10px 4px; }
+@media screen and (max-width: 800px) { .shot .zoom { zoom: .22; } .shot .zoom.ph { zoom: .3; } }
+@media print { .shot { break-inside: avoid; } }
+.shot .scr, .shot .scr * { box-sizing: border-box; }
+.shot .scr {
+  --bg: #F5F5F2; --panel: #FFFFFF; --panel-2: #EEEEE9; --line: #E0E0D9; --ink: #16171B; --ink-2: #555864; --ink-3: #8B8D96;
+  --accent: #0B7A90; --sel: #E2F1F4; --green: #15803D; --amber: #B45309; --magenta: #A21CAF; --red: #BE123C; --cyan: #0E7490;
+  --ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; --mono: "SF Mono", ui-monospace, Menlo, monospace;
+  position: relative; width: 1512px; height: 820px; display: grid; grid-template-columns: 262px 1fr; background: var(--bg); color: var(--ink);
+  font: 16px/1.4 var(--ui); text-align: left; overflow: hidden;
+}
+.shot .scr svg { display: inline-block; vertical-align: middle; max-width: none; }
+.shot .red { color: var(--red); } .shot .magenta { color: var(--magenta); } .shot .cyan { color: var(--cyan); } .shot .green { color: var(--green); } .shot .amber { color: var(--amber); } .shot .mut { color: var(--ink-3); }
+.shot .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; flex: none; }
+/* sidebar, as the live app draws it */
+.shot .sb { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 6px 22px 6px 6px; position: relative; }
+.shot .sb .top { display: flex; gap: 8px; align-items: center; height: 36px; margin-bottom: 4px; }
+.shot .brand { font: 700 17px var(--mono); color: var(--accent); padding: 0 6px; }
+.shot .search { flex: 1; display: flex; justify-content: space-between; color: var(--ink-3); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; background: var(--bg); font-size: 14px; }
+.shot .nav { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 8px; border-radius: 6px; color: var(--ink-2); font-size: 15px; }
+.shot .nav.on { background: var(--sel); color: var(--ink); font-weight: 600; }
+.shot .nav .n { margin-left: auto; font-weight: 600; font-size: 14px; } .shot .nav .n.am { color: var(--amber); } .shot .nav .n.mg { color: var(--magenta); }
+.shot .nav i { width: 16px; height: 14px; border: 1.4px solid currentColor; border-radius: 3px; display: inline-block; opacity: .8; }
+.shot .agh { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--line); margin-top: 6px; padding: 10px 8px 4px; font-size: 14px; }
+.shot .agh b { font-weight: 650; } .shot .agh .plus { margin-left: auto; color: var(--ink-2); font-size: 18px; }
+.shot .ag { display: flex; align-items: center; gap: 12px; height: 30px; padding: 0 8px; font-size: 15px; }
+.shot .ag .st { margin-left: auto; font-size: 14px; font-weight: 600; }
+.shot .ag.cur { background: var(--sel); border-radius: 6px; }
+.shot .meters { margin-top: auto; border-top: 1px solid var(--line); padding: 10px 8px; font-size: 13px; color: var(--ink-2); display: grid; grid-template-columns: 54px 40px 1fr auto; gap: 8px 6px; align-items: center; }
+.shot .meters u { display: block; height: 4px; border-radius: 2px; background: var(--panel-2); overflow: hidden; } .shot .meters s { display: block; height: 100%; background: var(--green); }
+.shot .edge { position: absolute; top: 0; bottom: 0; right: 0; width: 14px; border-left: 1px solid var(--line); display: flex; align-items: center; justify-content: center; color: var(--ink-3); font-size: 12px; }
+/* main */
+.shot main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.shot .tb { height: 40px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.shot .tb .t { font-weight: 650; } .shot .tb .sp { flex: 1; } .shot .tb .tk { color: var(--ink-2); font-size: 15px; }
+.shot .btn { border: 1px solid var(--line); border-radius: 6px; padding: 2px 10px; font-size: 14px; background: var(--panel); white-space: nowrap; color: var(--ink); }
+.shot .btn.pri { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; padding: 4px 12px; font-size: 15px; }
+.shot .btn.danger { color: var(--red); }
+.shot .btn.quiet { border-color: transparent; color: var(--accent); padding: 2px 4px; font-weight: 600; }
+.shot .moon { color: var(--ink-2); font-size: 18px; } .shot .bug { font-size: 16px; }
+.shot .badge { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 3px 10px; color: #fff; font-weight: 650; font-size: 14px; }
+.shot .badge.red { background: var(--red); } .shot .badge.magenta { background: var(--magenta); } .shot .badge.none { color: var(--ink-2); background: none; padding: 3px 6px; }
+.shot .badge.ring { box-shadow: 0 0 0 3px #fff, 0 0 0 5px var(--red); }
+/* terminal */
+.shot .term { flex: 1; background: #FCFCFA; padding: 14px 22px; }
+.shot .term pre { font: 15px/1.5 var(--mono); color: #16171B; margin: 0; background: none; border: 0; padding: 0; white-space: pre; }
+/* badge menu (sm#2699) */
+.shot .pop { position: absolute; top: 44px; right: 96px; width: 448px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.18); padding: 6px; z-index: 3; }
+.shot .pop .h { padding: 6px 8px 8px; color: var(--ink-3); font: 600 13px var(--ui); letter-spacing: .06em; text-transform: uppercase; }
+.shot .pop .it { display: grid; grid-template-columns: 8px 92px 1fr auto; gap: 8px; align-items: center; padding: 7px 8px; border-radius: 6px; font-size: 15px; }
+.shot .pop .it b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shot .pop .it span { color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shot .pop .it time { color: var(--ink-3); font-size: 13px; } .shot .pop .it.hov { background: var(--panel-2); }
+.shot .pop .all { border-top: 1px solid var(--line); margin-top: 4px; padding: 8px; color: var(--ink-2); font-size: 14px; text-align: center; }
+/* inbox */
+.shot .ib { flex: 1; display: grid; grid-template-columns: 440px 1fr; min-height: 0; }
+.shot .ib.one { grid-template-columns: 1fr; }
+.shot .list { background: var(--panel); border-right: 1px solid var(--line); overflow: hidden; display: flex; flex-direction: column; }
+.shot .find { display: flex; gap: 8px; padding: 12px 14px 6px; align-items: center; }
+.shot .find .q { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; color: var(--ink-3); background: var(--bg); font-size: 15px; }
+.shot .find .chip { border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; font-size: 14px; color: var(--ink-2); }
+.shot .sec { font: 650 13px var(--ui); letter-spacing: .06em; text-transform: uppercase; padding: 14px 16px 6px; color: var(--ink-3); display: flex; gap: 8px; }
+.shot .sec.magenta { color: var(--magenta); } .shot .sec.red { color: var(--red); } .shot .sec .c { color: var(--ink-3); font-weight: 400; }
+.shot .w { display: grid; grid-template-columns: 8px 1fr auto; column-gap: 12px; row-gap: 3px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.shot .w .who { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .shot .w .who em { font-style: normal; font-weight: 500; color: var(--ink-2); }
+.shot .w time, .shot .r time { color: var(--ink-3); font-size: 13px; }
+.shot .w .what { grid-column: 2 / 4; color: var(--ink); font-size: 15px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.shot .w.sel, .shot .r.sel { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
+.shot .r { display: grid; grid-template-columns: 8px 1fr auto; column-gap: 12px; row-gap: 3px; align-items: baseline; padding: 9px 16px; border-bottom: 1px solid var(--line); }
+.shot .r .tt { font-weight: 500; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shot .r.un .tt { font-weight: 650; color: var(--ink); }
+.shot .r .pv { grid-column: 2 / 4; color: var(--ink-2); font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shot .r .mt { grid-column: 2 / 4; color: var(--ink-3); font-size: 13px; display: flex; justify-content: space-between; }
+.shot .r .ud { width: 7px; height: 7px; border-radius: 50%; background: var(--cyan); align-self: center; }
+.shot .calm { padding: 8px 16px 14px; color: var(--green); font-size: 15px; }
+/* reader */
+.shot .rd { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
+.shot .rb { display: flex; align-items: center; gap: 10px; padding: 9px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.shot .rb .tt { font-weight: 650; font-size: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shot .rb .sp { flex: 1; } .shot .rb .back { color: var(--accent); font-size: 14px; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; white-space: nowrap; }
+.shot .links { display: flex; gap: 8px; padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 14px; }
+.shot .pill { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; color: var(--ink-2); display: inline-flex; gap: 6px; align-items: center; }
+.shot .msgs { flex: 1; overflow: hidden; padding: 16px 22px; display: flex; flex-direction: column; gap: 14px; justify-content: flex-end; }
+.shot .m { max-width: 760px; } .shot .m .s { font-size: 13px; color: var(--ink-3); margin-bottom: 3px; }
+.shot .m .bd { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; font-size: 15.5px; }
+.shot .m.me { align-self: flex-end; } .shot .m.me .bd { background: var(--sel); border-color: #cde6ec; }
+.shot .m.ask .bd { border-left: 4px solid var(--magenta); }
+.shot .m.ask .s b { color: var(--magenta); font-weight: 650; }
+.shot .cmp { background: var(--panel); border-top: 1px solid var(--line); padding: 12px 16px; display: flex; gap: 10px; align-items: flex-end; }
+.shot .cmp .ta { flex: 1; min-height: 64px; border: 2px solid var(--accent); border-radius: 8px; padding: 8px 10px; color: var(--ink-3); font-size: 15px; }
+.shot .cmp .ta.idle { border: 1px solid var(--line); }
+.shot .empty { margin: auto; text-align: center; color: var(--ink-3); font-size: 16px; }
+.shot .empty b { display: block; color: var(--ink); font-size: 20px; margin-bottom: 6px; }
+/* phone */
+.shot .scr.phone { width: 390px; height: 844px; grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; border: 2px solid #c9c8c2; border-radius: 22px; }
+.shot .phone .tb { height: 48px; padding: 0 12px; }
+.shot .phone .tb .t { font-size: 18px; }
+.shot .phone .body { overflow: hidden; background: var(--panel); display: flex; flex-direction: column; }
+.shot .phone .tabs { display: grid; grid-template-columns: repeat(7, 1fr); border-top: 1px solid var(--line); background: var(--panel); font-size: 11.5px; color: var(--ink-2); text-align: center; padding: 6px 0 10px; }
+.shot .phone .tabs span::before { content: ""; display: block; width: 18px; height: 16px; margin: 2px auto 3px; border: 1.4px solid currentColor; border-radius: 4px; opacity: .8; }
+.shot .phone .tabs .on { color: var(--ink); font-weight: 650; }
+.shot .phone .tabs .on::before { background: var(--sel); }
+.shot .phone .w, .shot .phone .r { padding-left: 14px; padding-right: 14px; }
+.shot .phone .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; font-size: 15px; margin: 10px 12px 2px; width: max-content; }
+.shot .phone .seg span { padding: 4px 14px; color: var(--ink-2); } .shot .phone .seg span + span { border-left: 1px solid var(--line); } .shot .phone .seg .on { background: var(--sel); color: var(--ink); }
+.shot .phone .old { padding: 10px 14px; border-bottom: 1px solid var(--line); position: relative; }
+.shot .phone .old b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 36px; }
+.shot .phone .old span { display: block; color: var(--ink-2); font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shot .phone .old small { color: var(--ink-3); font-size: 13px; }
+.shot .phone .old time { position: absolute; right: 14px; top: 11px; color: var(--ink-3); font-size: 13px; }
+.shot .phone .old .rl { position: absolute; right: 14px; bottom: 9px; background: var(--accent); color: #fff; font-size: 13px; font-weight: 600; padding: 1px 8px; border-radius: 5px; }
+.shot .phone .rd { background: var(--bg); }
+.shot .phone .msgs { padding: 12px 14px; }
+.shot .phone .cmp .ta { min-height: 44px; }
+/* charts */
+.chart text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink-2); }
+.chart .ax { stroke: var(--rule); } .chart .lb { font-size: 11px; } .chart .val { font-size: 10px; fill: var(--ink-3); }
+.bars td.b { width: 46%; } .bars i { display: inline-block; height: .8em; vertical-align: -.05em; border-radius: 2px; margin-right: .4em; }
+</style>
+
+<h1>2700 — Web Inbox: what waits on you, then history</h1>
+<p class="sans"><small>Author: Claude (Opus 5.5) <code>68fe5bb0</code> · Ticket #2700 · Starts after #2699 · Revision 1 · 30 November 2026</small></p>
+
+<h2>Memo</h2>
+
+<p><b>I recommend that the Inbox become one list with two parts: “Waiting on you” at the top, which is exactly the badge’s items in the badge’s order, and below it every other thread, newest first, headed by day.</b> The badge is the count at the top right of every web page that #2699 added; its menu lists each thing waiting on you and opens it in the Inbox. With this change the badge, its menu and the Inbox can never disagree, because they read one list that the server computes.</p>
+
+<p>Everything else in today’s Inbox leaves: the five groups (Blocked on you, Needs you, New, Finished, Earlier), the “Folded” section that hides 740 threads, the Open / Docs / Done switch, the Done and Archive buttons, Retire, and the Board row. A search box and a Docs chip replace the switch. Clicking a badge item opens the Inbox with that item selected, its thread open at the message that waits, and the reply box ready. On a desktop the Inbox is always two panes, list and reader, so the list no longer jumps when you open a thread. The phone app takes the same two parts in its own native style, one ticket after the web.</p>
+
+<p>The data says why. On the web you live in the terminal: 91% of web time since 9 November, against 0.6% in the Inbox. When you do read a thread on the web, six times out of seven you read it in the agent’s own details panel, not the Inbox, and you reply there 28 times to the Inbox’s 3. You have not pressed Done or Archive on the web since 19 October. Meanwhile the Inbox shows a bold “New 17” on a night when nothing was waiting on you: ten of the 17 rows were “Revision N published”, and seven were last messages from agents that were no longer running.</p>
+
+<div class="vocab">
+<dl>
+<dt>The badge</dt><dd>The count at the top right of every web page, from #2699 (on trial now). Red when an agent is blocked on you, magenta otherwise. Clicking it opens a small menu, one line per waiting item.</dd>
+<dt>Waiting item</dt><dd>Something only you can move: an agent blocked on you (<code>sm blocked</code>), a message that asks for an answer, an ordinary message from a live agent you have not read, a doc review request, an Allow prompt, a Board event you have not seen (a ticket Ready, a lane done, a failed auto-start), or a follow that fired. The rule is the badge’s rule from #2699 and #2697, unchanged.</dd>
+<dt>Thread</dt><dd>Everything about one ticket, pull request or agent in one place: the agents’ messages, docs and their revisions, finished turns, and your replies. Today’s Inbox rows are threads; that stays.</dd>
+<dt>History</dt><dd>Every thread that is not waiting on you, newest first, headed Today, Yesterday, then weekday names, then dates. It scrolls back to the beginning; nothing is folded away.</dd>
+<dt>For-your-information row</dt><dd>A thread with something new that does not wait on you: a doc published “for your information”, a new revision, a finished turn, a retired agent’s last message. It carries a small dot until you open it, and no count.</dd>
+</dl>
+</div>
+
+<h3>Decision surface</h3>
+<table>
+<thead>
+<tr><th style="width:20%">Question</th><th>Recommendation</th><th style="width:30%">Why, in one line</th></tr>
+</thead>
+<tbody>
+<tr><td>1. What is the Inbox list?</td><td><b>Two parts: Waiting on you (the badge’s items), then History by day.</b> Alternatives: keep today’s five groups and only fix the counts; or drop the list and keep only the badge menu plus a thread page.</td><td>One list means the badge and the Inbox agree by construction; a menu alone cannot show history or a long preview.</td></tr>
+<tr><td>2. How loud are for-your-information rows?</td><td><b>A small dot and a bold title until opened; no count, no section of their own.</b> Alternative: show them as plain history with no dot.</td><td>Prominence over completeness: they should be findable today without claiming “New 17”.</td></tr>
+<tr><td>3. Done, Archive, Folded, the Open / Docs / Done switch, Retire</td><td><b>Remove all five.</b> Keep one action, <b>✓ Clear</b>, on a waiting item you dealt with elsewhere. Search and a Docs chip replace the switch.</td><td>Unused since October (Done 3, Archive 6, Retire 0 on the web); ✓ is the action you do use (41 times, from the terminal).</td></tr>
+<tr><td>4. The Board row</td><td><b>Remove it.</b> A Board event that waits on you appears in Waiting on you as “Board · #2838 can start” and opens the Board at its lane, as the badge does.</td><td>One aggregate row of 58 Board pings is noise; the Board page is where lanes live.</td></tr>
+<tr><td>5. Desktop layout</td><td><b>Always two panes: list 440 px wide, reader beside it.</b> With nothing selected the reader says what waits.</td><td>Today the list is centred and full width, then snaps to a narrow column when you open a thread.</td></tr>
+<tr><td>6. Main action in the reader’s top-right corner</td><td><b>Open terminal</b> for a live agent; <b>Review</b> for a doc that asks for review; <b>Read latest</b> for a retired agent’s doc. Arriving from the badge, the reader also offers <b>← back</b> to the page you came from.</td><td>You answer agents mostly in their terminal; the reply box stays for quick answers.</td></tr>
+<tr><td>7. The phone app</td><td><b>Same two parts, native look, shipped after the web.</b> Swipe right on a waiting row is ✓ Clear. The Inbox tab’s count is the waiting count.</td><td>The phone Inbox has today’s clutter too (the same groups and the 740-thread fold) and you use it more.</td></tr>
+<tr><td>8. After the badge trial</td><td><b>If you keep the badge, drop the sidebar Inbox count.</b> If you drop the badge, the sidebar count becomes the waiting count. Build this redesign either way.</td><td>Two counts that measure different things train you to ignore both.</td></tr>
+</tbody>
+</table>
+
+<h3>Usage today</h3>
+<p>Source: <code>owner_events</code>, one row per action you take, recorded since 15 October; background polling is excluded. A “thread-day” is one thread opened on one day, so reopening the same thread ten times in a day counts once. Queries are in Appendix F.</p>
+
+<figure>
+<svg class="chart" viewBox="0 0 720 270" role="img" aria-label="Threads opened per week by place">
+<line class="ax" x1="40" y1="210" x2="710" y2="210"/>
+<line class="ax" x1="40" y1="128.2" x2="710" y2="128.2" stroke-dasharray="2 3"/>
+<line class="ax" x1="40" y1="46.4" x2="710" y2="46.4" stroke-dasharray="2 3"/>
+<text class="lb" x="34" y="213" text-anchor="end">0</text><text class="lb" x="34" y="131" text-anchor="end">50</text><text class="lb" x="34" y="50" text-anchor="end">100</text>
+<g fill="#0B7A90">
+<rect x="58" y="146.2" width="20" height="63.8"/><rect x="140" y="38.2" width="20" height="171.8"/><rect x="222" y="126.5" width="20" height="83.5"/><rect x="304" y="170.7" width="20" height="39.3"/><rect x="386" y="190.4" width="20" height="19.6"/><rect x="468" y="206.7" width="20" height="3.3"/><rect x="550" y="188.7" width="20" height="21.3"/><rect x="632" y="206.7" width="20" height="3.3"/>
+</g>
+<g fill="#B45309">
+<rect x="80" y="188.7" width="20" height="21.3"/><rect x="162" y="157.6" width="20" height="52.4"/><rect x="244" y="203.5" width="20" height="6.5"/><rect x="326" y="201.8" width="20" height="8.2"/><rect x="408" y="193.6" width="20" height="16.4"/><rect x="490" y="209.5" width="20" height=".5"/><rect x="572" y="201.8" width="20" height="8.2"/><rect x="654" y="208.4" width="20" height="1.6"/>
+</g>
+<g fill="#A21CAF">
+<rect x="102" y="190.4" width="20" height="19.6"/><rect x="184" y="188.7" width="20" height="21.3"/><rect x="266" y="201.8" width="20" height="8.2"/><rect x="348" y="205.1" width="20" height="4.9"/><rect x="430" y="206.7" width="20" height="3.3"/><rect x="512" y="206.7" width="20" height="3.3"/><rect x="594" y="209.5" width="20" height=".5"/><rect x="676" y="201.8" width="20" height="8.2"/>
+</g>
+<g class="val" text-anchor="middle">
+<text x="68" y="142">39</text><text x="150" y="34">105</text><text x="232" y="122">51</text><text x="314" y="166">24</text><text x="396" y="186">12</text><text x="478" y="202">2</text><text x="560" y="184">13</text><text x="642" y="202">2</text>
+<text x="90" y="184">13</text><text x="172" y="153">32</text><text x="254" y="199">4</text><text x="336" y="197">5</text><text x="418" y="189">10</text><text x="500" y="205">0</text><text x="582" y="197">5</text><text x="664" y="204">1</text>
+<text x="112" y="186">12</text><text x="194" y="184">13</text><text x="276" y="197">5</text><text x="358" y="201">3</text><text x="440" y="202">2</text><text x="522" y="202">2</text><text x="604" y="205">0</text><text x="686" y="197">5</text>
+</g>
+<g class="lb" text-anchor="middle">
+<text x="90" y="228">Oct 12*</text><text x="172" y="228">Oct 19</text><text x="254" y="228">Oct 26</text><text x="336" y="228">Nov 2</text><text x="418" y="228">Nov 9</text><text x="500" y="228">Nov 16</text><text x="582" y="228">Nov 23</text><text x="664" y="228">Nov 30*</text>
+</g>
+<g class="lb">
+<rect x="60" y="248" width="10" height="10" fill="#0B7A90"/><text x="75" y="257">Web: agent’s details panel</text>
+<rect x="250" y="248" width="10" height="10" fill="#B45309"/><text x="265" y="257">Phone Inbox</text>
+<rect x="370" y="248" width="10" height="10" fill="#A21CAF"/><text x="385" y="257">Web Inbox page</text>
+<text x="520" y="257">* partial week</text>
+</g>
+</svg>
+<figcaption><b>Figure 1 · Threads opened per week, by place (thread-days).</b> The web Inbox page was never where you read threads, and it has faded to a handful a week. Reading of every kind fell after mid-November, as the terminal took over.</figcaption>
+</figure>
+
+<table class="bars">
+<thead><tr><th>Since 15 October</th><th>Web: agent’s details panel</th><th>Phone Inbox</th><th>Web Inbox page</th></tr></thead>
+<tbody>
+<tr><td>Threads read (thread-days)</td><td>248</td><td>70</td><td>42</td></tr>
+<tr><td>Replies sent</td><td>28</td><td>58</td><td>3</td></tr>
+<tr><td>Share of time on that surface</td><td colspan="3">Web, since 9 November: terminal 91%, Queue 3.5%, Board 2.5%, Inbox 0.6% (21 visits under a minute each). Phone, since 15 October: Agents 46%, docs 37%, Inbox 11% (267 visits, about a minute each).</td></tr>
+<tr><td>Inbox actions</td><td colspan="3">Done: web 3 (last 19 Oct), phone 18 (last 2 Nov). Archive: web 6 (last 17 Oct), phone 0. Retire from the Inbox: 0 of 375 web retires (330 were from the terminal). ✓ Answered: 41 of 45 from the terminal bar.</td></tr>
+<tr><td>Which threads</td><td colspan="3">Ticket threads are four in five of the threads you open from either Inbox; pull-request threads most of the rest. Agent-only threads are rare. The data does not record which group a row was in when you opened it; Appendix B.9 adds that.</td></tr>
+</tbody>
+</table>
+
+<p><b>What reaches you.</b> In the last two weeks: 31 messages, 50 doc review requests, 52 Board “Ready” alerts, 8 Allow prompts and 3 lanes done, about 10 a day. That is what the badge counts. The Inbox lists all of it, plus every doc revision and finished turn, which is where “New 17” comes from.</p>
+
+<p><b>Today’s list, 30 November at 7 p.m.</b> The Open list holds 35 rows and a “Folded · 740 threads” toggle. Its bold “New” section has 17 rows; the badge, counting the same moment, has 0. Of the 17, ten say “Revision N published” or “Published · for your information”, and seven are last messages from agents that were no longer running. Every doc row carries a filled “Read latest” button, so the eye has four teal buttons to choose between before it reads a word.</p>
+
+<h3>What the Inbox is for, given the badge</h3>
+<p>Three jobs, in order of how often you need them.</p>
+<ol>
+<li><b>Arriving from a badge item.</b> The item is selected and in view; its thread opens at the message that waits, which carries a magenta “Waiting on you” rule; the reply box has focus on a desktop. The top-right action takes you onward (terminal, review). <b>← back</b> returns you to the terminal you came from, still attached. Screens 1 and 2.</li>
+<li><b>Browsing everything waiting.</b> The top of the list is the badge’s menu at full width: who, a two-line preview, and age, blocked items first, then newest first. The badge’s menu adopts the same order. Screen 3.</li>
+<li><b>History.</b> Below the waiting items, every other thread by day, all the way back. A search box covers all of history on the server, not only what has loaded; the Docs chip narrows it to threads with docs, which keeps #2697’s promise that every doc stays findable. Screen 3.</li>
+</ol>
+
+<figure class="shot"><div class="zoom"><div class="scr"><nav class="sb">
+<div class="top"><span class="brand">sm</span><span class="search">Search or jump…<span>⌘K</span></span></div>
+<div class="nav"><i></i>Inbox<span class="n mg">2</span></div><div class="nav"><i></i>Board<span class="n am">1</span></div><div class="nav"><i></i>Queue<span class="n am">3 · 1</span></div><div class="nav"><i></i>Artifacts</div><div class="nav"><i></i>Notes</div><div class="nav"><i></i>Analytics</div><div class="nav"><i></i>History</div><div class="nav"><i></i>Guestbook</div>
+<div class="agh"><b>Agents</b><span class="mut">6 live ›</span><span class="plus">+</span></div>
+<div class="ag"><i class="dot red"></i>sm-2711<span class="st red">◆ blocked</span></div>
+<div class="ag"><i class="dot magenta"></i>shop-412<span class="st magenta">◆ asks</span></div>
+<div class="ag cur"><i class="dot green"></i>sm-2700<span class="st green">▶ 4m</span></div>
+<div class="ag"><i class="dot green"></i>shop-415<span class="st green">▶ 9m</span></div>
+<div class="ag"><i class="dot amber"></i>docs-88<span class="st amber">❚❚ review</span></div>
+<div class="ag"><i class="dot green"></i>sm-2716<span class="st green">2m</span></div>
+<div class="meters"><span>Claude</span><span class="mut">Week</span><u><s style="width:11%"></s></u><b>11%</b><span>Codex</span><span class="mut">Week</span><u><s style="width:32%"></s></u><b>32%</b></div>
+<div class="nav">⚙ Settings</div><div class="edge">‹</div></nav>
+<main><header class="tb"><i class="dot green"></i><span class="t">sm-2700</span><span class="tk"><b>#2700</b> Web Inbox redesign: the one container everything opens into</span><span class="mut">session-manager</span><span class="sp"></span><span class="btn">Notes ⌘J</span><span class="btn">Details</span><span class="btn">Docs</span><span class="badge red ring">▤ 4</span><span class="moon">☾</span><span class="bug">🐞</span><span class="btn danger">Retire</span></header>
+<div class="term"><pre><b>Claude Code</b> v2.1.301
+Opus 5.5 (1M context) with high effort · Claude Max
+~/worktrees/session-manager-2700
+
+❯ You own #2700 in rajeshgoli/session-manager. Begin
+
+● Claimed #2700; reading the web Inbox and the owner’s usage.
+
+● Read inbox.js, waiting.js, owner_events (412 rows)
+
+● Writing the memo now.
+</pre></div></main>
+<div class="pop"><div class="h">Waiting on you</div>
+<div class="it"><i class="dot red"></i><b>sm-2711</b><span>Which queue should perf jobs use while the Mac is busy? I stopped until you pick.</span><time>25m</time></div>
+<div class="it hov"><i class="dot magenta"></i><b>shop-412</b><span>Retry a timed-out payment three times or once? I recommend once, then show the error.</span><time>12m</time></div>
+<div class="it"><i class="dot magenta"></i><b>Board</b><span>#2838 Pricing page rewrite can start</span><time>40m</time></div>
+<div class="it"><i class="dot magenta"></i><b>docs-88</b><span>Review: Onboarding guide, revision 3</span><time>2h</time></div>
+<div class="all">Open Inbox</div></div>
+</div></div><figcaption><b>Screen 1 · The start: you are in a terminal and the badge says 4.</b> Drawn at your 1512 × 820 window with made-up agents (this repo is public). The badge and its menu are #2699’s, unchanged except the order: blocked first, then newest first. You click shop-412’s line.</figcaption></figure>
+
+<figure class="shot"><div class="zoom"><div class="scr"><nav class="sb">
+<div class="top"><span class="brand">sm</span><span class="search">Search or jump…<span>⌘K</span></span></div>
+<div class="nav on"><i></i>Inbox<span class="n mg">2</span></div><div class="nav"><i></i>Board<span class="n am">1</span></div><div class="nav"><i></i>Queue<span class="n am">3 · 1</span></div><div class="nav"><i></i>Artifacts</div><div class="nav"><i></i>Notes</div><div class="nav"><i></i>Analytics</div><div class="nav"><i></i>History</div><div class="nav"><i></i>Guestbook</div>
+<div class="agh"><b>Agents</b><span class="mut">6 live ›</span><span class="plus">+</span></div>
+<div class="ag"><i class="dot red"></i>sm-2711<span class="st red">◆ blocked</span></div>
+<div class="ag"><i class="dot magenta"></i>shop-412<span class="st magenta">◆ asks</span></div>
+<div class="ag"><i class="dot green"></i>sm-2700<span class="st green">▶ 4m</span></div>
+<div class="ag"><i class="dot green"></i>shop-415<span class="st green">▶ 9m</span></div>
+<div class="ag"><i class="dot amber"></i>docs-88<span class="st amber">❚❚ review</span></div>
+<div class="ag"><i class="dot green"></i>sm-2716<span class="st green">2m</span></div>
+<div class="meters"><span>Claude</span><span class="mut">Week</span><u><s style="width:11%"></s></u><b>11%</b><span>Codex</span><span class="mut">Week</span><u><s style="width:32%"></s></u><b>32%</b></div>
+<div class="nav">⚙ Settings</div><div class="edge">‹</div></nav>
+<main><header class="tb"><span class="t">Inbox</span><span class="sp"></span><span class="badge red">▤ 4</span><span class="moon">☾</span><span class="bug">🐞</span><span class="btn pri">New agent</span></header>
+<div class="ib"><section class="list">
+<div class="find"><span class="q">Search threads and docs</span><span class="chip">Docs</span></div>
+<div class="sec magenta">Waiting on you <span class="c">4</span></div>
+<div class="w"><i class="dot red"></i><span class="who">sm-2711 <em>· blocked</em></span><time>25m</time><span class="what">Which queue should perf jobs use while the Mac is busy? I stopped until you pick.</span></div>
+<div class="w sel"><i class="dot magenta"></i><span class="who">shop-412 <em>· asks you</em></span><time>12m</time><span class="what">Retry a timed-out payment three times or once? I recommend once, then show the error.</span></div>
+<div class="w"><i class="dot magenta"></i><span class="who">Board <em>· ready</em></span><time>40m</time><span class="what">#2838 Pricing page rewrite can start</span></div>
+<div class="w"><i class="dot magenta"></i><span class="who">docs-88 <em>· review</em></span><time>2h</time><span class="what">Onboarding guide, revision 3</span></div>
+<div class="sec">Today</div>
+<div class="r un"><i class="ud"></i><span class="tt">#415 Search results: keep filters on Back</span><time>1h</time><span class="pv">Fixed and merged. Filters now survive Back on all three pages.</span><span class="mt"><span>shop-415 · shop-app</span></span></div>
+<div class="r un"><i class="ud"></i><span class="tt">Release notes, November</span><time>3h</time><span class="pv">Published · for your information</span><span class="mt"><span>docs-87 · 1 doc</span><span class="btn quiet">Read ›</span></span></div>
+<div class="r"><i></i><span class="tt">#2699 Web: one badge of everything waiting</span><time>5h</time><span class="pv">Merged and live. The badge reads the Inbox rows.</span><span class="mt"><span>sm-2699 · session-manager</span></span></div>
+<div class="sec">Yesterday</div>
+<div class="r"><i></i><span class="tt">#2697 Fewer phone pushes</span><time>Sun</time><span class="pv">Merged. Pushes now wait while you are on the web.</span><span class="mt"><span>sm-2697 · session-manager</span></span></div>
+</section>
+<section class="rd">
+<div class="rb"><span class="back">← sm-2700</span><span class="tt">#412 Checkout: retry a payment that timed out</span><span class="sp"></span><span class="btn">✓ Clear</span><span class="btn pri">Open terminal</span></div>
+<div class="links"><span class="pill"><i class="dot green"></i>shop-412 · Codex · Working 3m</span><span class="pill">#412 open</span><span class="pill">PR #418 · review passed</span></div>
+<div class="msgs">
+<div class="m"><div class="s">shop-412 · 9:02 am</div><div class="bd">Claimed #412. The payment client gives up after 30 s and shows a blank page. I will make the timeout visible and decide retries next.</div></div>
+<div class="m me"><div class="s">You · 9:10 am</div><div class="bd">Good. Keep the card form filled in when it fails.</div></div>
+<div class="m"><div class="s">shop-412 · Last turn · 10:31 am</div><div class="bd">Done: the form keeps its fields, and the error names the bank’s timeout. PR #418 is open and its review passed.</div></div>
+<div class="m ask"><div class="s"><b>Waiting on you</b> · shop-412 · 10:48 am</div><div class="bd"><b>Retry a timed-out payment three times or once?</b> Three retries can double-charge when the bank answers late. I recommend one retry, then show the error with a “Try again” button. Reply “once” or “three”.</div></div>
+</div>
+<div class="cmp"><span class="ta">Write to shop-412… Click a paragraph to quote it.</span><span class="btn pri">Send</span></div>
+</section></div></main>
+</div></div><figcaption><b>Screen 2 · Arriving from the badge.</b> The Inbox opens with shop-412’s row selected (teal bar) and its thread at the message that waits, marked by the magenta rule. The reply box has focus, so you can type “once” and press Send. Top right: <b>Open terminal</b>, the main action, and <b>✓ Clear</b> for when you answered somewhere else. <b>← sm-2700</b> returns to the terminal you came from. The list never moves: Waiting on you, then today’s threads. A dot marks the two for-your-information threads you have not opened.</figcaption></figure>
+
+<figure class="shot"><div class="zoom"><div class="scr"><nav class="sb">
+<div class="top"><span class="brand">sm</span><span class="search">Search or jump…<span>⌘K</span></span></div>
+<div class="nav on"><i></i>Inbox<span class="n mg">2</span></div><div class="nav"><i></i>Board<span class="n am">1</span></div><div class="nav"><i></i>Queue<span class="n am">3 · 1</span></div><div class="nav"><i></i>Artifacts</div><div class="nav"><i></i>Notes</div><div class="nav"><i></i>Analytics</div><div class="nav"><i></i>History</div><div class="nav"><i></i>Guestbook</div>
+<div class="agh"><b>Agents</b><span class="mut">6 live ›</span><span class="plus">+</span></div>
+<div class="ag"><i class="dot red"></i>sm-2711<span class="st red">◆ blocked</span></div>
+<div class="ag"><i class="dot green"></i>shop-412<span class="st green">▶ 1m</span></div>
+<div class="ag"><i class="dot green"></i>sm-2700<span class="st green">▶ 4m</span></div>
+<div class="ag"><i class="dot green"></i>shop-415<span class="st green">▶ 9m</span></div>
+<div class="ag"><i class="dot amber"></i>docs-88<span class="st amber">❚❚ review</span></div>
+<div class="ag"><i class="dot green"></i>sm-2716<span class="st green">2m</span></div>
+<div class="meters"><span>Claude</span><span class="mut">Week</span><u><s style="width:11%"></s></u><b>11%</b><span>Codex</span><span class="mut">Week</span><u><s style="width:32%"></s></u><b>32%</b></div>
+<div class="nav">⚙ Settings</div><div class="edge">‹</div></nav>
+<main><header class="tb"><span class="t">Inbox</span><span class="sp"></span><span class="badge red">▤ 3</span><span class="moon">☾</span><span class="bug">🐞</span><span class="btn pri">New agent</span></header>
+<div class="ib"><section class="list">
+<div class="find"><span class="q">Search threads and docs</span><span class="chip">Docs</span></div>
+<div class="sec magenta">Waiting on you <span class="c">3</span></div>
+<div class="w"><i class="dot red"></i><span class="who">sm-2711 <em>· blocked</em></span><time>31m</time><span class="what">Which queue should perf jobs use while the Mac is busy? I stopped until you pick.</span></div>
+<div class="w"><i class="dot magenta"></i><span class="who">Board <em>· ready</em></span><time>46m</time><span class="what">#2838 Pricing page rewrite can start</span></div>
+<div class="w"><i class="dot magenta"></i><span class="who">docs-88 <em>· review</em></span><time>2h</time><span class="what">Onboarding guide, revision 3</span></div>
+<div class="sec">Today</div>
+<div class="r"><i></i><span class="tt">#412 Checkout: retry a payment that timed out</span><time>now</time><span class="pv">You: once</span><span class="mt"><span>shop-412 · shop-app</span></span></div>
+<div class="r un"><i class="ud"></i><span class="tt">#415 Search results: keep filters on Back</span><time>1h</time><span class="pv">Fixed and merged. Filters now survive Back on all three pages.</span><span class="mt"><span>shop-415 · shop-app</span></span></div>
+<div class="r un"><i class="ud"></i><span class="tt">Release notes, November</span><time>3h</time><span class="pv">Published · for your information</span><span class="mt"><span>docs-87 · 1 doc</span><span class="btn quiet">Read ›</span></span></div>
+<div class="r"><i></i><span class="tt">#2699 Web: one badge of everything waiting</span><time>5h</time><span class="pv">Merged and live. The badge reads the Inbox rows.</span><span class="mt"><span>sm-2699 · session-manager</span></span></div>
+<div class="sec">Yesterday</div>
+<div class="r"><i></i><span class="tt">#2697 Fewer phone pushes</span><time>Sun</time><span class="pv">Merged. Pushes now wait while you are on the web.</span><span class="mt"><span>sm-2697 · session-manager</span></span></div>
+<div class="r"><i></i><span class="tt">#409 Cart: save for later</span><time>Sun</time><span class="pv">PR #411 merged; the saved list survives sign-out.</span><span class="mt"><span>shop-409 · shop-app</span></span></div>
+</section>
+<section class="rd"><div class="empty"><b>3 things wait on you</b>Select one to read and reply. Older threads are below them, by day.</div></section></div></main>
+</div></div><figcaption><b>Screen 3 · The Inbox from the sidebar, after you answered shop-412.</b> Your reply took shop-412 out of Waiting on you and the badge fell to 3; its thread moved into Today with your answer as its preview. Nothing is selected, so the reader says what waits. Scrolling the list continues through Yesterday, the weekdays, then dates, with no fold. Search covers all of history.</figcaption></figure>
+
+<figure class="shot"><div class="zoom ph"><div class="phones">
+<div><p class="cap">Today</p><div class="scr phone"><header class="tb"><span class="t">Inbox</span><span class="sp"></span><span class="moon">☾</span><span class="btn pri">New agent</span></header>
+<div class="body"><div class="seg"><span class="on">Open</span><span>Docs</span><span>Done</span></div>
+<div class="sec cyan" style="color:var(--cyan)">New <span class="c">17</span></div>
+<div class="old"><b>#415 Search results: keep filters on…</b><span>Revision 4 published</span><small>shop-415 · 1 doc, 4 revis…</small><time>1h</time><span class="rl">Read latest</span></div>
+<div class="old"><b>Release notes, November</b><span>Published · for your information</span><small>docs-87 · 1 doc, 1 revi…</small><time>3h</time><span class="rl">Read latest</span></div>
+<div class="old"><b>#409 Cart: save for later</b><span>PR #411 merged; the saved list survives…</span><small>shop-409</small><time>4h</time></div>
+<div class="old"><b>Onboarding guide</b><span>Revision 3 published</span><small>docs-88 · 1 doc, 3 revis…</small><time>2h</time><span class="rl">Read latest</span></div>
+<div class="old"><b>#2699 Web: one badge of everything…</b><span>Merged and live. The badge reads the…</span><small>sm-2699</small><time>5h</time></div>
+<div class="old"><b>#401 Payments: move keys to the vault</b><span>Revision 2 published</span><small>shop-401 · 1 doc, 2 revis…</small><time>6h</time><span class="rl">Read latest</span></div>
+<div class="old"><b>#398 Sign-in: remember the device</b><span>All done. I retired after merging.</span><small>shop-398</small><time>7h</time></div>
+</div>
+<div class="tabs"><span>Agents</span><span>Board</span><span class="on">Inbox</span><span>Queue</span><span>Artifacts</span><span>Notes</span><span>Settings</span></div></div></div>
+<div><p class="cap">Proposed: the list</p><div class="scr phone"><header class="tb"><span class="t">Inbox</span><span class="sp"></span><span class="mut">⌕</span><span class="badge red">▤ 4</span><span class="btn pri">New agent</span></header>
+<div class="body">
+<div class="sec magenta">Waiting on you <span class="c">4</span></div>
+<div class="w"><i class="dot red"></i><span class="who">sm-2711 <em>· blocked</em></span><time>25m</time><span class="what">Which queue should perf jobs use while the Mac is busy? I stopped until you pick.</span></div>
+<div class="w"><i class="dot magenta"></i><span class="who">shop-412 <em>· asks you</em></span><time>12m</time><span class="what">Retry a timed-out payment three times or once? I recommend once, then show the error.</span></div>
+<div class="w"><i class="dot magenta"></i><span class="who">Board <em>· ready</em></span><time>40m</time><span class="what">#2838 Pricing page rewrite can start</span></div>
+<div class="w"><i class="dot magenta"></i><span class="who">docs-88 <em>· review</em></span><time>2h</time><span class="what">Onboarding guide, revision 3</span></div>
+<div class="sec">Today</div>
+<div class="r un"><i class="ud"></i><span class="tt">#415 Search results: keep filters…</span><time>1h</time><span class="pv">Fixed and merged. Filters now survive…</span></div>
+<div class="r un"><i class="ud"></i><span class="tt">Release notes, November</span><time>3h</time><span class="pv">Published · for your information</span></div>
+<div class="r"><i></i><span class="tt">#2699 Web: one badge of everything…</span><time>5h</time><span class="pv">Merged and live.</span></div>
+</div>
+<div class="tabs"><span>Agents</span><span>Board</span><span class="on">Inbox</span><span>Queue</span><span>Artifacts</span><span>Notes</span><span>Settings</span></div></div></div>
+<div><p class="cap">Proposed: a waiting thread</p><div class="scr phone"><header class="tb"><span class="back" style="color:var(--accent);font-size:15px">← Inbox</span><span class="sp"></span><span class="btn">✓</span><span class="btn pri">Terminal</span></header>
+<div class="rd"><div class="links" style="flex-direction:column;gap:6px"><b style="font-size:16px">#412 Checkout: retry a payment that timed out</b><span><span class="pill"><i class="dot green"></i>shop-412 · Working 3m</span> <span class="pill">PR #418</span></span></div>
+<div class="msgs">
+<div class="m"><div class="s">shop-412 · Last turn · 10:31 am</div><div class="bd">Done: the form keeps its fields, and the error names the bank’s timeout. PR #418 is open and its review passed.</div></div>
+<div class="m ask"><div class="s"><b>Waiting on you</b> · 10:48 am</div><div class="bd"><b>Retry a timed-out payment three times or once?</b> Three retries can double-charge when the bank answers late. I recommend one retry, then show the error with a “Try again” button.</div></div>
+</div>
+<div class="cmp"><span class="ta idle">Write to shop-412…</span><span class="btn pri">Send</span></div></div>
+<div class="tabs"><span>Agents</span><span>Board</span><span class="on">Inbox</span><span>Queue</span><span>Artifacts</span><span>Notes</span><span>Settings</span></div></div></div>
+</div></div><figcaption><b>Screen 4 · Phone width, 390 px: today, then proposed.</b> Left, today’s Open list with made-up rows of the same kinds as yours: bold “New 17”, mostly revisions, each with a filled button. Middle, the proposed list: what waits, then today. The magnifier opens search with the Docs chip. Right, a thread opened from Waiting on you: back, ✓ Clear, and Terminal at the top right; the waiting message in view; the keyboard does not pop up until you tap the reply box. The phone app draws the same parts in its native style.</figcaption></figure>
+
+<h3>What leaves or folds</h3>
+<table>
+<thead><tr><th style="width:26%">Today</th><th style="width:22%">Becomes</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Groups: Blocked on you, Needs you, New, Finished, Earlier</td><td>Waiting on you, then History by day</td><td>“New” and “Finished” count things that do not wait on you, so the Inbox disagrees with the badge. Blocked still leads, in red, inside Waiting on you.</td></tr>
+<tr><td>“Folded · 740 threads” toggle</td><td>Gone; history scrolls back by day</td><td>#2249 found 16 of 30 messages hidden in this fold. Waiting items can never fold now, because they are pinned above history whatever happened to their agent.</td></tr>
+<tr><td>Open / Docs / Done switch</td><td>Search box and a Docs chip</td><td>Done is gone (below). Docs survives as a chip so every doc stays findable, including retired agents’ docs.</td></tr>
+<tr><td>Done (<kbd>e</kbd>), swipe to Done on the phone</td><td>✓ Clear, only on waiting items</td><td>3 web and 18 phone uses, none since 2 November. A for-your-information row needs no clearing, because it carries no count.</td></tr>
+<tr><td>Archive (<kbd>y</kbd>) and Unarchive</td><td>Gone</td><td>6 uses, all on 16–17 October. Old archived threads simply sit in history at their date.</td></tr>
+<tr><td>Retire… in the thread bar</td><td>Gone; Open terminal takes the corner</td><td>0 of 375 retires came from the Inbox; you retire from the terminal bar.</td></tr>
+<tr><td>Board row (one row for all Board pings)</td><td>Waiting rows “Board · #N can start”</td><td>Each waiting Board event is its own line, as in the badge; the rest stay on the Board page.</td></tr>
+<tr><td>Filled “Read latest” on every doc row</td><td>A quiet “Read ›” link on doc rows; Review or Read latest at the reader’s top right</td><td>Four teal buttons in one screen compete with the rows that wait.</td></tr>
+<tr><td>Centred full-width list that narrows on open</td><td>Two fixed panes</td><td>The list stays put; your eye does not have to find it again.</td></tr>
+</tbody>
+</table>
+<p><b>What stays.</b> The thread view itself: its links row (agent, ticket, pull request, jobs), the doc card with Read latest and Review, quoting a paragraph by clicking it, choosing which agent a reply goes to, and “PR #n has no reviewer” cards. Unread rules are today’s: opening a thread marks its messages read; replying, ✓, or typing to the agent in its terminal clears an ask.</p>
+
+<h3>The phone</h3>
+<p><b>I recommend the phone app take the same two parts, keep its native look, and ship one ticket after the web.</b> The phone Inbox is the one you use more (70 thread-days and 58 replies against the web Inbox’s 42 and 3), and it carries the same clutter: the same groups, the same 740-thread fold, a Done swipe you stopped using on 2 November. Pushes already do the badge’s job on the phone; tapping one opens what it opens today. The Inbox tab’s count becomes the waiting count, so the phone, the web badge and both Inboxes show one number. Shipping the web first lets you live with the layout for a few days before the app follows. The phone you have installed keeps working throughout: the server keeps today’s Inbox response for it until the new app is installed (Appendix C).</p>
+
+<h3>Fit with the badge trial</h3>
+<p>#2699’s badge is on trial now, with the sidebar’s Inbox and Board counts kept beside it for comparison. This redesign works whichever way the trial goes, because its top section is the badge’s list.</p>
+<ul>
+<li><b>If you keep the badge:</b> drop the sidebar Inbox count. Today it counts a different set (asks and review requests, but not Board events, follows or unread messages), so it and the badge show different numbers for the same moment. The sidebar Inbox link stays as navigation. The Board count stays; it counts Board work, not your attention.</li>
+<li><b>If you drop the badge:</b> the sidebar Inbox count becomes the waiting count, red when something is blocked, and the Inbox’s Waiting on you section is the list behind it.</li>
+<li><b>Judging the trial:</b> I add a tag to badge clicks so a week of use shows how often you open items from the badge versus the sidebar and the agent panel (Appendix B.9). I suggest you decide after seven days of the trial.</li>
+</ul>
+
+<h3>Risks</h3>
+<ul>
+<li><b>A stopped agent’s last word does not count.</b> Seven of today’s seventeen “New” rows were last messages from agents no longer running. Under the badge’s rule they do not wait on you unless the agent asked for an answer; they appear at the top of Today with a dot. If you want a stopped agent’s ordinary last message counted, that is a change to the badge’s rule, not to this layout.</li>
+<li><b>The order of a long waiting list.</b> With twenty items waiting, blocked-then-newest pushes old asks down. The age on each line shows it; I do not add a second sort.</li>
+<li><b>Losing Done for people who used it to tidy.</b> There is nothing to tidy: history has no count, and waiting items leave on their own when answered.</li>
+</ul>
+
+<h3>FAQ — what changed since the last revision</h3>
+<p>This is the first revision.</p>
+
+<!-- memo-print-scope keys on this divider: everything after it is hidden when printing
+     "memo only". Keep it immediately before the appendices, or the toggle prints everything. -->
+<hr class="appendix-divider">
+<h2>Appendices</h2>
+
+<h3>A. Requirement map</h3>
+<p>Every memo requirement, where it is specified, and the code it lands in. Paths are under <code>crates/sm-server/src/</code> unless stated.</p>
+<table>
+<thead><tr><th>Memo requirement</th><th>Spec</th><th>Code location</th><th>Test</th></tr></thead>
+<tbody>
+<tr><td>One waiting list for badge, web Inbox, phone tab</td><td>C.1, C.2</td><td>new <code>http/inbox/waiting.rs</code>; <code>http/inbox.rs</code> (<code>inbox_listing</code>); <code>web/waiting.js</code> reads it</td><td><code>tests/owner_message_http.rs</code>; <code>tests/web/waiting.test.mjs</code></td></tr>
+<tr><td>Blocked first, then newest, in badge menu and Inbox</td><td>C.2</td><td><code>waiting.rs</code> sort; <code>waiting.js</code> drops its own sort</td><td>server unit test on order</td></tr>
+<tr><td>History by day, all the way back, no fold</td><td>B.3, C.3</td><td><code>http/inbox.rs</code> paging; <code>web/inbox.js</code> day headers and scroll paging</td><td>HTTP test for <code>before</code> cursor; web test for headers</td></tr>
+<tr><td>Search and Docs chip</td><td>B.4, C.3</td><td><code>http/inbox.rs</code> <code>q</code>, <code>kind</code></td><td>HTTP test</td></tr>
+<tr><td>For-your-information dot, no count</td><td>B.3, C.3 (<code>unread</code>)</td><td><code>http/inbox/work_threads.rs</code> sets <code>unread</code></td><td>HTTP test</td></tr>
+<tr><td>Remove Done, Archive, Folded, switch, Retire, Board row</td><td>B.6</td><td><code>web/inbox.js</code>, <code>web/app.css</code></td><td><code>scripts/test-web-history-inbox.mjs</code> updated</td></tr>
+<tr><td>✓ Clear on waiting items</td><td>B.5</td><td><code>web/inbox.js</code>; endpoints exist</td><td>web test</td></tr>
+<tr><td>Arrival from badge: selected, in view, at the waiting message, reply focused, ← back</td><td>B.2</td><td><code>web/inbox.js</code>, <code>web/waiting.js</code>, <code>web/ui.js</code> (<code>navigate</code> state)</td><td>web test</td></tr>
+<tr><td>Two fixed panes; reader empty state</td><td>B.1</td><td><code>web/app.css</code> <code>.inbox-layout</code></td><td>screenshot check at 1512 × 820 and 390 × 844</td></tr>
+<tr><td>Top-right action: Open terminal / Review / Read latest</td><td>B.5</td><td><code>web/inbox.js</code></td><td>web test</td></tr>
+<tr><td>Phone app parity</td><td>D</td><td><code>android-app/…/ui/inbox/InboxScreen.kt</code>, <code>InboxViewModel.kt</code></td><td><code>InboxModelsTest.kt</code></td></tr>
+<tr><td>Sidebar Inbox count after the trial</td><td>B.8</td><td><code>web/app.js</code> <code>badges()</code></td><td>web test</td></tr>
+<tr><td>Badge-click tag for judging the trial</td><td>B.9</td><td><code>web/waiting.js</code>, <code>web/ui.js</code>, <code>owner_events.rs</code> (<code>parse_nav</code>)</td><td><code>owner_events/tests.rs</code></td></tr>
+<tr><td>Installed phone keeps working</td><td>C.4</td><td><code>http/inbox.rs</code> keeps the old shape without <code>layout=2</code></td><td>existing tests unchanged</td></tr>
+</tbody>
+</table>
+
+<h3>B. Web behaviour</h3>
+<h4>B.1 Layout</h4>
+<ul>
+<li>Desktop (wider than the existing phone breakpoint in <code>app.css</code>): <code>.inbox-layout</code> is always two columns, list <code>27.5rem</code> (440 px) and reader. The <code>reading</code> class no longer changes the grid. The list scrolls on its own; the reader scrolls its thread on its own.</li>
+<li>With nothing selected the reader shows an empty state: “N things wait on you” and “Select one to read and reply. Older threads are below them, by day.” With nothing waiting: “Nothing waits on you” and “Older threads are in the list, by day.”</li>
+<li>Phone width: one column, as today. The list shows; selecting a row shows the reader full width with “← Inbox”.</li>
+<li>The page top bar keeps the app-wide corner: badge, moon, bug, New agent.</li>
+</ul>
+<h4>B.2 Arriving from a badge item</h4>
+<ul>
+<li>The badge menu navigates to <code>/inbox?open=work:&lt;thread_key&gt;</code> or <code>/inbox?open=thread:&lt;session_id&gt;</code> (today’s links, <code>waiting.js</code> <code>inboxPath</code>). Allow prompts go to <code>/terminal/&lt;id&gt;</code> and Board items to the Board lane URL, unchanged.</li>
+<li>The list marks the matching row selected and calls <code>scrollIntoView({block: 'nearest'})</code> on it once, after the first load. If the opened thread is not in the loaded list (an old history thread), the reader still opens it and the list is not paged to find it.</li>
+<li>The thread opens at the waiting message: the server marks it (<code>waiting_item_id</code> on the thread response, C.5); the reader scrolls it to centre and draws the magenta rule and “Waiting on you” label on it until it stops waiting. Without a waiting message, the thread opens at the bottom, as today. An explicit <code>at=</code> parameter still wins.</li>
+<li>On a desktop, when the waiting item is a message or blocked ask, the reply box takes focus with <code>preventScroll</code>. Never on phone width.</li>
+<li><b>← back:</b> when the Inbox was reached by in-app navigation from another page, the reader bar starts with “← &lt;that page’s title&gt;” (for a terminal, the agent’s name) and calls <code>history.back()</code>. <code>navigate()</code> in <code>ui.js</code> records the previous page’s title in <code>history.state</code>. Reached any other way, there is no back button on a desktop.</li>
+</ul>
+<h4>B.3 The list</h4>
+<ol>
+<li>Search box (“Search threads and docs”) and a Docs chip.</li>
+<li>“Waiting on you” header in magenta with the count. One row per waiting item: tone dot (red blocked, magenta others), who (agent name, “Board”, or the thread title when no agent), a quiet kind label (blocked · asks you · message · review · Allow prompt · ready · lane done · auto-start failed · follow), age, and up to two lines of “what”. Clicking opens it exactly as the badge menu does. Empty: the header reads “Nothing waits on you” in green and no rows follow.</li>
+<li>History, in day sections by your local time: Today, Yesterday, then weekday names for the last seven days, then “Nov 20”-style dates, then month and year past a year. Each row: title (ticket or PR number and title, doc title, or agent name), one line of preview, then agents and repo, age at right. Rows with <code>unread</code> show a 7 px cyan dot and a bold title. Doc rows show a quiet “Read ›” link that opens the newest revision.</li>
+<li>Scrolling within 600 px of the end loads the next page (<code>before</code> cursor, C.3) until <code>next_before</code> is null.</li>
+<li>A thread that is waiting does not also appear in history.</li>
+</ol>
+<h4>B.4 Search</h4>
+<ul>
+<li>Typing filters on the server after 250 ms (<code>q</code>); the waiting section hides while a query or the Docs chip is active, and the header reads “Results”. Clearing both restores the list.</li>
+<li>Matches title, preview, agent names, repo, and ticket or PR number (“412” and “#412” both match).</li>
+<li>The Docs chip sets <code>kind=doc</code>: threads holding at least one doc. In this mode a row click opens the newest revision in the reader, as today’s Docs list does, and a “Thread” link opens the thread.</li>
+</ul>
+<h4>B.5 The reader bar</h4>
+<ul>
+<li>Left: ← back (B.2) or ← Inbox (phone width), then the thread title.</li>
+<li>Right, left to right: <b>✓ Clear</b> while the thread is waiting, then the main action. ✓ Clear calls <code>POST /sessions/&lt;id&gt;/needs-you/answered</code> when the thread’s live agent has a dismissible ask (<code>facts.you.dismissible</code>, today’s “✓ Answered”), else <code>POST /inbox/done</code> for the thread (the existing Done mark, now only reachable this way). Main action: <b>Open terminal</b> (<code>/terminal/&lt;id&gt;</code>) when the thread’s newest-sender agent is live; else <b>Review</b> when the thread’s doc status is review requested (opens <code>&lt;doc&gt;#sm-review</code>); else <b>Read latest</b> when the thread has a doc; else nothing.</li>
+<li>The thread body keeps today’s links row and doc card; the doc card’s own buttons stay.</li>
+<li>After ✓ Clear or a reply removes the last waiting item of the open thread, the selection stays on it; the row moves into history on the next refresh (no auto-advance; there is no Done to advance from).</li>
+</ul>
+<h4>B.6 Removed from <code>web/inbox.js</code></h4>
+<p>The <code>Seg</code> filter, <code>GROUPS</code> and <code>GROUP_LABELS</code> headings, the fold toggle and its <code>sm-inbox-folded-open</code> storage key, Done and Archive buttons and the <code>e</code> and <code>y</code> shortcuts, the row-level Archive action, Retire… and its confirm, the Board row (its rows no longer arrive, C.3), and filled “Read latest” buttons on rows. <code>shownRows</code> and <code>nextRow</code> go with them; their tests are replaced.</p>
+<h4>B.7 Refresh</h4>
+<p>The list polls every 30 s as today and on <code>inbox-changed</code>. The rail’s shared <code>inbox</code> poll switches to <code>layout=2</code> and first page only, so the badge and the Inbox share one fetch.</p>
+<h4>B.8 Sidebar Inbox count</h4>
+<p>During the trial unchanged (<code>app.js</code> <code>badges()</code>). After your decision: keep badge → remove the <code>inbox</code> entry from <code>badges()</code>; drop badge → set it to <code>{count: waiting.length, tone: any blocked ? 'red' : 'magenta'}</code>.</p>
+<h4>B.9 Measurement</h4>
+<ul>
+<li>The badge menu’s navigation sends <code>x-sm-nav: badge</code> on its first request; <code>owner_events::parse_nav</code> accepts <code>badge</code>.</li>
+<li>The Inbox list request sends <code>x-sm-screen: inbox</code> (today) and the thread request records which section the row was in, by sending <code>x-sm-screen: inbox/waiting</code> or <code>inbox/history</code>.</li>
+<li>Search is logged as <code>inbox.search</code> without the query text.</li>
+</ul>
+
+<h3>C. Server</h3>
+<h4>C.1 One rule</h4>
+<p>The waiting rule moves from <code>web/waiting.js</code> (<code>waitingItems</code>) to the server, unchanged in substance, so the phone can use it:</p>
+<ol>
+<li>For each session in the watch state that is not a shell, not stopped, and has <code>facts.you</code>: skip an ordinary message (<code>kind == message</code>) that is read; otherwise one item. Tone red when <code>facts.you.kind == blocked</code>, else magenta. Target: <code>terminal:&lt;id&gt;</code> for an Allow prompt; else the work thread whose row has this <code>session_id</code> and is not done; else <code>thread:&lt;id&gt;</code>. Text: first line of <code>facts.you.text</code> with “+N more” when <code>facts.you.more</code>.</li>
+<li>For each Inbox row not done, whose <code>cause_session</code> did not produce an item in step 1: the Board row when it has unread pinged events (one item per unread pinged Board notice, each with its lane URL, replacing today’s one-row item); a follow row in group <code>new</code>; a message row in group <code>blocked</code> or <code>needs_you</code>.</li>
+<li>Order: red before magenta, then newest first by <code>at</code>.</li>
+</ol>
+<p>Example: sm-2711 ran <code>sm blocked</code> 25 min ago; shop-412 sent an ask 12 min ago; one Board Ready ping is unseen from 40 min ago; docs-88 requested review 2 h ago. Items: sm-2711 (red), shop-412, Board #2838, docs-88. If shop-412’s ask had been an ordinary message you already read, it would not appear.</p>
+<h4>C.2 Item shape</h4>
+<pre><code>{ "key": "agent:5f2a91c0" | "row:ticket:acme/shop-app#412" | "board:&lt;notice_id&gt;",
+  "who": "shop-412", "kind": "blocked|ask|message|review|prompt|ready|lane_done|auto_start_failed|follow",
+  "what": "Retry a timed-out payment three times or once? …", "at": "2026-11-30T18:48:00Z",
+  "tone": "red|magenta", "open": "/inbox?open=work:ticket:acme%2Fshop-app%23412",
+  "thread_key": "ticket:acme/shop-app#412" | null, "session_id": "5f2a91c0" | null,
+  "clear": "answered|done|none" }</code></pre>
+<p><code>open</code> is the path the badge menu and the Inbox both navigate to; <code>clear</code> says which endpoint ✓ Clear calls (B.5).</p>
+<h4>C.3 <code>GET /inbox?format=json&amp;layout=2</code></h4>
+<pre><code>{ "waiting": [ item, … ],              // C.1 order; omitted when q or kind is set
+  "rows": [ row, … ],                   // history page, newest first, waiting threads excluded
+  "next_before": "2026-11-28T03:10:00Z|ticket:…" | null }</code></pre>
+<ul>
+<li>Query: <code>before</code> (cursor, exclusive; pair of <code>newest_at</code> and <code>thread_key</code> to break ties), <code>limit</code> (default 50, max 200), <code>q</code>, <code>kind=doc</code>.</li>
+<li>Rows are today’s <code>InboxRow</code> plus <code>unread: bool</code> (true when today’s group would be <code>new</code> or <code>finished</code>), across all threads including those today’s code folds as ended or archived. The Board row is excluded.</li>
+<li>The first page is what the rail polls, so it must stay as cheap as today’s Open list; later pages and search may cost more.</li>
+</ul>
+<h4>C.4 Compatibility</h4>
+<p>Without <code>layout=2</code>, <code>/inbox?format=json</code> returns today’s shape and groups, so the installed phone app keeps working. Remove the old shape in a follow-up after the phone ticket ships and you have installed the new app (the app sends its version on each request).</p>
+<h4>C.5 Thread response</h4>
+<p><code>/inbox/thread/&lt;key&gt;</code> and <code>/inbox/agent/&lt;id&gt;</code> gain <code>waiting_item_id</code>: the DOM id of the newest item that makes the thread wait (the message id for an ask or message; the doc revision card for a review), or null.</p>
+<h4>C.6 Persisted state</h4>
+<p>No migration. Done marks (<code>done_items</code>) keep excluding answered asks from step 2 of C.1 and are still written by ✓ Clear for row-only items. Archive marks are no longer read by the new layout and no longer written; history shows archived threads at their date.</p>
+
+<h3>D. Phone app</h3>
+<ul>
+<li><code>InboxViewModel.kt</code> requests <code>layout=2</code>; <code>InboxScreen.kt</code> draws “Waiting on you” rows and day-sectioned history with the same text rules as B.3, in the app’s native components and colours.</li>
+<li>Swipe right on a waiting row calls the item’s <code>clear</code> endpoint; history rows do not swipe. The filter chips go; a search icon in the top bar opens a search field with the Docs chip.</li>
+<li>The Inbox tab’s badge shows <code>waiting.length</code>, red when any item is red.</li>
+<li>Notification taps keep opening what they open today (<code>NoticePush.kt</code>, <code>MainActivity.kt</code>). A thread opened from Waiting on you (<code>ThreadScreen.kt</code>) scrolls to <code>waiting_item_id</code>.</li>
+<li>Back from a thread returns to the list at its previous scroll position.</li>
+</ul>
+
+<h3>E. Tickets, in order</h3>
+<table>
+<thead><tr><th>#</th><th>Ticket</th><th>Seat</th><th>Starts after</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Server: one waiting list and paged, searchable history (<code>layout=2</code>, C.1–C.5); badge reads it; badge-click tag (B.9).</td><td>Mid: Opus, high</td><td>#2700 approved</td></tr>
+<tr><td>2</td><td>Web Inbox: two panes, Waiting on you plus history, search, ✓ Clear, reader bar, arrival from the badge (B.1–B.7).</td><td>Mid: Opus, high</td><td>1</td></tr>
+<tr><td>3</td><td>Phone app Inbox to the same structure (D).</td><td>Mid: Opus, high</td><td>2, plus a few days of your use</td></tr>
+<tr><td>4</td><td>After the trial verdict: sidebar Inbox count (B.8); retire the old Inbox response (C.4).</td><td>Low: Sonnet, high</td><td>2, 3 and your decision</td></tr>
+</tbody>
+</table>
+
+<h3>F. Data and queries</h3>
+<p>Database: <code>~/.local/share/claude-sessions/message_queue.db</code>, table <code>owner_events</code>, opened read-only with <code>?immutable=1</code>. Window 15 October to 30 November 2026.</p>
+<ul>
+<li><b>Thread-days by place:</b> distinct <code>(target_id, local date)</code> for <code>action in ('inbox.thread','inbox.agent')</code>; web Inbox page is <code>screen like 'inbox%'</code>; web agent panel is <code>screen = 'session/detail'</code>; phone is <code>surface = 'android'</code> excluding <code>screen = 'doc'</code> (the document reader fetching its own thread while you read a doc: 462 rows over 23 threads).</li>
+<li><b>Replies:</b> <code>inbox.reply</code> by surface and screen: web 28 from the agent panel, 3 from the Inbox, 3 unrecorded; phone 58.</li>
+<li><b>Time share:</b> consecutive foreground events per surface, each credited to its screen until the next event, capped at five minutes; visits are changes of top-level screen.</li>
+<li><b>Today’s list:</b> <code>GET /inbox?format=json</code> on the live server at 7 p.m. Pacific, 30 November: 775 rows (17 new, 18 earlier, 740 folded, of which 732 ended and 8 archived); <code>/watch/state</code> showed no live agent with an ask.</li>
+<li><b>Inflow:</b> <code>owner_push.db</code> <code>owner_notices</code> since 16 November by <code>kind</code>.</li>
+</ul>
+
+<h3>Z. FAQ</h3>
+<p><b>Why not drop the Inbox list and keep only the badge menu?</b> The menu has room for one line per item and no history. On the phone the Inbox list is the menu, and you open it most days. A two-part list costs little once the waiting section is the badge’s own list.</p>
+<p><b>Why not open badge items in a side panel over the terminal instead of the Inbox?</b> #2699 chose the Inbox as the one container, and a side panel would make two places where a thread can open with two sets of controls. ← back returns you to the terminal, still attached, in one click.</p>
+<p><b>Why “Open terminal” rather than “Reply” in the corner?</b> The reply box is already on screen and focused; the corner is for the next step, and the data says you answer agents mostly in their terminal (41 of 45 ✓ marks, 330 of 375 retires, and most typing).</p>
+<p><b>Where did the agent’s details panel thread go?</b> Nowhere; it stays as it is. It is where you read most threads on the web, and this memo does not change it. The Inbox and the panel share the same thread view.</p>
+<p><b>Does History the page change?</b> No. The History page lists past agents; the Inbox’s history lists past threads. Merging them is a separate question.</p>
+
+<!-- memo-dark-mode: screen-only dark theme + toggle. Print always uses the light palette.
+     The block is self-contained and appended to every memo that uses the house tokens;
+     it only overrides custom properties, so the original stylesheet stays untouched. -->
+<style id="memo-dark-style">
+  :root[data-theme="dark"] {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+  }
+  @media screen and (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+    }
+  }
+  #memo-theme-toggle, #memo-print-toggle {
+    position: fixed; top: .8rem; right: .8rem; z-index: 10;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: .78rem; line-height: 1;
+    color: var(--ink-2); background: var(--surface-2);
+    border: 1px solid var(--rule); border-radius: 999px;
+    padding: .45em .9em; cursor: pointer;
+  }
+  #memo-print-toggle { right: 6.2rem; }
+  #memo-theme-toggle:hover, #memo-print-toggle:hover { color: var(--ink); border-color: var(--ink-3); }
+  @media print {
+    #memo-theme-toggle, #memo-print-toggle { display: none; }
+    :root[data-theme="dark"] {
+      --ink: #0b0b0b; --ink-2: #52514e; --ink-3: #8a8880; --ink2: #52514e;
+      --surface: #fcfcfb; --surface-2: #f4f3f0; --surface2: #f4f3f0;
+      --rule: #e2e1dc;
+      --blue: #2a78d6; --orange: #eb6834; --red: #e34948;
+      --green: #008300; --violet: #4a3aa7;
+    }
+  }
+</style>
+<script>
+(function () {
+  var root = document.documentElement;
+  var KEY = 'memo-theme';
+  var saved = null;
+  if (!window.frameElement) {
+    try { saved = localStorage.getItem(KEY); } catch (e) {}
+    if (saved === 'dark' || saved === 'light') root.setAttribute('data-theme', saved);
+  }
+  function isDark() {
+    return root.getAttribute('data-theme') === 'dark' ||
+      (!root.hasAttribute('data-theme') && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+  var btn = document.createElement('button');
+  btn.id = 'memo-theme-toggle';
+  btn.type = 'button';
+  function label() {
+    btn.textContent = isDark() ? '☀︎ Light' : '☾ Dark';
+  }
+  btn.onclick = function () {
+    var dark = isDark();
+    root.setAttribute('data-theme', dark ? 'light' : 'dark');
+    if (!window.frameElement) {
+      try { localStorage.setItem(KEY, dark ? 'light' : 'dark'); } catch (e) {}
+    }
+    label();
+  };
+  new MutationObserver(label).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', label);
+  label();
+  document.body.appendChild(btn);
+  var pbtn = document.createElement('button');
+  pbtn.id = 'memo-print-toggle';
+  pbtn.type = 'button';
+  function plabel() {
+    pbtn.textContent = root.getAttribute('data-print') === 'all' ? '⎙ Print: all' : '⎙ Print: memo only';
+  }
+  pbtn.onclick = function () {
+    if (root.getAttribute('data-print') === 'all') { root.removeAttribute('data-print'); } else { root.setAttribute('data-print', 'all'); }
+    plabel();
+  };
+  plabel();
+  document.body.appendChild(pbtn);
+})();
+</script>
