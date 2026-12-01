@@ -43,7 +43,7 @@ fn pause_failing(store: &PacerStore) -> anyhow::Result<()> {
         }
         let recent =
             store.recent_launches_of(&target.name, quota_pacer::FAILURES_TO_PAUSE as i64)?;
-        if let Some(reason) = quota_pacer::pause_reason(&recent) {
+        if let Some(reason) = quota_pacer::pause_reason(&target, &recent) {
             eprintln!("quota pacer: {}: {reason}", target.name);
             store.set_paused(&target.name, Some(reason))?;
         }
@@ -51,8 +51,14 @@ fn pause_failing(store: &PacerStore) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Serializes ticks: two overlapping ticks would both spend the same pace.
+static TICK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One pacer tick. A dry run plans without launching or moving cursors.
 pub(super) fn tick(state: &AppState, dry_run: bool) -> anyhow::Result<Plan> {
+    let _tick = TICK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let store = store(state);
     let in_flight = reconcile(state, &store)?;
     if !dry_run {
@@ -269,6 +275,7 @@ pub(super) async fn post_target(
     let store = store(&state);
     let mut target = payload.target;
     target.paused_reason = None;
+    target.failures_since = None;
     target.cursors = BTreeMap::new();
     target.created_at = now_rfc3339();
     let saved = tokio::task::spawn_blocking(move || store.put_target(target, payload.replace))

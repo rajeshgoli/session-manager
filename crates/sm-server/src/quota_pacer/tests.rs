@@ -128,6 +128,7 @@ fn target(name: &str, rotation: &[&str], seats: u32) -> Target {
         )]),
         cursors: BTreeMap::new(),
         paused_reason: None,
+        failures_since: None,
         created_at: String::new(),
     }
 }
@@ -367,6 +368,28 @@ fn a_scoped_window_charges_only_its_models() {
 }
 
 #[test]
+fn a_scoped_window_that_cannot_price_its_model_holds_the_launch() {
+    // The Fable window applies but has no seat to price from; the overall
+    // window could scale Fable from Opus. Without a price in every window
+    // that charges it, Fable does not launch.
+    let mut scoped = weekly(&[]);
+    scoped.window_kind = "weekly_scoped".to_owned();
+    scoped.window_scope = Some("Fable".to_owned());
+    let plan = plan(
+        &report(vec![weekly(&[("claude-opus-5-5", 0.24)]), scoped], &[]),
+        &[target("fable", &["claude-fable-5-2"], 1)],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    assert!(account.launches.is_empty());
+    assert!(account
+        .notes
+        .iter()
+        .any(|n| n.contains("no seat rate for claude-fable-5-2")));
+}
+
+#[test]
 fn paused_targets_and_other_providers_are_left_alone() {
     let mut paused = target("rounds", &["claude-opus-5-5"], 1);
     paused.paused_reason = Some("broken".to_owned());
@@ -404,15 +427,22 @@ fn three_failed_launches_in_a_row_pause_the_target() {
         launch("2", None, Some("cwd missing")),
         launch("1", Some("timed_out"), None),
     ];
-    let reason = pause_reason(&failing).unwrap();
+    let rounds = target("rounds", &["claude-opus-5-5"], 1);
+    let reason = pause_reason(&rounds, &failing).unwrap();
     assert!(reason.contains("3 failed launches") && reason.contains("last: failed, job job-3"));
     let recovered = [
         launch("3", Some("failed"), None),
         launch("2", Some("succeeded"), None),
         launch("1", Some("failed"), None),
     ];
-    assert_eq!(pause_reason(&recovered), None);
-    assert_eq!(pause_reason(&failing[..2]), None);
+    assert_eq!(pause_reason(&rounds, &recovered), None);
+    assert_eq!(pause_reason(&rounds, &failing[..2]), None);
+    // Resumed after launch 1: only two failures count since.
+    let resumed = Target {
+        failures_since: Some("2026-12-01T01:30:00Z".to_owned()),
+        ..rounds
+    };
+    assert_eq!(pause_reason(&resumed, &failing), None);
 }
 
 #[test]

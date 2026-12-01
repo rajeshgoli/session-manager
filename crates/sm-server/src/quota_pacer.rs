@@ -60,6 +60,10 @@ pub struct Target {
     pub cursors: BTreeMap<String, usize>,
     #[serde(default)]
     pub paused_reason: Option<String>,
+    /// Launches before this time no longer count toward a pause: set on
+    /// resume and on `--replace`.
+    #[serde(default)]
+    pub failures_since: Option<String>,
     #[serde(default)]
     pub created_at: String,
 }
@@ -245,15 +249,21 @@ fn model_matches_scope(model: &str, scope: &str) -> bool {
     model == scope || model.contains(&scope) || scope.contains(&model)
 }
 
-/// Per-seat points per hour of `model` in `budget`, and the model it was
-/// scaled from when the week has no seat of `model`. A scoped window
-/// charges only models in its scope; the overall window charges the rest.
-fn seat_rate(budget: &mut WindowBudget, provider: &str, model: &str) -> Option<f64> {
+/// Per-seat points per hour of `model` in `budget`: `None` when the window
+/// does not charge `model` (a scoped window charges only models in its
+/// scope), `Some(None)` when it does but cannot price it. A model with no
+/// seat this week is scaled from the dearest seen one, recorded in
+/// `priced_from`.
+fn seat_rate(budget: &mut WindowBudget, provider: &str, model: &str) -> Option<Option<f64>> {
     if let Some(scope) = &budget.window_scope {
         if !model_matches_scope(model, scope) {
             return None;
         }
     }
+    Some(scaled_seat_rate(budget, provider, model))
+}
+
+fn scaled_seat_rate(budget: &mut WindowBudget, provider: &str, model: &str) -> Option<f64> {
     if let Some(rate) = budget.seat_points_per_hour.get(model) {
         return Some(*rate);
     }
@@ -276,21 +286,20 @@ fn seat_rate(budget: &mut WindowBudget, provider: &str, model: &str) -> Option<f
     Some(rate)
 }
 
-/// Prices `model` against every window that charges it: `None` when no
-/// window can.
+/// Prices `model` against every window that charges it: `None` when any
+/// such window cannot price it, or none charges it.
 fn launch_costs(
     budgets: &mut [WindowBudget],
     provider: &str,
     model: &str,
     seats: u32,
 ) -> Option<Vec<(usize, f64)>> {
-    let costs = budgets
-        .iter_mut()
-        .enumerate()
-        .filter_map(|(index, budget)| {
-            seat_rate(budget, provider, model).map(|rate| (index, rate * f64::from(seats)))
-        })
-        .collect::<Vec<_>>();
+    let mut costs = Vec::new();
+    for (index, budget) in budgets.iter_mut().enumerate() {
+        if let Some(rate) = seat_rate(budget, provider, model) {
+            costs.push((index, rate? * f64::from(seats)));
+        }
+    }
     (!costs.is_empty()).then_some(costs)
 }
 
@@ -632,6 +641,7 @@ impl PacerStore {
             }
             target.cursors = existing.cursors;
             target.created_at = existing.created_at;
+            target.failures_since = Some(now_rfc3339());
         }
         self.save_target(&target)?;
         Ok(target)
@@ -657,6 +667,9 @@ impl PacerStore {
         let mut target = self
             .target(name)?
             .with_context(|| format!("no pacer target named {name:?}"))?;
+        if reason.is_none() && target.paused_reason.is_some() {
+            target.failures_since = Some(now_rfc3339());
+        }
         target.paused_reason = reason;
         self.save_target(&target)?;
         Ok(target)
@@ -774,10 +787,26 @@ pub fn tick_due(last: Option<&Plan>, now: OffsetDateTime) -> bool {
         .is_none_or(|at| (now - at).whole_seconds() >= TICK_SECONDS)
 }
 
-/// The pause reason for a target whose last [`FAILURES_TO_PAUSE`] launches
-/// all failed; `recent` is newest first.
-pub fn pause_reason(recent: &[Launch]) -> Option<String> {
-    let last = recent.get(..FAILURES_TO_PAUSE)?;
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_default()
+}
+
+/// The pause reason for `target` when its last [`FAILURES_TO_PAUSE`]
+/// launches since its `failures_since` all failed; `recent` is newest first.
+pub fn pause_reason(target: &Target, recent: &[Launch]) -> Option<String> {
+    let counted = recent
+        .iter()
+        .filter(|launch| {
+            target
+                .failures_since
+                .as_deref()
+                .is_none_or(|since| launch.launched_at.as_str() >= since)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let last = counted.get(..FAILURES_TO_PAUSE)?;
     if !last.iter().all(Launch::failed) {
         return None;
     }
