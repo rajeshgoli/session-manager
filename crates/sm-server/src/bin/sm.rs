@@ -30,6 +30,7 @@ mod git_repo;
 mod history;
 mod merge_holds;
 mod model;
+mod pacer;
 mod queue_artifacts;
 mod shell;
 mod watch;
@@ -61,6 +62,8 @@ enum Command {
     #[command(alias = "btw")]
     What(WhatArgs),
     Usage(UsageArgs),
+    /// Spend quota forecast to go unused by the weekly reset on a registered command
+    Pacer(pacer::PacerArgs),
     Remind(RemindArgs),
     Wait(WaitArgs),
     /// Record that you wait on another agent or ticket for a deliverable
@@ -773,7 +776,7 @@ struct QueueListArgs {
         help = "Include terminal history; without --notify, show every notify target"
     )]
     all: bool,
-    #[arg(long = "type", value_parser = ["tests", "perf", "background", "service", "review", "shell"])]
+    #[arg(long = "type", value_parser = ["tests", "perf", "background", "service", "review", "shell", "pacer"])]
     job_type: Option<String>,
     #[arg(
         long,
@@ -1201,6 +1204,7 @@ fn run() -> Result<()> {
         Command::Blocked(args) => run_blocked(&client, args)?,
         Command::What(args) => run_what(&client, args)?,
         Command::Usage(args) => run_usage(&client, args)?,
+        Command::Pacer(args) => pacer::run_pacer(&client, args)?,
         Command::Remind(args) => run_remind(&client, args)?,
         Command::Output(args) => print_output(&client, &args.session_id, args.lines)?,
         Command::Tail(args) => print_tail(&client, &args.session_id, args.lines, args.raw)?,
