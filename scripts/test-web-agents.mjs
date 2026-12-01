@@ -147,7 +147,7 @@ test('sidebar on every page (2543 B, D): pages first, agents first, hover card, 
         // The top bar: page name; Moon, Bug, then New agent in the corner; search lives in the sidebar.
         assert.equal(await page.locator('.bar h1').innerText(), 'Board');
         assert.deepEqual(await page.locator('.bar > button, .bar > .anchor > button').evaluateAll((b) => b.filter((x) => x.offsetParent)
-          .map((x) => x.getAttribute('aria-label') || x.textContent.trim())), ['Overnight mode', 'Report a bug', 'New agent']);
+          .map((x) => x.getAttribute('aria-label') || x.textContent.trim())), ['Nothing waiting on you', 'Overnight mode', 'Report a bug', 'New agent']);
         const width = await page.evaluate(() => document.documentElement.scrollWidth);
         assert.ok(width <= 1440, `no horizontal scroll (got ${width})`);
         assert.ok(Math.abs((await page.locator('.sidebar').boundingBox()).width - 15.5 * size) <= 1, 'the sidebar is 15.5 rem');
@@ -277,7 +277,7 @@ test('landing at / (2543 D.5): last live terminal, else the top row, else an emp
       assert.equal(new URL(page.url()).pathname, '/');
       assert.equal(await page.locator('.tabbar').isVisible(), true);
       assert.deepEqual(await page.locator('.tabbar .item').evaluateAll((items) => items.filter((x) => x.offsetParent).map((x) => x.textContent.trim())),
-        ['Agents', 'Board', 'Inbox1', 'Queue1', 'Artifacts', 'Notes', 'Settings']);
+        ['Agents', 'Board', 'Inbox', 'Queue1', 'Artifacts', 'Notes', 'Settings']);
       assert.equal(await page.locator('.sb-wrap').isVisible(), false);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= 390);
       if (SHOTS) await page.screenshot({ path: `${SHOTS}/home-390.png` });
