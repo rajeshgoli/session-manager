@@ -1099,6 +1099,7 @@ async fn pinged_board_events_collect_in_one_board_row() {
     let board = row(&listing, "board");
     assert_eq!(board["kind"], "board");
     assert_eq!(board["group"], "new", "{board}");
+    assert_eq!(board["cause"], "board", "{board}");
     assert_eq!(board["url"], "/board#lane-1");
     // Only the two events that pinged the phone count.
     assert_eq!(board["message_count"], 2, "{board}");
@@ -1396,6 +1397,7 @@ async fn done_clears_the_ask_and_anything_new_reopens_the_thread() {
     let listing = inbox(&f, "open").await;
     assert_eq!(keys(&listing), vec!["agent:eng00001".to_owned()]);
     assert_eq!(row(&listing, "agent:eng00001")["group"], "new");
+    assert_eq!(row(&listing, "agent:eng00001")["cause"], "message");
 
     for (key, status) in [
         ("agent:nobody01", StatusCode::NOT_FOUND),
@@ -1436,6 +1438,9 @@ async fn a_fired_follow_is_new_until_its_thread_is_read() {
     let listing = inbox(&f, "open").await;
     let thread = row(&listing, "agent:eng00001");
     assert_eq!(thread["group"], "new");
+    // The top-right badge counts a row that a fired follow made new (sm#2699).
+    assert_eq!(thread["cause"], "follow", "{thread}");
+    assert_eq!(thread["cause_session"], "eng00001", "{thread}");
     assert_eq!(
         thread["preview"],
         "eng00001-agent finished · No completion report published"
@@ -1784,6 +1789,7 @@ async fn the_agents_answer_to_an_inbox_send_appears_in_its_thread() {
     let listing = inbox(&f, "open").await;
     let thread_row = row(&listing, "agent:eng00001");
     assert_eq!(thread_row["group"], "new", "{listing}");
+    assert_eq!(thread_row["cause"], "reply", "{listing}");
     assert_eq!(
         thread_row["preview"],
         "**Healthy.** 99 of 123 chunks uploaded."

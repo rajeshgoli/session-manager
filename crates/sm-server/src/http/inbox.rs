@@ -119,6 +119,11 @@ pub(super) struct InboxRow {
     pub doc_url: Option<String>,
     pub folded_by: Option<&'static str>,
     pub agents: Vec<String>,
+    /// What put the row in its `group` (sm#2699): `message`, `turn`,
+    /// `reply`, `follow`, `doc` or `board`; empty for an `earlier` row.
+    pub cause: &'static str,
+    /// The agent that item came from, when it names one.
+    pub cause_session: Option<String>,
     /// Items in the thread, for Done.
     #[serde(skip)]
     pub items: usize,
@@ -310,6 +315,9 @@ impl World {
                     doc_url: Some(doc_reader_path(summary)),
                     folded_by: None,
                     agents: author.clone().into_iter().collect(),
+                    cause: if group == "earlier" { "" } else { "doc" },
+                    cause_session: (!fact.latest_session_id.is_empty())
+                        .then(|| fact.latest_session_id.clone()),
                     items,
                 }
             })

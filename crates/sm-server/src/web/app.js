@@ -24,6 +24,7 @@ import { Reader, docPathFrom } from './reader.js';
 import { NewAgentPopover } from './start.js';
 import { BugButton } from './bug.js';
 import { HiddenShells, hiddenShells, isShell } from './shell.js';
+import { WaitingBadge } from './waiting.js';
 
 // ---- pages ------------------------------------------------------------------
 
@@ -282,6 +283,8 @@ function App() {
         onClose=${closeCreating} />` : null;
   // Pages without a New agent button (the terminal, Notes) still open the sheet, at the top right.
   const barHost = term || page === 'notes';
+  // The top-right corner every page shares (sm#2699): what waits on you, then the moon.
+  const corner = html`<${WaitingBadge} sessions=${sessions} /><${MoonButton} />`;
   const closePalette = () => { setPalette(false); if (term) setTimeout(() => activeTerminal.focus(), 0); };
   return html`<div class=${cls} style=${`--panel-w:${clampWidth(layout.panel_width_rem)}rem`}>
       <${Sidebar} page=${page} termId=${termId} watch=${watch} folded=${folded} arrangement=${arrangement[arrangeKind(kind)]}
@@ -290,9 +293,9 @@ function App() {
         onSearch=${() => setPalette(true)} onNew=${() => setCreating(creating ? null : { prefill: {}, at: 'sidebar' })} />
       <main class="main">
         ${mountedId ? html`<div key=${mountedId} hidden=${!term} style="display:flex;flex:1;min-height:0;flex-direction:column">
-          <${TerminalPage} id=${mountedId} open=${term ? loc.open : null} visible=${term} onEnded=${releaseKept} watch=${watch} moon=${html`<${MoonButton} />`} />
+          <${TerminalPage} id=${mountedId} open=${term ? loc.open : null} visible=${term} onEnded=${releaseKept} watch=${watch} moon=${corner} />
         </div>` : null}
-        ${page === 'doc' ? html`<${Reader} key=${docPath} id=${docPath + location.hash} watch=${watch} moon=${html`<${MoonButton} />`} />` : null}
+        ${page === 'doc' ? html`<${Reader} key=${docPath} id=${docPath + location.hash} watch=${watch} moon=${corner} />` : null}
         ${!term && page !== 'doc' ? html`
           <${TopBar} page=${page} offline=${offline} stale=${stale} onSearch=${() => setPalette(true)}
             creating=${creating} setCreating=${setCreating} newAgent=${newAgent('bar')} watch=${watch} />
@@ -392,7 +395,9 @@ function useRailData() {
   // The rail's counters are the shell's own reads, never the owner's (spec 2170 A.5).
   const [, , reloadQueue] = usePoll(async () => setShared('queue', await api('/client/queue')), 30000, [], { background: true });
   useEffect(() => bus.on('queue-changed', reloadQueue), [reloadQueue]);
-  usePoll(async () => setShared('inbox', await api('/inbox?format=json')), 30000, [], { background: true });
+  const [, , reloadInbox] = usePoll(async () => setShared('inbox', await api('/inbox?format=json')), 30000, [], { background: true });
+  // Opening a thread marks it read; the top-right badge follows without waiting for the next poll.
+  useEffect(() => bus.on('inbox-changed', reloadInbox), [reloadInbox]);
   usePoll(async () => setShared('board_badge', await api('/client/board/badge')), 30000, [], { background: true });
   usePoll(async () => setShared('overnight', await api('/client/overnight')), 30000, [], { background: true });
 }
@@ -652,6 +657,7 @@ function TopBar({ page, offline, stale, onSearch, creating, setCreating, newAgen
     ${offline ? html`<span class="offline" role="status">Offline, retrying</span>` : null}
     ${stale ? html`<button type="button" class="stale-build" onClick=${() => location.reload()}>sm was updated · Reload</button>` : null}
     ${hidden.length ? html`<${HiddenShells} shells=${hidden} onChanged=${reload} />` : null}
+    <${WaitingBadge} sessions=${doc?.sessions} />
     <${MoonButton} />
     <${BugButton} page=${current.label} />
     ${page === 'notes'

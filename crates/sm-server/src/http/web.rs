@@ -58,6 +58,7 @@ const ASSETS: &[Asset] = &[
     asset!("worktrees.js", JS),
     asset!("devices.css", "text/css; charset=utf-8"),
     asset!("terminal.js", JS),
+    asset!("waiting.js", JS),
     asset!("terminal-images.js", JS),
     asset!("terminal-mouse.js", JS),
     asset!("terminal-files.js", JS),
@@ -291,7 +292,8 @@ mod tests {
         // An agent's own review policy in its ⋯ menu (#2672) adds ~2 KiB.
         // main had since reached 532.2 KiB; web activity for the push hold,
         // the named doc pill and the terminal bar's Docs menu (#2697) add ~3.3 KiB.
-        const BUDGET: usize = 536 * 1024;
+        // The top-right badge of what waits on you (#2699) adds ~6 KiB.
+        const BUDGET: usize = 542 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",

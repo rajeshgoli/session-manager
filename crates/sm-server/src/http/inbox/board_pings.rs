@@ -84,6 +84,8 @@ pub(super) fn board_row(state: &AppState) -> Result<Option<InboxRow>, ApiError> 
                 "updates"
             }
         )],
+        cause: if unread > 0 { "board" } else { "" },
+        cause_session: None,
         items: notices.len(),
     }))
 }
