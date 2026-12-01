@@ -556,7 +556,7 @@ Opus 5.5 (1M context) with high effort · Claude Max
 <li>“Waiting on you” header in magenta with the count. One row per waiting item: tone dot (red blocked, magenta others), who (agent name, “Board”, or the thread title when no agent), a quiet kind label (blocked · asks you · message · review · Allow prompt · ready · lane done · auto-start failed · follow), age, and up to two lines of “what”. Clicking opens it exactly as the badge menu does. Empty: the header reads “Nothing waits on you” in green and no rows follow.</li>
 <li>History, in day sections by your local time: Today, Yesterday, then weekday names for the last seven days, then “Nov 20”-style dates, then month and year past a year. Each row: title (ticket or PR number and title, doc title, or agent name), one line of preview, then agents and repo, age at right. Rows with <code>unread</code> show a 7 px cyan dot and a bold title. Doc rows show a quiet “Read ›” link that opens the newest revision.</li>
 <li>Scrolling within 600 px of the end loads the next page (<code>before</code> cursor, C.3) until <code>next_before</code> is null.</li>
-<li>A thread that is waiting does not also appear in history.</li>
+<li>A thread that is waiting does not also appear in history. Search and the Docs chip are different: their results include waiting threads, marked with their tone dot, so a doc awaiting review is found like any other (B.4, C.3).</li>
 </ol>
 <h4>B.4 Search</h4>
 <ul>
@@ -576,7 +576,7 @@ Opus 5.5 (1M context) with high effort · Claude Max
 <h4>B.7 Refresh</h4>
 <p>The list polls every 30 s as today and on <code>inbox-changed</code>. The rail’s shared <code>inbox</code> poll switches to <code>layout=2</code> and first page only, so the badge and the Inbox share one fetch.</p>
 <h4>B.8 Sidebar Inbox count</h4>
-<p>During the trial unchanged (<code>app.js</code> <code>badges()</code>). After your decision: keep badge → remove the <code>inbox</code> entry from <code>badges()</code>; drop badge → set it to <code>{count: waiting.length, tone: any blocked ? 'red' : 'magenta'}</code>.</p>
+<p>During the trial unchanged: <code>badges()</code> in <code>app.js</code> reads <code>needs_you_count</code> from the <code>layout=2</code> response and takes red from <code>blocked_count &gt; 0</code> instead of scanning <code>rows</code> for a blocked group, which <code>layout=2</code> rows no longer carry. After your decision: keep badge → remove the <code>inbox</code> entry from <code>badges()</code>; drop badge → set it to <code>{count: waiting.length, tone: any blocked ? 'red' : 'magenta'}</code>.</p>
 <h4>B.9 Measurement</h4>
 <ul>
 <li>The badge menu’s navigation sends <code>x-sm-nav: badge</code> on its first request; <code>owner_events::parse_nav</code> accepts <code>badge</code>.</li>
@@ -603,11 +603,14 @@ Opus 5.5 (1M context) with high effort · Claude Max
 <p><code>open</code> is the path the badge menu and the Inbox both navigate to; <code>clear</code> says which endpoint ✓ Clear calls (B.5).</p>
 <h4>C.3 <code>GET /inbox?format=json&amp;layout=2</code></h4>
 <pre><code>{ "waiting": [ item, … ],              // C.1 order; omitted when q or kind is set
-  "rows": [ row, … ],                   // history page, newest first, waiting threads excluded
-  "next_before": "2026-11-28T03:10:00Z|ticket:…" | null }</code></pre>
+  "rows": [ row, … ],                   // newest first; see the next list for which threads
+  "next_before": "2026-11-28T03:10:00Z|ticket:…" | null,
+  "needs_you_count": 2, "blocked_count": 1, "has_new": true }   // today's values, computed as today</code></pre>
 <ul>
 <li>Query: <code>before</code> (cursor, exclusive; pair of <code>newest_at</code> and <code>thread_key</code> to break ties), <code>limit</code> (default 50, max 200), <code>q</code>, <code>kind=doc</code>.</li>
 <li>Rows are today’s <code>InboxRow</code> plus <code>unread: bool</code> (true when today’s group would be <code>new</code> or <code>finished</code>), across all threads including those today’s code folds as ended or archived. The Board row is excluded.</li>
+<li>Without <code>q</code> or <code>kind</code>, <code>rows</code> excludes threads that are in <code>waiting</code>. With either set, <code>rows</code> is every matching thread, waiting or not, and each row carries <code>waiting_tone: "red"|"magenta"|null</code>. Example: docs-88’s Onboarding guide awaits review; with <code>kind=doc</code> it is in <code>rows</code> with <code>waiting_tone: "magenta"</code>.</li>
+<li><code>needs_you_count</code>, <code>blocked_count</code> and <code>has_new</code> keep today’s definitions over today’s Open set, so the sidebar Inbox count is unchanged during the trial (B.8).</li>
 <li>The first page is what the rail polls, so it must stay as cheap as today’s Open list; later pages and search may cost more.</li>
 </ul>
 <h4>C.4 Compatibility</h4>
