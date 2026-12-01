@@ -9367,12 +9367,21 @@ async fn update_session_metadata(
     headers: HeaderMap,
     Json(payload): Json<UpdateSessionMetadataRequest>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    ensure_session_allowed_from_parts(
-        &state.config,
-        &headers,
-        Some(peer_addr),
-        &format!("/sessions/{session_id}"),
-    )?;
+    let rename_only = matches!(
+        &payload,
+        UpdateSessionMetadataRequest {
+            friendly_name: Some(_),
+            is_em: None,
+        }
+    );
+    if !rename_only || owner_web_guard(&state, &headers, Some(peer_addr), "PATCH")?.is_none() {
+        ensure_session_allowed_from_parts(
+            &state.config,
+            &headers,
+            Some(peer_addr),
+            &format!("/sessions/{session_id}"),
+        )?;
+    }
     ensure_core_writes_enabled(&state)?;
     if let Some(friendly_name) = payload.friendly_name.as_deref() {
         validate_requested_friendly_name(friendly_name)?;
@@ -23184,6 +23193,11 @@ mod tests {
                 "/sessions/fork1001/what",
                 json!({"prompt": "status?"}),
             ),
+            (
+                Method::PATCH,
+                "/sessions/fork1001",
+                json!({"friendly_name": "web-rename"}),
+            ),
             (Method::POST, "/sessions/fork1001/retire", json!({})),
             // The pre-rename alias shares the retire handler.
             (Method::POST, "/sessions/fork1001/kill", json!({})),
@@ -23557,6 +23571,27 @@ mod tests {
         let owner =
             test_browser_access_assertion("sm-browser-aud", "rajeshgoli@gmail.com", 4_102_444_800);
         let origin = [("origin", "https://sm.example.com")];
+        for (payload, expected) in [
+            (
+                json!({"friendly_name": "web-rename", "is_em": true}),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (json!({"friendly_name": "web-rename"}), StatusCode::OK),
+        ] {
+            let request = owner_web_request(
+                Method::PATCH,
+                "/sessions/fork1001",
+                "sm.example.com",
+                Some(&owner),
+                &origin,
+                &payload,
+            );
+            let (status, body) = response_json(app.clone().oneshot(request).await.unwrap()).await;
+            assert_eq!(status, expected, "{body}");
+            if status == StatusCode::OK {
+                assert_eq!(body["friendly_name"], "web-rename");
+            }
+        }
         // Past the guard, each route reports its own refusal: a missing target,
         // or the queue runtime this test server does not run.
         for (method, uri, expected) in [
