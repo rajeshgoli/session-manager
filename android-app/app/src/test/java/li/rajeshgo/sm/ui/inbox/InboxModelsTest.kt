@@ -55,7 +55,8 @@ class InboxModelsTest {
         )
         assertEquals(WaitingOpen.Thread(ThreadTarget(null, "5f2a91c0", "shop-412")), waitingOpen(item.copy(open = "/inbox?open=thread:5f2a91c0")))
         assertEquals(WaitingOpen.Terminal("5f2a91c0"), waitingOpen(item.copy(open = "/terminal/5f2a91c0")))
-        assertEquals(WaitingOpen.Board, waitingOpen(item.copy(open = "/board?lane=sm-2700#ticket-2838", sessionId = null)))
+        assertEquals(WaitingOpen.Board(7), waitingOpen(item.copy(open = "/board#lane-7", sessionId = null)))
+        assertEquals(WaitingOpen.Board(0), waitingOpen(item.copy(open = "/board", sessionId = null)))
         assertEquals(WaitingOpen.Page("/docs/x/y.md"), waitingOpen(item.copy(open = "/docs/x/y.md", sessionId = null)))
     }
 
@@ -77,20 +78,15 @@ class InboxModelsTest {
         assertEquals(rows, inboxHistory(rows, waiting, searching = true))
     }
 
-    @Test fun aRefreshedFirstPageKeepsOlderPagesWithoutGapsOrRepeats() {
+    @Test fun aRefreshedFirstPageIsTheWholeTruthDownToItsEnd() {
         fun row(key: String, at: String) = InboxRow(threadKey = key, newestAt = at)
-        val loaded = listOf(row("c", "2026-11-30T10:00:00Z"), row("b", "2026-11-29T10:00:00Z"), row("a", "2026-11-28T10:00:00Z"))
-        // "a" moved to the top; the page ends at "c", so "b" is kept from the older page and "a" is not repeated.
-        val page = InboxResponse(rows = listOf(row("a", "2026-12-01T09:00:00Z"), row("c", "2026-11-30T10:00:00Z")), nextBefore = "2026-11-30T10:00:00Z|c")
-        val (rows, next) = mergeInboxFirstPage(page, loaded, "2026-11-28T10:00:00Z|a")
-        assertEquals(listOf("a", "c", "b"), rows.map { it.threadKey })
-        assertEquals("2026-11-28T10:00:00Z|a", next)
-        // Nothing older loaded: the page's own cursor.
-        assertEquals(page.nextBefore, mergeInboxFirstPage(page, page.rows, null).second)
-        // The whole history fits the page: no cursor, nothing kept.
-        val all = InboxResponse(rows = loaded)
-        assertEquals(loaded to null, mergeInboxFirstPage(all, loaded, "x"))
-        assertEquals(listOf("c", "b", "a", "z"), appendInboxPage(loaded, listOf(row("a", "2026-11-28T10:00:00Z"), row("z", "2026-11-01T10:00:00Z"))).map { it.threadKey })
+        // "a" moved to the top; paging resumes from the page's own end, so a thread that joined history below it is read next.
+        val page = InboxResponse(rows = listOf(row("a", "2026-12-01T09:00:00Z"), row("c", "2026-11-30T10:00:00Z"), row("a", "2026-11-28T10:00:00Z")), nextBefore = "2026-11-30T10:00:00Z|c")
+        val (rows, next) = mergeInboxFirstPage(page)
+        assertEquals(listOf("a", "c"), rows.map { it.threadKey })
+        assertEquals("2026-11-30T10:00:00Z|c", next)
+        assertNull(mergeInboxFirstPage(InboxResponse(rows = rows)).second)
+        assertEquals(listOf("a", "c", "z"), appendInboxPage(rows, listOf(row("c", "2026-11-30T10:00:00Z"), row("z", "2026-11-01T10:00:00Z"))).map { it.threadKey })
     }
 
     @Test fun historyHeadingsAreDays() {

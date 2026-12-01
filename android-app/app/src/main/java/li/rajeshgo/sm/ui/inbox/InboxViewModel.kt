@@ -88,13 +88,6 @@ fun cachedInboxState(): InboxUiState {
     )
 }
 
-/** Whether [row] sorts after the history cursor `<newest_at>|<thread_key>` (C.3, exclusive). */
-private fun olderThan(row: InboxRow, cursor: String): Boolean {
-    val at = cursor.substringBefore('|')
-    val key = cursor.substringAfter('|', "")
-    return row.newestAt < at || (row.newestAt == at && row.threadKey < key)
-}
-
 /** Rows in order, each thread once (its first, newest place). */
 private fun distinctThreads(rows: List<InboxRow>): List<InboxRow> = rows.distinctBy { it.threadKey }
 
@@ -102,16 +95,14 @@ private fun distinctThreads(rows: List<InboxRow>): List<InboxRow> = rows.distinc
 fun appendInboxPage(rows: List<InboxRow>, page: List<InboxRow>): List<InboxRow> = distinctThreads(rows + page)
 
 /**
- * A refreshed first page over the pages already loaded: the new page, then
- * the loaded rows older than its end, so no thread falls between pages when
- * new threads push old ones off the first page. Returns rows and the next cursor.
+ * A refreshed first page over the pages already loaded. The refresh reads as
+ * many rows as were shown (up to 200), so the new page is the whole truth
+ * down to its end: older loaded rows are dropped, and paging resumes from the
+ * page's own cursor. A thread that newly joined history in that range (an
+ * answered ask) is then never skipped. Returns rows and the next cursor.
  */
-fun mergeInboxFirstPage(page: InboxResponse, loaded: List<InboxRow>, loadedNext: String?): Pair<List<InboxRow>, String?> {
-    val end = page.nextBefore ?: return distinctThreads(page.rows) to null
-    val older = loaded.filter { olderThan(it, end) }
-    if (older.isEmpty()) return distinctThreads(page.rows) to end
-    return distinctThreads(page.rows + older) to loadedNext
-}
+fun mergeInboxFirstPage(page: InboxResponse): Pair<List<InboxRow>, String?> =
+    distinctThreads(page.rows) to page.nextBefore
 
 /** History as the list draws it: without the threads that wait, unless searching (sm#2700 C.3). */
 fun inboxHistory(rows: List<InboxRow>, waiting: List<InboxWaitingItem>, searching: Boolean): List<InboxRow> {
@@ -165,7 +156,8 @@ fun waitingKindLabel(kind: String): String = WAITING_KIND_LABELS[kind] ?: kind
 sealed interface WaitingOpen {
     data class Thread(val target: ThreadTarget) : WaitingOpen
     data class Terminal(val sessionId: String) : WaitingOpen
-    data object Board : WaitingOpen
+    /** A Board lane by id; 0 is the whole Board. */
+    data class Board(val lane: Long) : WaitingOpen
     data class Page(val path: String) : WaitingOpen
 }
 
@@ -181,7 +173,7 @@ fun waitingOpen(item: InboxWaitingItem): WaitingOpen {
         if (ref.startsWith("thread:")) return WaitingOpen.Thread(ThreadTarget(null, ref.removePrefix("thread:"), item.who))
     }
     if (bare.startsWith("/terminal/")) return WaitingOpen.Terminal(URLDecoder.decode(bare.removePrefix("/terminal/"), "UTF-8"))
-    if (bare == "/board" || bare.startsWith("/board/")) return WaitingOpen.Board
+    li.rajeshgo.sm.ui.board.boardLaneFromPath(item.open)?.let { return WaitingOpen.Board(it) }
     item.threadKey?.let { return WaitingOpen.Thread(ThreadTarget(it, item.sessionId, item.who)) }
     item.sessionId?.let { return WaitingOpen.Thread(ThreadTarget(null, it, item.who)) }
     return WaitingOpen.Page(item.open)
@@ -304,7 +296,7 @@ class InboxViewModel(application: Application) : AndroidViewModel(application) {
                     if (!searching) InboxBadge.update(response)
                     _uiState.update {
                         if (shownQuery != q || shownDocs != docs) return@update it
-                        val (rows, next) = mergeInboxFirstPage(response, it.rows, it.nextBefore)
+                        val (rows, next) = mergeInboxFirstPage(response)
                         it.copy(
                             waiting = if (searching) it.waiting else response.waiting,
                             rows = rows,

@@ -199,7 +199,10 @@ fun InboxScreen(
                 TerminalOpenRequests.pending = open.sessionId
                 onNavigateToWatch()
             }
-            WaitingOpen.Board -> onNavigateToBoard()
+            is WaitingOpen.Board -> {
+                if (open.lane > 0) li.rajeshgo.sm.ui.board.BoardLinkRequests.pending = open.lane
+                onNavigateToBoard()
+            }
             is WaitingOpen.Page -> openRow = InboxRow(kind = "page", title = item.who, url = open.path, sessionId = item.sessionId)
         }
     }
