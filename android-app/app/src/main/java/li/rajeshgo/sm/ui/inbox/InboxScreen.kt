@@ -3,7 +3,6 @@ package li.rajeshgo.sm.ui.inbox
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,16 +20,24 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
@@ -40,11 +47,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -53,16 +68,19 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import java.time.Duration
 import java.time.OffsetDateTime
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.isActive
 import li.rajeshgo.sm.data.model.InboxRow
+import li.rajeshgo.sm.data.model.InboxWaitingItem
 import li.rajeshgo.sm.push.FollowOpen
 import li.rajeshgo.sm.push.FollowOpenRequests
 import li.rajeshgo.sm.ui.navigation.AppBottomNav
 import li.rajeshgo.sm.ui.navigation.AppMenuActions
 import li.rajeshgo.sm.ui.navigation.AppTopBar
-import li.rajeshgo.sm.ui.navigation.Routes
 import li.rajeshgo.sm.ui.navigation.ReviewSettingsRequests
-import androidx.compose.material3.TextButton
+import li.rajeshgo.sm.ui.navigation.Routes
+import li.rajeshgo.sm.ui.navigation.TerminalOpenRequests
 import li.rajeshgo.sm.ui.queue.rememberResumed
 import li.rajeshgo.sm.ui.queue.shortDuration
 import li.rajeshgo.sm.ui.theme.Amber
@@ -81,7 +99,10 @@ import li.rajeshgo.sm.ui.watch.ReaderPage
 
 private const val INBOX_REFRESH_MS = 30_000L
 
-/** The page a doc row opens in the reader: the doc itself, not its thread. */
+/** Rows from the end of the list at which the next older page loads. */
+private const val PAGE_AHEAD_ROWS = 8
+
+/** The page a doc opens in the reader: its newest revision, not its thread. */
 fun inboxReaderPage(row: InboxRow): ReaderPage = ReaderPage(
     title = row.title,
     subtitle = if (row.kind == "doc") listOfNotNull(row.repo.ifBlank { null }, row.prNumber?.let { "PR #$it" }).joinToString(" · ")
@@ -91,29 +112,19 @@ fun inboxReaderPage(row: InboxRow): ReaderPage = ReaderPage(
 
 /** Doc rows open the doc; ticket, PR and agent threads open natively (spec 1782 J3). */
 fun inboxThreadTarget(row: InboxRow): ThreadTarget? =
-    if (row.kind == "doc") null else ThreadTarget(row.threadKey.ifBlank { null }, row.sessionId, row.title, foldedBy = row.foldedBy)
+    if (row.kind == "doc") null else ThreadTarget(row.threadKey.ifBlank { null }, row.sessionId, row.title)
 
-/** The row's third line: repo, then what kind of thread it is. */
-fun inboxRowDetail(row: InboxRow): String {
-    val parts = mutableListOf<String>()
-    if (row.agents.isNotEmpty()) parts += row.agents.joinToString(" · ")
-    if (row.docCount > 0) parts += "${row.docCount} ${if (row.docCount == 1) "doc" else "docs"}, ${row.revisionCount} ${if (row.revisionCount == 1) "revision" else "revisions"}"
-    if (parts.isEmpty() && row.repo.isNotBlank()) parts += row.repo
-    if (row.kind == "doc") {
-        row.prNumber?.let { parts += "PR #$it" }
-        row.author?.takeIf { it.isNotBlank() }?.let { parts += it }
-    } else {
-        if (row.messageCount > 0) parts += if (row.messageCount == 1) "1 message" else "${row.messageCount} messages"
-        if (row.agents.isEmpty() && row.docCount == 0) parts += when {
-            row.group == "blocked" -> "blocked on you"
-            row.group == "needs_you" -> "asks you"
-            row.status == "ended" -> "agent ended"
-            row.preview.startsWith("You: ") -> "you replied"
-            else -> "for your information"
-        }
-    }
-    return parts.joinToString(" · ")
-}
+/** A history row's third line (sm#2700 B.3): its agents, then its repo. */
+fun inboxRowDetail(row: InboxRow): String =
+    listOf(row.agents.joinToString(", "), row.repo).filter { it.isNotBlank() }.joinToString(" · ")
+
+private val MARKDOWN_LINK = Regex("""\[([^\[\]]*)]\([^)\s]*\)?""")
+
+/** A preview line as text: link labels without their addresses, no emphasis or code marks. */
+fun plainPreview(text: String): String =
+    MARKDOWN_LINK.replace(text) { it.groupValues[1] }.replace("**", "").replace("__", "").replace("`", "")
+
+private fun toneColor(tone: String?): Color = if (tone == "red") Rose else Fuchsia
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -127,11 +138,17 @@ fun InboxScreen(
     val state by viewModel.uiState.collectAsState()
     val resumed = rememberResumed()
     val context = LocalContext.current
+    val toast = { text: String -> Toast.makeText(context, text, Toast.LENGTH_SHORT).show() }
     var openRow by remember { mutableStateOf<InboxRow?>(null) }
     var openThread by remember { mutableStateOf<ThreadTarget?>(null) }
-    var foldedOpen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var searchOpen by rememberSaveable { mutableStateOf(state.searching) }
     val reading = openRow != null || openThread != null
     var now by remember { mutableStateOf(OffsetDateTime.now()) }
+    // Kept while a thread is open over the list, so Back lands where you were.
+    val listState = rememberLazyListState()
+    val focusManager = LocalFocusManager.current
+    // An opened thread or doc takes the screen; the search keyboard goes away.
+    LaunchedEffect(reading) { if (reading) focusManager.clearFocus() }
 
     // Reload while shown, and when a page opened from here closes.
     LaunchedEffect(resumed, reading) {
@@ -141,6 +158,14 @@ fun InboxScreen(
             now = OffsetDateTime.now()
             delay(INBOX_REFRESH_MS)
         }
+    }
+    // Near the end of the list, the next older page loads (sm#2700 B.3 step 4).
+    LaunchedEffect(listState, state.nextBefore) {
+        if (state.nextBefore == null) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - PAGE_AHEAD_ROWS
+        }.distinctUntilChanged().filter { it }.collect { viewModel.loadMore() }
     }
     // A tapped message or review notification opens its page here, so Back lands on the Inbox.
     val pendingOpen = FollowOpenRequests.pending
@@ -167,6 +192,20 @@ fun InboxScreen(
         FollowOpenRequests.pending = null
     }
 
+    val openWaiting = { item: InboxWaitingItem ->
+        when (val open = waitingOpen(item)) {
+            is WaitingOpen.Thread -> openThread = open.target
+            is WaitingOpen.Terminal -> {
+                TerminalOpenRequests.pending = open.sessionId
+                onNavigateToWatch()
+            }
+            WaitingOpen.Board -> onNavigateToBoard()
+            is WaitingOpen.Page -> openRow = InboxRow(kind = "page", title = item.who, url = open.path, sessionId = item.sessionId)
+        }
+    }
+    val openHistory = { row: InboxRow -> inboxThreadTarget(row)?.let { openThread = it } ?: run { openRow = row } }
+    val readLatest = { row: InboxRow -> openRow = row.copy(kind = "doc") }
+
     Box(
         modifier = Modifier
             .fillMaxSize().statusBarsPadding().navigationBarsPadding()
@@ -178,11 +217,12 @@ fun InboxScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 112.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                item {
+                item(key = "top") {
                     AppTopBar(
                         title = "Inbox",
                         menu = menu,
@@ -190,93 +230,122 @@ fun InboxScreen(
                         refreshBar = state.revalidating,
                         current = Routes.INBOX,
                         onRefresh = { viewModel.refresh(pull = true) },
+                        actions = {
+                            IconButton(onClick = {
+                                if (searchOpen) viewModel.clearSearch()
+                                searchOpen = !searchOpen
+                            }) {
+                                Icon(
+                                    if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                                    contentDescription = if (searchOpen) "Close search" else "Search threads and docs",
+                                    tint = TextSecondary,
+                                )
+                            }
+                        },
                     )
                 }
-                item {
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        InboxFilter.entries.forEach { filter ->
-                            FilterChip(filter.label, selected = filter == state.filter) { viewModel.setFilter(filter) }
+                if (searchOpen) {
+                    item(key = "search") {
+                        // The field takes the keyboard when search opens.
+                        val focus = remember { FocusRequester() }
+                        LaunchedEffect(Unit) { if (state.query.isEmpty()) focus.requestFocus() }
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = state.query,
+                                onValueChange = viewModel::setQuery,
+                                placeholder = { Text("Search threads and docs") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                                modifier = Modifier.weight(1f).focusRequester(focus),
+                            )
+                            FilterChip("Docs", selected = state.docs) { viewModel.setDocs(!state.docs) }
                         }
                     }
+                }
+                item(key = "status") {
                     state.error?.let { Text(it, color = Amber, style = MaterialTheme.typography.bodySmall) }
                     if (state.signedOut) Text("Sign in to load the Inbox", color = Rose)
                 }
-                if (state.filter == InboxFilter.Open) {
+                if (!state.searching) {
                     items(state.noReviewer, key = { "review-${it.id}" }) { request ->
                         NoReviewerCard(
                             request = request,
                             busy = state.reviewBusy != null,
                             onRetry = {
                                 viewModel.answerNoReviewer(request.id, InboxViewModel.NoReviewerAnswer.Retry) { error ->
-                                    Toast.makeText(context, error ?: "Asked for a review again", Toast.LENGTH_SHORT).show()
+                                    toast(error ?: "Asked for a review again")
                                 }
                             },
                             onChangePolicy = { ReviewSettingsRequests.pending = true },
                             onReviewMyself = {
                                 viewModel.answerNoReviewer(request.id, InboxViewModel.NoReviewerAnswer.Owner) { error ->
-                                    Toast.makeText(context, error ?: "The author waits for your PR review", Toast.LENGTH_SHORT).show()
+                                    toast(error ?: "The author waits for your PR review")
                                 }
                             },
                             onDismiss = {
                                 viewModel.answerNoReviewer(request.id, InboxViewModel.NoReviewerAnswer.Dismiss) { error ->
-                                    Toast.makeText(context, error ?: "Dismissed", Toast.LENGTH_SHORT).show()
+                                    toast(error ?: "Dismissed")
                                 }
                             },
                         )
                     }
                 }
-                val sections = inboxSections(state.filter, state.rows)
-                if (state.loading && state.rows.isEmpty()) {
-                    item {
+                val history = inboxHistory(state.rows, state.waiting, state.searching)
+                if (state.loading && history.isEmpty() && state.waiting.isEmpty()) {
+                    item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(color = Cyan)
                         }
                     }
-                } else if (sections.isEmpty() && state.noReviewer.isEmpty() && !state.signedOut) {
-                    item {
-                        Text(
-                            when (state.filter) {
-                                InboxFilter.Open -> "Nothing waiting on you."
-                                InboxFilter.Docs -> "No docs yet."
-                                InboxFilter.Done -> "Nothing marked Done."
+                } else if (state.searching) {
+                    item(key = "h-results") { Heading("Results", TextMuted) }
+                    if (history.isEmpty() && !state.loading) {
+                        item(key = "no-results") { Text("Nothing matches.", color = TextMuted, modifier = Modifier.padding(vertical = 16.dp)) }
+                    }
+                    items(history, key = { "r-${it.threadKey}" }) { row ->
+                        HistoryRowCard(
+                            row, now,
+                            onClick = { if (state.docs && row.docUrl != null) readLatest(row) else openHistory(row) },
+                            link = when {
+                                row.docUrl == null || row.kind == "doc" -> null
+                                state.docs -> "Thread ›" to { openHistory(row) }
+                                else -> "Read ›" to { readLatest(row) }
                             },
-                            color = TextMuted,
-                            modifier = Modifier.padding(vertical = 24.dp),
                         )
                     }
-                }
-                sections.forEach { (heading, rows) ->
-                    if (heading != null) {
-                        item(key = "h-$heading") {
-                            Text(
-                                if (heading.startsWith("FOLDED")) "${if (foldedOpen) "▾" else "▸"} Folded · ${rows.size} threads (${rows.take(3).joinToString(", ") { (it.agents.firstOrNull() ?: it.title).take(18) }})" else heading,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                color = when {
-                                    heading.startsWith("BLOCKED") -> Rose
-                                    heading.startsWith("NEEDS") -> Amber
-                                    heading.startsWith("NEW") -> Fuchsia
-                                    else -> TextMuted
-                                },
-                                modifier = Modifier.padding(top = 10.dp, start = 2.dp).let { if (heading.startsWith("FOLDED")) it.clickable { foldedOpen = !foldedOpen } else it },
+                } else if (!state.signedOut) {
+                    if (state.waiting.isEmpty()) {
+                        item(key = "h-waiting") { Heading("Nothing waits on you", Emerald) }
+                    } else {
+                        item(key = "h-waiting") { Heading("Waiting on you · ${state.waiting.size}", Fuchsia) }
+                        items(state.waiting, key = { "w-${it.key}" }) { item ->
+                            if (item.clear == "none") WaitingRowCard(item, now) { openWaiting(item) }
+                            else key(item.key) {
+                                SwipeToClear(onClear = { viewModel.clear(item) { error -> if (error != null) toast(error) } }) {
+                                    WaitingRowCard(item, now) { openWaiting(item) }
+                                }
+                            }
+                        }
+                    }
+                    inboxByDay(history).forEach { (day, rows) ->
+                        item(key = "d-$day") { Heading(day, TextMuted) }
+                        items(rows, key = { "t-${it.threadKey}" }) { row ->
+                            HistoryRowCard(
+                                row, now,
+                                onClick = { openHistory(row) },
+                                link = if (row.docUrl != null && row.kind != "doc") "Read ›" to { readLatest(row) } else null,
                             )
                         }
                     }
-                    items(if (heading?.startsWith("FOLDED") == true && !foldedOpen) emptyList() else rows, key = { it.threadKey }) { row ->
-                        val open = { inboxThreadTarget(row)?.let { openThread = it } ?: run { openRow = row } }
-                        val archive = { viewModel.archive(row) { error -> if (error != null) Toast.makeText(context, error, Toast.LENGTH_SHORT).show() } }
-                        if (row.done || row.group == "folded") InboxRowCard(row, now, onClick = open, onArchive = archive)
-                        else key(row.threadKey) {
-                            SwipeToDone(onDone = {
-                                viewModel.markDone(row) { error -> if (error != null) Toast.makeText(context, error, Toast.LENGTH_SHORT).show() }
-                            }) { InboxRowCard(row, now, onClick = open, onArchive = archive) }
-                        }
+                }
+                if (state.loadingMore) {
+                    item(key = "more") {
+                        Text("Loading older threads…", color = TextMuted, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(8.dp))
                     }
                 }
             }
@@ -293,23 +362,19 @@ fun InboxScreen(
         }
 
         openThread?.let { target ->
-            val shownRows = shownInboxRows(state.filter, state.rows, foldedOpen)
             ThreadScreen(
                 target = target,
                 onClose = { openThread = null },
                 onOpenTerminal = { sessionId ->
                     openThread = null
-                    li.rajeshgo.sm.ui.navigation.TerminalOpenRequests.pending = sessionId
+                    TerminalOpenRequests.pending = sessionId
                     onNavigateToWatch()
                 },
-                onDone = {
-                    val next = nextInboxRow(shownRows, target.key ?: target.sessionId?.let { "agent:$it" })
-                    viewModel.refresh()
-                    openThread = next?.let(::inboxThreadTarget)
-                    openRow = next?.takeIf { inboxThreadTarget(it) == null }
-                },
-                onMessage = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() },
+                onMessage = toast,
                 onOpenThread = { openThread = it },
+                waiting = waitingItemsFor(state.waiting, target.key, target.sessionId),
+                // The thread stays open; it moves into history on the next read (B.5).
+                onCleared = viewModel::reload,
             )
         }
 
@@ -323,7 +388,7 @@ fun InboxScreen(
                     onCopyLink = { link ->
                         val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
                         clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("sm link", link))
-                        Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                        toast("Link copied")
                     },
                     actions = row.sessionId?.takeIf { row.kind == "agent" }?.let { sessionId ->
                         {
@@ -345,6 +410,17 @@ fun InboxScreen(
     }
 }
 
+@Composable
+private fun Heading(text: String, color: Color) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.Bold,
+        color = color,
+        modifier = Modifier.padding(top = 10.dp, start = 2.dp),
+    )
+}
+
 /** sm#1768 Figure 7C: a PR no reviewer could take, one line per reviewer tried, and its answers. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -359,7 +435,7 @@ private fun NoReviewerCard(
     Surface(
         color = Panel,
         shape = RoundedCornerShape(12.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Amber.copy(alpha = 0.55f)),
+        border = BorderStroke(1.dp, Amber.copy(alpha = 0.55f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -390,7 +466,6 @@ private fun FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
         shape = RoundedCornerShape(999.dp),
         color = if (selected) CyanDeep else Color.Transparent,
         border = BorderStroke(1.dp, if (selected) CyanDeep else Border),
-        modifier = Modifier.padding(start = 6.dp),
     ) {
         Text(
             label,
@@ -403,21 +478,21 @@ private fun FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SwipeToDone(onDone: () -> Unit, content: @Composable () -> Unit) {
-    // The swipe never settles dismissed: on Open the row leaves with the list update,
-    // and a failed Done (or a Docs row, which stays listed) springs back.
-    // One Done per swipe: the callback can repeat while the swipe settles.
+private fun SwipeToClear(onClear: () -> Unit, content: @Composable () -> Unit) {
+    // The swipe never settles dismissed: the row leaves with the list update,
+    // and a failed Clear springs back. One Clear per swipe: the callback can
+    // repeat while the swipe settles.
     var sent by remember { mutableStateOf(false) }
     val dismissState = rememberSwipeToDismissBoxState(
         confirmValueChange = { value ->
             if (value == SwipeToDismissBoxValue.StartToEnd && !sent) {
                 sent = true
-                onDone()
+                onClear()
             }
             false
         },
     )
-    // A row still listed a moment later (Docs, or Done failed) can be swiped again.
+    // A row still listed a moment later (Clear failed) can be swiped again.
     LaunchedEffect(sent) {
         if (sent) {
             delay(1_000)
@@ -431,38 +506,74 @@ private fun SwipeToDone(onDone: () -> Unit, content: @Composable () -> Unit) {
             Box(
                 Modifier.fillMaxSize().background(CyanDeep, RoundedCornerShape(10.dp)).padding(start = 18.dp),
                 contentAlignment = Alignment.CenterStart,
-            ) { Text("Done", color = Cyan, fontWeight = FontWeight.Bold) }
+            ) { Text("✓ Clear", color = Cyan, fontWeight = FontWeight.Bold) }
         },
     ) { content() }
 }
 
+/** One thing that waits on you: tone dot, who, what kind, age, and up to two lines of what. */
 @Composable
-private fun InboxRowCard(row: InboxRow, now: OffsetDateTime, onClick: () -> Unit, onArchive: () -> Unit) {
-    val accent = when (row.group) {
-        "blocked" -> Rose
-        "needs_you" -> Amber
-        "new" -> Fuchsia
-        else -> Border
-    }
+private fun WaitingRowCard(item: InboxWaitingItem, now: OffsetDateTime, onClick: () -> Unit) {
+    val tone = toneColor(item.tone)
     Surface(
         onClick = onClick,
         color = Panel,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(
-            1.dp,
-            when (row.group) {
-                "blocked" -> Rose.copy(alpha = 0.6f)
-                "needs_you" -> Amber.copy(alpha = 0.55f)
-                else -> Border
-            },
-        ),
+        border = BorderStroke(1.dp, tone.copy(alpha = 0.55f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
-            Box(
-                Modifier.padding(top = 6.dp, end = 10.dp).size(8.dp)
-                    .background(if (row.group == "earlier") Color.Transparent else accent, CircleShape),
-            )
+            Box(Modifier.padding(top = 6.dp, end = 10.dp).size(8.dp).background(tone, CircleShape))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        item.who,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Text(
+                        " · ${waitingKindLabel(item.kind)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(age(item.at, now), style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                }
+                if (item.what.isNotBlank()) {
+                    Text(
+                        item.what,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** A thread in history: title, one line of preview, agents and repo, age; a dot and bold title when unread. */
+@Composable
+private fun HistoryRowCard(row: InboxRow, now: OffsetDateTime, onClick: () -> Unit, link: Pair<String, () -> Unit>?) {
+    Surface(
+        onClick = onClick,
+        color = Panel,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
+            val dot = when {
+                row.waitingTone != null -> toneColor(row.waitingTone)
+                row.unread -> Cyan
+                else -> Color.Transparent
+            }
+            Box(Modifier.padding(top = 6.dp, end = 10.dp).size(7.dp).background(dot, CircleShape))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (row.kind == "doc") {
@@ -480,8 +591,8 @@ private fun InboxRowCard(row: InboxRow, now: OffsetDateTime, onClick: () -> Unit
                     Text(
                         row.title,
                         style = MaterialTheme.typography.titleSmall,
-                        fontWeight = if (row.group == "earlier") FontWeight.Normal else FontWeight.Bold,
-                        color = if (row.group == "earlier") TextSecondary else MaterialTheme.colorScheme.onSurface,
+                        fontWeight = if (row.unread) FontWeight.Bold else FontWeight.Normal,
+                        color = if (row.unread) MaterialTheme.colorScheme.onSurface else TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -489,14 +600,10 @@ private fun InboxRowCard(row: InboxRow, now: OffsetDateTime, onClick: () -> Unit
                     Text(age(row.newestAt, now), style = MaterialTheme.typography.labelSmall, color = TextMuted)
                 }
                 Text(
-                    row.preview,
+                    plainPreview(row.preview),
                     style = MaterialTheme.typography.bodyMedium,
-                    color = when {
-                        row.preview.startsWith("Finished") || row.verdict == "approve" -> Emerald
-                        row.group == "earlier" -> TextSecondary
-                        else -> MaterialTheme.colorScheme.onSurface
-                    },
-                    maxLines = 2,
+                    color = if (row.preview.startsWith("Finished") || row.verdict == "approve") Emerald else TextSecondary,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 2.dp),
                 )
@@ -505,13 +612,15 @@ private fun InboxRowCard(row: InboxRow, now: OffsetDateTime, onClick: () -> Unit
                         inboxRowDetail(row),
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = if (row.kind == "doc" && row.group == "needs_you") Violet else TextMuted,
+                        color = TextMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(top = 3.dp),
                     )
-                    TextButton(onClick = onArchive, modifier = Modifier.height(32.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
-                        Text(if (row.foldedBy == "archived") "Unarchive" else "Archive")
+                    link?.let { (text, onLink) ->
+                        TextButton(onClick = onLink, modifier = Modifier.height(32.dp), contentPadding = PaddingValues(horizontal = 6.dp)) {
+                            Text(text, color = TextSecondary)
+                        }
                     }
                 }
             }

@@ -300,9 +300,15 @@ interface ApiService {
     @POST("client/push/test")
     suspend fun sendTestPush(): li.rajeshgo.sm.data.model.TestPushResponse
 
-    /** The owner's Inbox (sm#1647); `filter` is `open`, `docs` or `done`. */
-    @GET("inbox?format=json")
-    suspend fun getInbox(@Query("filter") filter: String, @Header("x-sm-bg") background: String? = null): li.rajeshgo.sm.data.model.InboxResponse
+    /** The owner's Inbox (sm#2700 C.3): one page of history after [before], or search results for [q] or [kind] `doc`. */
+    @GET("inbox?format=json&layout=2")
+    suspend fun getInbox(
+        @Query("before") before: String? = null,
+        @Query("q") q: String? = null,
+        @Query("kind") kind: String? = null,
+        @Query("limit") limit: Int? = null,
+        @Header("x-sm-bg") background: String? = null,
+    ): li.rajeshgo.sm.data.model.InboxResponse
 
     /** Done on a thread: clears its open ask without messaging the agent. */
     /** One work thread (sm#1835); [key] is its `thread_key`. */
@@ -328,12 +334,6 @@ interface ApiService {
 
     @POST("inbox/done")
     suspend fun markInboxDone(@Body request: li.rajeshgo.sm.data.model.InboxDoneRequest)
-
-    @POST("inbox/archive")
-    suspend fun archiveInbox(@Body request: li.rajeshgo.sm.data.model.InboxDoneRequest)
-
-    @POST("inbox/unarchive")
-    suspend fun unarchiveInbox(@Body request: li.rajeshgo.sm.data.model.InboxDoneRequest)
 
     @GET("docs/{doc_id}/ask-target")
     suspend fun getDocAskTarget(@Path("doc_id") docId: String): li.rajeshgo.sm.data.model.DocAskTarget

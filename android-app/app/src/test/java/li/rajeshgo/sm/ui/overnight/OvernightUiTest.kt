@@ -1,10 +1,7 @@
 package li.rajeshgo.sm.ui.overnight
 
 import kotlinx.serialization.json.Json
-import li.rajeshgo.sm.data.model.InboxRow
 import li.rajeshgo.sm.data.model.OvernightStatus
-import li.rajeshgo.sm.ui.inbox.InboxFilter
-import li.rajeshgo.sm.ui.inbox.inboxSections
 import li.rajeshgo.sm.ui.settings.clockLabel
 import li.rajeshgo.sm.ui.watch.ATTENTION_SECTIONS
 import org.junit.Assert.assertEquals
@@ -43,12 +40,7 @@ class OvernightUiTest {
     }
 
     @Test
-    fun blockedLeadsTheInboxAndWatch() {
-        val rows = listOf(
-            InboxRow(threadKey = "agent:a", kind = "agent", title = "Ask", url = "/a", group = "needs_you"),
-            InboxRow(threadKey = "agent:b", kind = "agent", title = "Blocked: log in", url = "/b", group = "blocked"),
-        )
-        assertEquals(listOf("BLOCKED ON YOU · 1", "NEEDS YOU · 1"), inboxSections(InboxFilter.Open, rows).map { it.first })
+    fun blockedLeadsWatch() {
         assertEquals("blocked", ATTENTION_SECTIONS.first().first)
     }
 }

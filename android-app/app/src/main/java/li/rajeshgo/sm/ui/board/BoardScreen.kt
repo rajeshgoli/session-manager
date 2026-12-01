@@ -434,7 +434,6 @@ fun BoardScreen(
                     TerminalOpenRequests.pending = sessionId
                     onNavigateToWatch()
                 },
-                onDone = { thread = null },
                 onMessage = toast,
             )
         }
