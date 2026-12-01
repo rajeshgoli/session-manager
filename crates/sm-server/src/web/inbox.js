@@ -178,6 +178,8 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
   const items = useRef(null);
   const scrollOnLoad = useRef(true);
   const pinned = useRef(false);
+  // Loading a thread marks its messages and follows read (sm#2699's badge).
+  useEffect(() => { if (data) bus.emit('inbox-changed'); }, [!!data]);
   const options = data?.reply_options || [];
   const revisionItems = (data?.items || []).filter(item => item.type === 'doc_revision');
   // Pin the document the thread's status describes (the server's choice in

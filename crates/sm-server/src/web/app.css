@@ -1038,3 +1038,20 @@ a.term-ticket:hover .tk, a.term-ticket:hover .ttl { text-decoration: underline; 
 .ovn small { display: block; color: var(--ink-3); }
 .ovn .times { display: flex; align-items: center; gap: 8px; }
 .ovn input[type=time] { font: 1rem var(--ui); color: var(--ink); background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
+
+/* The top-right badge of what waits on you (sm#2699). */
+.icon-btn.waiting-btn { width: auto; display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; }
+.icon-btn.waiting-btn.magenta, .icon-btn.waiting-btn.red { color: var(--panel); border-radius: 999px; padding: 2px 8px; }
+.icon-btn.waiting-btn.magenta { background: var(--magenta); } .icon-btn.waiting-btn.red { background: var(--red); }
+.waiting-count { font: 650 .8rem var(--ui); font-variant-numeric: tabular-nums; }
+.pop.waiting-pop { width: min(28rem, calc(100vw - 24px)); padding: 6px; gap: 2px; max-height: min(70vh, 32rem); overflow-y: auto; }
+.waiting-head { padding: 6px 8px 8px; color: var(--ink-3); font: 600 .8rem var(--ui); letter-spacing: .06em; text-transform: uppercase; }
+.waiting-item { display: grid; grid-template-columns: 8px minmax(4rem, 9rem) 1fr auto; align-items: center; gap: 8px; border: 0; background: none;
+  color: var(--ink); text-align: left; padding: 7px 8px; border-radius: 6px; cursor: pointer; font: inherit; font-size: .9rem; }
+.waiting-item:hover, .waiting-item:focus-visible { background: var(--panel-2); }
+.waiting-who { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.waiting-what { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.waiting-item time { color: var(--ink-3); font-size: .8rem; font-variant-numeric: tabular-nums; }
+.waiting-none { margin: 4px 8px 8px; color: var(--ink-3); font-size: .9rem; }
+.waiting-all { border: 0; border-top: 1px solid var(--line); background: none; color: var(--ink-2); padding: 8px; margin-top: 4px; cursor: pointer; font: inherit; font-size: .85rem; }
+.waiting-all:hover { color: var(--ink); }

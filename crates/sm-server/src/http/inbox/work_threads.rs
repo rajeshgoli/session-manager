@@ -420,6 +420,8 @@ impl ThreadCatalog {
             let mut newest_at = String::new();
             let mut group_at = String::new();
             let mut unread_finished = false;
+            let mut cause = "";
+            let mut cause_session: Option<String> = None;
             let marks = marks_map.get(&key).cloned().unwrap_or_default();
             let mut follow_count = 0usize;
             for entry in &own {
@@ -431,6 +433,13 @@ impl ThreadCatalog {
                 }
                 let at = entry.item.at();
                 newest_at = newest_at.max(at.clone());
+                let kind = match &entry.item {
+                    Item::Message(..) => "message",
+                    Item::Turn(_) => "turn",
+                    Item::AgentReply(_) => "reply",
+                    Item::Follow(_) => "follow",
+                    _ => "",
+                };
                 let (candidate, line) = match &entry.item {
                     Item::Message(message, state) => {
                         messages += 1;
@@ -495,6 +504,8 @@ impl ThreadCatalog {
                 {
                     group = candidate;
                     group_at = at;
+                    cause = if candidate == "earlier" { "" } else { kind };
+                    cause_session = entry.sender_id.map(str::to_owned);
                     // An item with no text (an Answered mark) keeps the
                     // thread's last readable line.
                     if !line.is_empty() || preview.is_empty() {
@@ -536,6 +547,9 @@ impl ThreadCatalog {
                 {
                     group = doc_group;
                     group_at = doc_at;
+                    cause = if doc_group == "earlier" { "" } else { "doc" };
+                    cause_session = (!doc.facts.latest_session_id.is_empty())
+                        .then(|| doc.facts.latest_session_id.clone());
                     preview = doc_preview(
                         &doc.summary,
                         if doc.summary.state == OwnerDocState::Reviewed {
@@ -668,6 +682,8 @@ impl ThreadCatalog {
                     .into_iter()
                     .map(|id| self.world.agent_name(&id))
                     .collect(),
+                cause: if folded_by.is_some() { "" } else { cause },
+                cause_session,
             });
         }
         Ok(rows)
