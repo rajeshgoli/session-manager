@@ -64,7 +64,15 @@ class ThreadModelsTest {
         assertEquals(emptyList<String>(), threadAskers(thread.copy(items = thread.items.drop(1))))
     }
 
-    @Test fun terminalGoesToTheReplyTargetElseTheNewestSender() {
+    @Test fun aThreadOpensAtTheItemThatWaits() {
+        val ids = thread.items.mapNotNull { it.id }
+        assertEquals(-1, threadWaitingIndex(thread))
+        val target = thread.items.indexOfFirst { it.id == ids[1] }
+        assertEquals(target, threadWaitingIndex(thread.copy(waitingItemId = ids[1])))
+        assertEquals(-1, threadWaitingIndex(thread.copy(waitingItemId = "rev-gone")))
+    }
+
+        @Test fun terminalGoesToTheReplyTargetElseTheNewestSender() {
         assertEquals("c26eb47e" to "sm-1801", threadTerminalAgent(thread))
         assertEquals("c26eb47e" to "sm-1801", threadTerminalAgent(thread.copy(replyTo = null)))
         assertNull(threadTerminalAgent(thread.copy(replyTo = null, items = emptyList())))

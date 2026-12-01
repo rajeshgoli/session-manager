@@ -55,17 +55,14 @@ fun AppBottomNav(
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            val inboxBadge = InboxBadge.needsYou
+            // What waits on you (sm#2700 D): the web badge's number, red when anything is blocked.
+            val inboxBadge = InboxBadge.waiting
             AppBottomNavItem(
-                label = when {
-                    inboxBadge > 0 -> "Inbox · $inboxBadge"
-                    InboxBadge.hasNew -> "Inbox •"
-                    else -> "Inbox"
-                },
+                label = if (inboxBadge > 0) "Inbox · $inboxBadge" else "Inbox",
                 selected = currentRoute == Routes.INBOX,
                 icon = { Icon(Icons.Rounded.Inbox, contentDescription = null, modifier = Modifier.size(18.dp), tint = when {
-                    InboxBadge.blocked > 0 -> li.rajeshgo.sm.ui.theme.Rose
-                    inboxBadge > 0 -> Amber
+                    InboxBadge.red -> li.rajeshgo.sm.ui.theme.Rose
+                    inboxBadge > 0 -> li.rajeshgo.sm.ui.theme.Fuchsia
                     else -> androidx.compose.material3.LocalContentColor.current
                 }) },
                 onClick = onInbox,

@@ -6,8 +6,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.net.URLDecoder
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -15,6 +24,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import li.rajeshgo.sm.data.model.InboxResponse
 import li.rajeshgo.sm.data.model.InboxRow
+import li.rajeshgo.sm.data.model.InboxWaitingItem
+import li.rajeshgo.sm.data.repository.INBOX_CACHE_KEY
 import li.rajeshgo.sm.data.repository.ScreenCache
 import li.rajeshgo.sm.data.repository.SessionManagerAuthException
 import li.rajeshgo.sm.data.repository.SessionManagerRepository
@@ -25,75 +36,182 @@ import li.rajeshgo.sm.ui.watch.loadDocReaderAuth
 /**
  * The Inbox tab's badge, shared by every screen's bottom nav (sm#1647):
  * process-wide Compose state for the same reason as FollowOpenRequests.
+ * It counts what waits on the owner (sm#2700 D), the web badge's number.
  */
 object InboxBadge {
-    var needsYou by mutableStateOf(0)
-    var blocked by mutableStateOf(0)
-    var hasNew by mutableStateOf(false)
+    var waiting by mutableStateOf(0)
+    var red by mutableStateOf(false)
 
-    fun update(response: InboxResponse) {
-        needsYou = response.needsYouCount
-        blocked = response.blockedCount
-        hasNew = response.hasNew
+    fun update(waitingItems: List<InboxWaitingItem>) {
+        waiting = waitingItems.size
+        red = waitingItems.any { it.tone == "red" }
     }
-}
 
-/** The Inbox filters, in chip order. */
-enum class InboxFilter(val query: String, val label: String) {
-    Open("open", "Open"),
-    Docs("docs", "Docs"),
-    Done("done", "Done"),
+    fun update(response: InboxResponse) = update(response.waiting)
 }
 
 data class InboxUiState(
-    val filter: InboxFilter = InboxFilter.Open,
+    val waiting: List<InboxWaitingItem> = emptyList(),
+    /** History (or search results), newest first, every page loaded so far. */
     val rows: List<InboxRow> = emptyList(),
+    /** The cursor of the next older page; null once history is all loaded. */
+    val nextBefore: String? = null,
     val loading: Boolean = true,
+    val loadingMore: Boolean = false,
     val refreshing: Boolean = false,
-    /** Showing this filter's last rows from [ScreenCache] while the first read runs (spec 1782 J5). */
+    /** Showing the last first page from [ScreenCache] while the first read runs (spec 1782 J5). */
     val revalidating: Boolean = false,
     val error: String? = null,
     val signedOut: Boolean = false,
-    /** Review requests no reviewer could take (sm#1768 D7), shown first on Open. */
+    /** The search text as typed; the server filters on it after a short pause. */
+    val query: String = "",
+    /** The Docs chip: only threads holding a doc. */
+    val docs: Boolean = false,
+    /** Review requests no reviewer could take (sm#1768 D7), shown first. */
     val noReviewer: List<li.rajeshgo.sm.data.model.NoReviewerRequest> = emptyList(),
     /** A Retry now, Review it myself or Dismiss in flight, by request id. */
     val reviewBusy: String? = null,
+) {
+    /** Search or the Docs chip is on: the waiting section hides and the list is "Results". */
+    val searching: Boolean get() = query.isNotBlank() || docs
+}
+
+/** The Inbox as last seen, or a loading state when it has never been read. */
+fun cachedInboxState(): InboxUiState {
+    val cached = ScreenCache.inbox[INBOX_CACHE_KEY]
+    return InboxUiState(
+        waiting = cached?.waiting.orEmpty(),
+        rows = cached?.rows.orEmpty(),
+        nextBefore = cached?.nextBefore,
+        loading = cached == null,
+        revalidating = cached != null,
+    )
+}
+
+/** Rows in order, each thread once (its first, newest place). */
+private fun distinctThreads(rows: List<InboxRow>): List<InboxRow> = rows.distinctBy { it.threadKey }
+
+/** An older page after the rows already shown. */
+fun appendInboxPage(rows: List<InboxRow>, page: List<InboxRow>): List<InboxRow> = distinctThreads(rows + page)
+
+/**
+ * A refreshed first page over the pages already loaded. The refresh reads as
+ * many rows as were shown (up to 200), so the new page is the whole truth
+ * down to its end: older loaded rows are dropped, and paging resumes from the
+ * page's own cursor. A thread that newly joined history in that range (an
+ * answered ask) is then never skipped. Returns rows and the next cursor.
+ */
+fun mergeInboxFirstPage(page: InboxResponse): Pair<List<InboxRow>, String?> =
+    distinctThreads(page.rows) to page.nextBefore
+
+/** History as the list draws it: without the threads that wait, unless searching (sm#2700 C.3). */
+fun inboxHistory(rows: List<InboxRow>, waiting: List<InboxWaitingItem>, searching: Boolean): List<InboxRow> {
+    if (searching) return rows
+    val waits = waiting.mapNotNull { it.threadKey }.toSet()
+    return rows.filterNot { it.threadKey in waits }
+}
+
+/**
+ * The heading a history row sits under, in local time (sm#2700 B.3): Today,
+ * Yesterday, a weekday for the last seven days, "Nov 20", then "Nov 2025"
+ * past a year.
+ */
+fun inboxDayLabel(
+    iso: String,
+    today: LocalDate = LocalDate.now(),
+    zone: ZoneId = ZoneId.systemDefault(),
+    locale: Locale = Locale.getDefault(),
+): String {
+    val day = runCatching { OffsetDateTime.parse(iso).atZoneSameInstant(zone).toLocalDate() }.getOrNull() ?: return "Earlier"
+    val days = ChronoUnit.DAYS.between(day, today)
+    return when {
+        days <= 0 -> "Today"
+        days == 1L -> "Yesterday"
+        days < 7 -> day.dayOfWeek.getDisplayName(TextStyle.FULL, locale)
+        !day.isBefore(today.minusYears(1)) -> day.format(DateTimeFormatter.ofPattern("MMM d", locale))
+        else -> day.format(DateTimeFormatter.ofPattern("MMM yyyy", locale))
+    }
+}
+
+/** Consecutive rows under their day heading. */
+fun inboxByDay(rows: List<InboxRow>, today: LocalDate = LocalDate.now(), zone: ZoneId = ZoneId.systemDefault()): List<Pair<String, List<InboxRow>>> {
+    val out = mutableListOf<Pair<String, MutableList<InboxRow>>>()
+    for (row in rows) {
+        val label = inboxDayLabel(row.newestAt, today, zone)
+        if (out.lastOrNull()?.first == label) out.last().second += row else out += label to mutableListOf(row)
+    }
+    return out
+}
+
+private val WAITING_KIND_LABELS = mapOf(
+    "blocked" to "blocked", "ask" to "asks you", "message" to "message", "review" to "review",
+    "prompt" to "Allow prompt", "ready" to "ready", "lane_done" to "lane done",
+    "auto_start_failed" to "auto-start failed", "started" to "started", "follow" to "follow",
 )
 
-/** The Inbox as last seen for [filter], or a loading state when it has never been read. */
-fun cachedInboxState(filter: InboxFilter): InboxUiState {
-    val cached = ScreenCache.inbox[filter.query]
-    return InboxUiState(filter = filter, rows = cached?.rows.orEmpty(), loading = cached == null, revalidating = cached != null)
+/** The quiet label after a waiting item's name. */
+fun waitingKindLabel(kind: String): String = WAITING_KIND_LABELS[kind] ?: kind
+
+/** Where a waiting item opens on the phone. */
+sealed interface WaitingOpen {
+    data class Thread(val target: ThreadTarget) : WaitingOpen
+    data class Terminal(val sessionId: String) : WaitingOpen
+    /** A Board lane by id; 0 is the whole Board. */
+    data class Board(val lane: Long) : WaitingOpen
+    data class Page(val path: String) : WaitingOpen
 }
 
-/** Open rows in their groups, in order; other filters are one untitled group. */
-fun inboxSections(filter: InboxFilter, rows: List<InboxRow>): List<Pair<String?, List<InboxRow>>> {
-    if (filter != InboxFilter.Open) return if (rows.isEmpty()) emptyList() else listOf(null to rows)
-    // What reached the phone (Needs you, New) leads agents that merely finished a turn (sm#2249).
-    // An agent that ran `sm blocked` leads everything (sm#2494).
-    return listOf("blocked" to "BLOCKED ON YOU", "needs_you" to "NEEDS YOU", "new" to "NEW", "finished" to "FINISHED", "earlier" to "EARLIER", "folded" to "FOLDED")
-        .mapNotNull { (group, label) ->
-            rows.filter { it.group == group }.takeIf { it.isNotEmpty() }?.let { "$label · ${it.size}" to it }
-        }
+/** The badge menu's target, read for the phone: a thread, an agent's terminal, the Board, or an sm page. */
+fun waitingOpen(item: InboxWaitingItem): WaitingOpen {
+    val path = item.open.substringBefore('#')
+    val bare = path.substringBefore('?')
+    if (bare == "/inbox") {
+        val ref = path.substringAfter('?', "").split('&')
+            .firstOrNull { it.startsWith("open=") }?.removePrefix("open=")
+            ?.let { URLDecoder.decode(it, "UTF-8") }.orEmpty()
+        if (ref.startsWith("work:")) return WaitingOpen.Thread(ThreadTarget(ref.removePrefix("work:"), item.sessionId, item.who))
+        if (ref.startsWith("thread:")) return WaitingOpen.Thread(ThreadTarget(null, ref.removePrefix("thread:"), item.who))
+    }
+    if (bare.startsWith("/terminal/")) return WaitingOpen.Terminal(URLDecoder.decode(bare.removePrefix("/terminal/"), "UTF-8"))
+    li.rajeshgo.sm.ui.board.boardLaneFromPath(item.open)?.let { return WaitingOpen.Board(it) }
+    item.threadKey?.let { return WaitingOpen.Thread(ThreadTarget(it, item.sessionId, item.who)) }
+    item.sessionId?.let { return WaitingOpen.Thread(ThreadTarget(null, it, item.who)) }
+    return WaitingOpen.Page(item.open)
 }
 
-fun shownInboxRows(filter: InboxFilter, rows: List<InboxRow>, foldedOpen: Boolean): List<InboxRow> =
-    inboxSections(filter, rows).flatMap { (heading, section) ->
-        if (heading?.startsWith("FOLDED") == true && !foldedOpen) emptyList() else section
+/** The waiting items a thread shows: its own thread key, or its agent's thread when the item has no key. */
+fun waitingItemsFor(waiting: List<InboxWaitingItem>, key: String?, sessionId: String?): List<InboxWaitingItem> =
+    waiting.filter { item ->
+        (key != null && item.threadKey == key) ||
+            (sessionId != null && item.threadKey == null && item.sessionId == sessionId)
     }
 
-fun nextInboxRow(rows: List<InboxRow>, key: String?): InboxRow? {
-    val index = rows.indexOfFirst { it.threadKey == key }
-    if (index < 0) return null
-    return rows.getOrNull(index + 1) ?: rows.getOrNull(index - 1)
+/** ✓ Clear (sm#2700 B.5): each item's own endpoint; the first failure, else success. */
+suspend fun clearWaiting(repository: SessionManagerRepository, url: String, token: String, items: List<InboxWaitingItem>): Result<Unit> {
+    for (item in items) {
+        val result: Result<*>? = when (item.clear) {
+            "answered" -> item.sessionId?.let { repository.answerNeedsYou(url, token, it) }
+            "done" -> item.threadKey?.let { repository.markInboxDone(url, token, it) }
+            else -> null
+        }
+        result?.exceptionOrNull()?.let { return Result.failure(it) }
+    }
+    return Result.success(Unit)
 }
+
+private const val SEARCH_PAUSE_MS = 250L
 
 class InboxViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepository = SettingsRepository(application)
     private val repository = SessionManagerRepository(settingsRepository)
     private var loadJob: Job? = null
+    private var moreJob: Job? = null
+    private var searchJob: Job? = null
+    /** The search the list shows; [InboxUiState.query] runs ahead of it while typing. */
+    private var shownQuery = ""
+    private var shownDocs = false
 
-    private val _uiState = MutableStateFlow(cachedInboxState(InboxFilter.Open))
+    private val _uiState = MutableStateFlow(cachedInboxState())
     val uiState: StateFlow<InboxUiState> = _uiState
 
     private suspend fun credentials(): Pair<String, String>? {
@@ -108,37 +226,89 @@ class InboxViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun docReaderAuth(): DocReaderAuth? = loadDocReaderAuth(settingsRepository)
 
-    fun setFilter(filter: InboxFilter) {
-        if (filter == _uiState.value.filter) return
-        _uiState.value = cachedInboxState(filter)
+    /** Search text: the list follows it after a short pause. */
+    fun setQuery(text: String) {
+        _uiState.update { it.copy(query = text) }
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            delay(SEARCH_PAUSE_MS)
+            restart()
+        }
+    }
+
+    fun setDocs(on: Boolean) {
+        if (on == _uiState.value.docs) return
+        _uiState.update { it.copy(docs = on) }
+        restart()
+    }
+
+    /** Closes search: the waiting section and history return. */
+    fun clearSearch() {
+        searchJob?.cancel()
+        _uiState.update { it.copy(query = "", docs = false) }
+        restart()
+    }
+
+    /** A new search (or none): the list starts again from its first page. */
+    private fun restart() {
+        val q = _uiState.value.query.trim()
+        val docs = _uiState.value.docs
+        if (q == shownQuery && docs == shownDocs) return
         loadJob?.cancel()
         loadJob = null
+        moreJob?.cancel()
+        moreJob = null
+        shownQuery = q
+        shownDocs = docs
+        val searching = q.isNotEmpty() || docs
+        val cached = if (searching) null else ScreenCache.inbox[INBOX_CACHE_KEY]
+        _uiState.update {
+            it.copy(
+                waiting = cached?.waiting ?: it.waiting,
+                rows = cached?.rows.orEmpty(),
+                nextBefore = cached?.nextBefore,
+                loading = cached == null,
+                loadingMore = false,
+                error = null,
+            )
+        }
         refresh()
     }
 
-    /** Reloads the current filter; `pull` shows the pull-to-refresh spinner. */
+    /** Reloads the first page; `pull` shows the pull-to-refresh spinner. */
     fun refresh(pull: Boolean = false) {
         if (loadJob?.isActive == true) return
         if (pull) _uiState.update { it.copy(refreshing = true) }
-        val filter = _uiState.value.filter
+        val q = shownQuery
+        val docs = shownDocs
+        val searching = q.isNotEmpty() || docs
         loadJob = viewModelScope.launch {
             val (url, token) = credentials() ?: return@launch
             // An older server has no review status; the Inbox still loads.
-            val noReviewer = if (filter != InboxFilter.Open) emptyList() else runCatching {
+            val noReviewer = if (searching) _uiState.value.noReviewer else runCatching {
                 repository.fetchReviewStatus(url, token).needsYou
             }.getOrElse { if (it is CancellationException) throw it else _uiState.value.noReviewer }
-            runCatching { repository.fetchInbox(url, token, filter.query) }
+            // Keep as many rows as the list already shows, in one read when it can.
+            val shown = _uiState.value.rows.size
+            val limit = if (shown > 50) minOf(shown, 200) else null
+            runCatching { repository.fetchInbox(url, token, q = q.ifEmpty { null }, docs = docs, limit = limit) }
                 .onSuccess { response ->
-                    InboxBadge.update(response)
+                    if (!searching) InboxBadge.update(response)
                     _uiState.update {
-                        if (it.filter != filter) it
-                        else it.copy(rows = response.rows, noReviewer = noReviewer, loading = false, refreshing = false, revalidating = false, error = null, signedOut = false)
+                        if (shownQuery != q || shownDocs != docs) return@update it
+                        val (rows, next) = mergeInboxFirstPage(response)
+                        it.copy(
+                            waiting = if (searching) it.waiting else response.waiting,
+                            rows = rows,
+                            nextBefore = next,
+                            noReviewer = noReviewer,
+                            loading = false, refreshing = false, revalidating = false, error = null, signedOut = false,
+                        )
                     }
                 }
                 .onFailure { error ->
-                    // A filter change cancelled this load; the new one owns the state.
+                    // A new search cancelled this load; the new one owns the state.
                     if (error is CancellationException) throw error
-                    if (_uiState.value.filter != filter) return@onFailure
                     if (error is SessionManagerAuthException) {
                         settingsRepository.clearAuth()
                         _uiState.update { it.copy(loading = false, refreshing = false, revalidating = false, signedOut = true) }
@@ -147,6 +317,30 @@ class InboxViewModel(application: Application) : AndroidViewModel(application) {
                             it.copy(loading = false, refreshing = false, revalidating = false, error = error.message ?: "Couldn't load the Inbox")
                         }
                     }
+                }
+        }
+    }
+
+    /** The next older page, when the list scrolls near its end. */
+    fun loadMore() {
+        val state = _uiState.value
+        val before = state.nextBefore ?: return
+        if (state.loading || state.loadingMore || state.error != null) return
+        val q = shownQuery
+        val docs = shownDocs
+        _uiState.update { it.copy(loadingMore = true) }
+        moreJob = viewModelScope.launch {
+            val (url, token) = credentials() ?: return@launch _uiState.update { it.copy(loadingMore = false) }
+            runCatching { repository.fetchInbox(url, token, before = before, q = q.ifEmpty { null }, docs = docs) }
+                .onSuccess { page ->
+                    _uiState.update {
+                        if (shownQuery != q || shownDocs != docs || it.nextBefore != before) it.copy(loadingMore = false)
+                        else it.copy(rows = appendInboxPage(it.rows, page.rows), nextBefore = page.nextBefore, loadingMore = false)
+                    }
+                }
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    _uiState.update { it.copy(loadingMore = false, error = error.message ?: "Couldn't load older threads") }
                 }
         }
     }
@@ -167,41 +361,33 @@ class InboxViewModel(application: Application) : AndroidViewModel(application) {
             }
             _uiState.update { it.copy(reviewBusy = null) }
             onResult(result.exceptionOrNull()?.let { it.message ?: "Request failed" })
-            loadJob?.cancel()
-            loadJob = null
-            refresh()
+            reload()
         }
     }
 
-    /** Done: the row leaves Open at once; a failure puts it back and says why. */
-    fun markDone(row: InboxRow, onResult: (String?) -> Unit) {
-        val before = _uiState.value.rows
-        if (_uiState.value.filter == InboxFilter.Open) {
-            _uiState.update { state -> state.copy(rows = state.rows.filterNot { it.threadKey == row.threadKey }) }
-        }
+    /** ✓ Clear on a waiting row: it leaves the list at once; a failure puts it back and says why. */
+    fun clear(item: InboxWaitingItem, onResult: (String?) -> Unit) {
+        if (item.clear == "none") return
+        val before = _uiState.value.waiting
+        _uiState.update { state -> state.copy(waiting = state.waiting.filterNot { it.key == item.key }) }
+        InboxBadge.update(_uiState.value.waiting)
         viewModelScope.launch {
             val (url, token) = credentials() ?: return@launch
-            repository.markInboxDone(url, token, row.threadKey)
-                .onSuccess {
-                    onResult(null)
-                    loadJob?.cancel()
-                    loadJob = null
-                    refresh()
-                }
+            clearWaiting(repository, url, token, listOf(item))
+                .onSuccess { onResult(null); reload() }
                 .onFailure { error ->
-                    _uiState.update { it.copy(rows = before) }
-                    onResult(error.message ?: "Done failed")
+                    _uiState.update { it.copy(waiting = before) }
+                    InboxBadge.update(before)
+                    onResult(error.message ?: "Clear failed")
                 }
         }
     }
 
-    fun archive(row: InboxRow, onResult: (String?) -> Unit) {
-        viewModelScope.launch {
-            val (url, token) = credentials() ?: return@launch
-            repository.archiveInbox(url, token, row.threadKey, row.foldedBy == "archived")
-                .onSuccess { onResult(null); loadJob?.cancel(); loadJob = null; refresh() }
-                .onFailure { onResult(it.message ?: "Archive failed") }
-        }
+    /** Reloads now, even when a poll is running. */
+    fun reload() {
+        loadJob?.cancel()
+        loadJob = null
+        refresh()
     }
 }
 
@@ -214,7 +400,7 @@ class InboxBadgeRefresher(application: Application) {
         val serverUrl = settingsRepository.serverUrl.first()
         val token = settingsRepository.accessToken.first()
         if (serverUrl.isBlank() || token.isBlank()) return
-        runCatching { repository.fetchInbox(serverUrl, token, InboxFilter.Open.query, background = true) }
+        runCatching { repository.fetchInbox(serverUrl, token, background = true) }
             .onSuccess(InboxBadge::update)
     }
 }

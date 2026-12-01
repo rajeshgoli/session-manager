@@ -484,7 +484,6 @@ fun DocReaderOverlay(
             target = target,
             onClose = { askThread = null },
             onOpenTerminal = {},
-            onDone = { askThread = null },
             onMessage = { message -> android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show() },
         )
     }

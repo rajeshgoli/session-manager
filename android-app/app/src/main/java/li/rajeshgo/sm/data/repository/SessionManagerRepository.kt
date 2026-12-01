@@ -116,11 +116,14 @@ fun threadKeyFromLocation(location: String?): String? {
     return path?.takeIf { it.isNotBlank() && '/' !in it }?.let { java.net.URLDecoder.decode(it, "UTF-8") }
 }
 
+/** The [ScreenCache.inbox] key of the Inbox's first page (sm#2700). */
+const val INBOX_CACHE_KEY = "layout2"
+
 object ScreenCache {
     @Volatile var watch: List<ClientSession>? = null
     @Volatile var board: li.rajeshgo.sm.data.model.BoardResponse? = null
     @Volatile var queue: li.rajeshgo.sm.data.model.QueueOverview? = null
-    /** Inbox rows per filter query. */
+    /** The Inbox's first page, under [INBOX_CACHE_KEY]. */
     val inbox = java.util.concurrent.ConcurrentHashMap<String, li.rajeshgo.sm.data.model.InboxResponse>()
 
     /** Bumped by every sign-out, so a read that started before it cannot refill the cache. */
@@ -737,8 +740,18 @@ class SessionManagerRepository(
     }
 
     /** `background` for the app's own reads (the badge refresher), which are never the owner's (spec 2170 A.5). */
-    suspend fun fetchInbox(baseUrl: String, token: String, filter: String, background: Boolean = false): li.rajeshgo.sm.data.model.InboxResponse = withContext(Dispatchers.IO) {
-        ScreenCache.remember({ executeReadRequest(baseUrl, token) { it.getInbox(filter, if (background) "1" else null) } }) { ScreenCache.inbox[filter] = it }
+    /** One Inbox page (sm#2700 C.3); the first page of the plain list is cached for the next visit. */
+    suspend fun fetchInbox(
+        baseUrl: String,
+        token: String,
+        before: String? = null,
+        q: String? = null,
+        docs: Boolean = false,
+        limit: Int? = null,
+        background: Boolean = false,
+    ): li.rajeshgo.sm.data.model.InboxResponse = withContext(Dispatchers.IO) {
+        val read = suspend { executeReadRequest(baseUrl, token) { it.getInbox(before, q, if (docs) "doc" else null, limit, if (background) "1" else null) } }
+        if (before == null && q == null && !docs) ScreenCache.remember(read) { ScreenCache.inbox[INBOX_CACHE_KEY] = it } else read()
     }
 
     suspend fun fetchBoard(baseUrl: String, token: String): li.rajeshgo.sm.data.model.BoardResponse = withContext(Dispatchers.IO) {
@@ -938,13 +951,6 @@ class SessionManagerRepository(
 
     suspend fun markInboxDone(baseUrl: String, token: String, threadKey: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching { api(baseUrl, token).markInboxDone(li.rajeshgo.sm.data.model.InboxDoneRequest(threadKey)) }.mapFailure(::classifyWriteFailure)
-    }
-
-    suspend fun archiveInbox(baseUrl: String, token: String, threadKey: String, unarchive: Boolean = false): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = li.rajeshgo.sm.data.model.InboxDoneRequest(threadKey)
-            if (unarchive) api(baseUrl, token).unarchiveInbox(request) else api(baseUrl, token).archiveInbox(request)
-        }.mapFailure(::classifyWriteFailure)
     }
 
     suspend fun fetchDocAskTarget(baseUrl: String, token: String, docId: String): li.rajeshgo.sm.data.model.DocAskTarget =

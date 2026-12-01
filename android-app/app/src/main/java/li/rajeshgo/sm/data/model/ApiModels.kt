@@ -860,10 +860,16 @@ data class TestPushResponse(
     val failed: List<TestPushFailure> = emptyList(),
 )
 
-/** `GET /inbox?format=json` (sm#1647): the owner's Inbox, one row per thread. */
+/**
+ * `GET /inbox?format=json&layout=2` (sm#2700 C.3): what waits on the owner,
+ * then every other thread newest first, a page at a time.
+ */
 @Serializable
 data class InboxResponse(
-    val filter: String = "open",
+    /** What waits on the owner, blocked first, then newest; absent while searching. */
+    val waiting: List<InboxWaitingItem> = emptyList(),
+    /** The cursor of the next older page, or null at the end of history. */
+    @SerialName("next_before") val nextBefore: String? = null,
     /** Open rows that need the owner: the tab badge. */
     @SerialName("needs_you_count") val needsYouCount: Int = 0,
     /** Threads whose agent ran `sm blocked` (sm#2494); also counted in [needsYouCount]. */
@@ -905,6 +911,29 @@ data class InboxRow(
     @SerialName("doc_count") val docCount: Int = 0,
     @SerialName("folded_by") val foldedBy: String? = null,
     val agents: List<String> = emptyList(),
+    /** For your information and not yet read: a dot and a bold title, no count. */
+    val unread: Boolean = false,
+    /** In search results, the tone of a thread that waits on the owner: `red`, `magenta` or null. */
+    @SerialName("waiting_tone") val waitingTone: String? = null,
+)
+
+/** One thing that waits on the owner (sm#2700 C.2); the web badge lists the same items. */
+@Serializable
+data class InboxWaitingItem(
+    val key: String = "",
+    val who: String = "",
+    /** `blocked`, `ask`, `message`, `review`, `prompt`, `ready`, `lane_done`, `auto_start_failed`, `started` or `follow`. */
+    val kind: String = "",
+    val what: String = "",
+    val at: String = "",
+    /** `red` for blocked, else `magenta`. */
+    val tone: String = "magenta",
+    /** The sm path it opens: `/inbox?open=work:<key>`, `/inbox?open=thread:<id>`, `/terminal/<id>` or a Board lane. */
+    val open: String = "",
+    @SerialName("thread_key") val threadKey: String? = null,
+    @SerialName("session_id") val sessionId: String? = null,
+    /** What ✓ Clear calls: `answered`, `done` or `none`. */
+    val clear: String = "none",
 )
 
 /** `GET /inbox/thread/{key}?format=json` (sm#1835): one work thread, oldest item first. */
@@ -918,6 +947,8 @@ data class InboxThread(
     @SerialName("reply_to") val replyTo: InboxReplyTarget? = null,
     @SerialName("reply_options") val replyOptions: List<InboxReplyOption> = emptyList(),
     val items: List<InboxThreadItem> = emptyList(),
+    /** The id of the newest item that makes the thread wait on the owner (sm#2700 C.5). */
+    @SerialName("waiting_item_id") val waitingItemId: String? = null,
     /** What Assign to agent offers, when an sm alert here can take it (sm#2414). */
     val assign: AssignChoices? = null,
 )

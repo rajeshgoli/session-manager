@@ -41,7 +41,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -107,6 +106,7 @@ import li.rajeshgo.sm.ui.theme.PanelMuted
 import li.rajeshgo.sm.ui.theme.Rose
 import li.rajeshgo.sm.ui.theme.TextMuted
 import li.rajeshgo.sm.ui.theme.TextSecondary
+import li.rajeshgo.sm.data.model.InboxWaitingItem
 import li.rajeshgo.sm.ui.watch.DocReaderAuth
 import li.rajeshgo.sm.ui.watch.DocReaderOverlay
 import li.rajeshgo.sm.ui.watch.MarkdownText
@@ -114,7 +114,7 @@ import li.rajeshgo.sm.ui.watch.ReaderPage
 import li.rajeshgo.sm.ui.watch.loadDocReaderAuth
 
 /** What a native thread opens on: a thread key (an Inbox row), else an agent's current thread. */
-data class ThreadTarget(val key: String?, val sessionId: String?, val title: String, val docId: String? = null, val quote: String? = null, val foldedBy: String? = null)
+data class ThreadTarget(val key: String?, val sessionId: String?, val title: String, val docId: String? = null, val quote: String? = null)
 
 /**
  * The thread an sm page path names: `/inbox/thread/{key}` or `/inbox/agent/{id}`
@@ -144,9 +144,13 @@ fun threadWorkLink(key: String): Pair<String, String>? {
     }
 }
 
-/** The agents in a thread with an open question, newest first: who "✓ Answered" clears. */
+/** The agents in a thread with an open question, newest first: who "✓ Clear" answers when no waiting item says otherwise. */
 fun threadAskers(thread: InboxThread): List<String> =
     thread.items.filter { it.kind == "message" && it.needsYou }.mapNotNull { it.sender?.id }.distinct().reversed()
+
+/** The index of the item that waits on you (sm#2700 C.5), or -1. */
+fun threadWaitingIndex(thread: InboxThread): Int =
+    thread.waitingItemId?.let { id -> thread.items.indexOfFirst { it.id == id } } ?: -1
 
 /** The agent the thread's ⌨ opens: the reply target, else the newest sender. */
 fun threadTerminalAgent(thread: InboxThread): Pair<String, String>? {
@@ -250,28 +254,23 @@ class ThreadViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Done: the thread leaves Open; [onResult] gets the failure's text, or null. */
-    fun done(onResult: (String?) -> Unit) {
-        val key = _uiState.value.thread?.threadKey ?: return
-        write(onResult) { url, token -> repository.markInboxDone(url, token, key) }
-    }
-
     /** Assign to agent (sm#2414): starts an agent for the alert; [onResult] gets the failure's text, or null. */
     fun assign(messageId: String, agentType: String?, onResult: (String?) -> Unit) {
         write(onResult) { url, token -> repository.assignAlert(url, token, messageId, agentType) }
     }
 
-    fun archive(unarchive: Boolean, onResult: (String?) -> Unit) {
-        val thread = _uiState.value.thread ?: return
-        write(onResult) { url, token -> repository.archiveInbox(url, token, thread.threadKey, unarchive) }
-    }
-
-    /** ✓ Answered (spec 1782 C4): each agent with an open question here stops waiting on you. */
-    fun answered(onResult: (String?) -> Unit) {
+    /**
+     * ✓ Clear (sm#2700 B.5): each waiting item through its own endpoint; with
+     * none known (a thread opened outside the Inbox), each agent with an open
+     * question here stops waiting on you (spec 1782 C4).
+     */
+    fun clear(items: List<InboxWaitingItem>, onResult: (String?) -> Unit) {
+        val clearable = items.filter { it.clear != "none" }
         val askers = _uiState.value.thread?.let(::threadAskers).orEmpty()
-        if (askers.isEmpty()) return
+        if (clearable.isEmpty() && askers.isEmpty()) return
         write(onResult) { url, token ->
-            askers.map { repository.answerNeedsYou(url, token, it) }.firstOrNull { it.isFailure } ?: Result.success(Unit)
+            if (clearable.isNotEmpty()) clearWaiting(repository, url, token, clearable)
+            else askers.map { repository.answerNeedsYou(url, token, it) }.firstOrNull { it.isFailure } ?: Result.success(Unit)
         }
     }
 
@@ -291,16 +290,20 @@ class ThreadViewModel(application: Application) : AndroidViewModel(application) 
 /**
  * A work thread drawn natively (spec 1782 J3): messages, your replies, the
  * agent's turns and events as bubbles, a reply box, and a header with the
- * thread's links, ✓ Answered and Done. Back closes it.
+ * thread's links and ✓ Clear while it waits on you. It opens at the item
+ * that waits (sm#2700 C.5), else at the newest. Back closes it.
  */
 @Composable
 fun ThreadScreen(
     target: ThreadTarget,
     onClose: () -> Unit,
     onOpenTerminal: (String) -> Unit,
-    onDone: () -> Unit,
     onMessage: (String) -> Unit,
     onOpenThread: ((ThreadTarget) -> Unit)? = null,
+    /** What waits on you in this thread, from the Inbox: what ✓ Clear clears. */
+    waiting: List<InboxWaitingItem> = emptyList(),
+    /** After ✓ Clear succeeds. */
+    onCleared: () -> Unit = {},
 ) {
     li.rajeshgo.sm.ui.navigation.ScreenName("inbox/thread")
     val viewModel: ThreadViewModel = viewModel(key = "thread:${target.key ?: target.sessionId}")
@@ -325,9 +328,15 @@ fun ThreadScreen(
     val now = remember(thread) { OffsetDateTime.now() }
 
     BackHandler(enabled = reader == null, onBack = onClose)
+    // The first read opens at the item that waits on you, one item above it for
+    // context; later reads (and a thread with nothing waiting) go to the newest.
+    var positioned by remember(target) { mutableStateOf(false) }
     LaunchedEffect(thread?.items?.size) {
-        val count = thread?.items?.size ?: 0
-        if (count > 0) listState.scrollToItem(count - 1)
+        val items = thread?.items.orEmpty()
+        if (items.isEmpty()) return@LaunchedEffect
+        val waits = if (positioned) -1 else threadWaitingIndex(thread!!)
+        positioned = true
+        listState.scrollToItem(if (waits >= 0) maxOf(waits - 1, 0) else items.size - 1)
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -348,17 +357,6 @@ fun ThreadScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (thread != null) {
-                    TextButton(onClick = { viewModel.archive(target.foldedBy == "archived") { error -> if (error == null) onDone() else onMessage(error) } }, enabled = !state.busy) {
-                        Text(if (target.foldedBy == "archived") "Unarchive" else "Archive")
-                    }
-                    OutlinedButton(
-                        onClick = { viewModel.done { error -> if (error == null) onDone() else onMessage(error) } },
-                        enabled = !state.busy,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) { Text("Done") }
-                }
             }
             if (thread != null) {
                 val chips = buildList {
@@ -372,12 +370,17 @@ fun ThreadScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     LinksRow(chips, Modifier.weight(1f))
-                    if (threadAskers(thread).isNotEmpty()) {
+                    if (waiting.any { it.clear != "none" } || threadAskers(thread).isNotEmpty()) {
                         TextButton(
-                            onClick = { viewModel.answered { error -> onMessage(error ?: "Marked answered") } },
+                            onClick = {
+                                viewModel.clear(waiting) { error ->
+                                    onMessage(error ?: "Cleared")
+                                    if (error == null) onCleared()
+                                }
+                            },
                             enabled = !state.busy,
                             contentPadding = PaddingValues(horizontal = 8.dp),
-                        ) { Text("✓ Answered", color = Fuchsia) }
+                        ) { Text("✓ Clear", color = Fuchsia) }
                     }
                 }
             }
@@ -396,6 +399,15 @@ fun ThreadScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         itemsIndexed(thread.items, key = { index, item -> item.id ?: "${item.kind}-$index-${item.at}" }) { _, item ->
+                            if (item.id != null && item.id == thread.waitingItemId) {
+                                Text(
+                                    "Waiting on you",
+                                    color = Fuchsia,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(start = 2.dp, bottom = 4.dp),
+                                )
+                            }
                             ThreadItem(
                                 item,
                                 now,
