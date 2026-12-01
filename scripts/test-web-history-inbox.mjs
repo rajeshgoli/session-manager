@@ -18,7 +18,7 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       const requests = [];
-      let count = 80, failSend = false, threadLoads = 0, answered = 0, retired = 0;
+      let count = 80, failSend = false, threadLoads = 0, answered = 0;
       await page.clock.install();
       await page.route('http://localhost/**', async route => {
         const request = route.request(), url = new URL(request.url());
@@ -37,10 +37,8 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
                 html:`<p><strong>Memo 1768 is merged</strong> and published at https://sm.example.com/docs/memo.</p>${'<p>More detail.</p>'.repeat(12)}<p>Final line.</p>`},
               work:{tickets:[{repo:'owner/repo',number:1768,title:'Memo',state:'closed'}],prs:[],docs:[]}}]};
         } else if (url.pathname === '/watch/state') {
-          data = {sessions:retired ? [] : [{id:'fixture',name:'fixture-agent',provider:'claude',state:'idle',claims:[{kind:'ticket',repo:'owner/repo',number:1782}],jobs:[],
+          data = {sessions:[{id:'fixture',name:'fixture-agent',provider:'claude',state:'idle',claims:[{kind:'ticket',repo:'owner/repo',number:1782}],jobs:[],
             facts:{agent:{state:'idle',since:new Date(Date.now()-300000).toISOString()},you:answered ? null : {kind:'message',dismissible:true}}}]};
-        } else if (url.pathname === '/sessions/fixture/retire') {
-          retired++;
         } else if (url.pathname === '/sessions/fixture/needs-you/answered') {
           answered++;
         } else if (url.pathname.endsWith('/send')) {
@@ -55,7 +53,8 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
           data = {entries:[{session_id:'abc12345',session_name:'sm-1768',provider:'claude',signed_at:'2026-09-30T12:00:00Z',repos:['owner/repo'],claims:[],
             html:'<p>See https://github.com/owner/repo/pull/7 and <a href="https://example.com/x">this</a>.</p>'},
             {session_id:'abc12346',session_name:'sm-1769',provider:'claude',signed_at:'2026-09-30T12:00:00Z',repos:[],claims:[],text:'Plain https://example.com/plain, done.'}]};
-        } else if (url.pathname === '/inbox') data = {rows:[]};
+        } else if (url.pathname === '/inbox') data = {rows:[], next_before:null, waiting:answered ? [] : [{key:'agent:fixture', who:'fixture-agent', kind:'message',
+          what:'Answer to the owner', at:'2026-09-30T12:05:00Z', tone:'magenta', open:'/inbox?open=thread:fixture', thread_key:null, session_id:'fixture', clear:'answered'}]};
         else if (url.pathname.startsWith('/t/')) data = {item:{title:'Fixture ticket',state:'open'},events:[]};
         await route.fulfill({json:data});
       });
@@ -131,12 +130,12 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
       assert.equal(latest().get('limit'),'3');
 
       await page.goto('http://localhost/inbox?open=thread:fixture');
-      // The thread header carries its agent's links and clears a question answered elsewhere.
+      // The thread header carries its agent's links; ✓ Clear clears a question answered elsewhere (sm#2700 B.5).
       await page.locator('.thread-links').getByText('#1782 ↗').waitFor();
       assert.match(await page.locator('.thread-links').textContent(), /fixture-agent · Claude · ○ Idle 5m/);
-      await page.getByRole('button', {name:'✓ Answered'}).click();
-      await page.getByText('Marked answered').waitFor();
-      await page.getByRole('button', {name:'✓ Answered'}).waitFor({state:'detached'});
+      await page.getByRole('button', {name:'✓ Clear'}).click();
+      await page.getByText('Cleared').waitFor();
+      await page.getByRole('button', {name:'✓ Clear'}).waitFor({state:'detached'});
       assert.equal(answered, 1);
       // A finished summary is the last turn; an answer to the owner is a reply.
       assert.deepEqual(await page.locator('.thread-items .turn .lbl').evaluateAll(nodes => nodes.map(node => node.textContent.split(' · ')[0])), ['Last turn', 'Reply']);
@@ -165,13 +164,8 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
       await page.locator('.thread-items').evaluate(el => {el.scrollTop=300;});
       await page.clock.runFor(30100);
       assert.equal(await page.locator('.thread-items').evaluate(el => el.scrollTop),300,'post-send polling preserves reading position');
-      // Retire sits beside Done while the agent is live, behind an inline confirm.
-      await page.getByRole('button', {name:'Retire…'}).click();
-      await page.getByText('Retire fixture-agent?').waitFor();
-      await page.getByRole('button', {name:'Retire',exact:true}).click();
-      await page.getByText('Retired fixture-agent').waitFor();
-      await page.getByRole('button', {name:'Retire…'}).waitFor({state:'detached'});
-      assert.equal(retired, 1);
+      // Retire left the Inbox (B.6); the terminal bar retires.
+      assert.equal(await page.getByRole('button', {name:'Retire…'}).count(), 0);
       assert.deepEqual(errors,[]);
       await page.close();
     }
