@@ -144,6 +144,40 @@ fn validated_token(token: &str) -> Result<String, ApiError> {
     Ok(token.to_owned())
 }
 
+/// How long after the owner's last input on the web app their phone pushes
+/// wait. Whatever they open there meanwhile is never pushed (sm#2697).
+pub(super) const WEB_ACTIVE_HOLD: time::Duration = time::Duration::minutes(10);
+
+/// `POST /client/web-active`: the owner is using the web app now (sm#2697).
+/// The page sends it at most once a minute while it gets the owner's input.
+pub(super) async fn post_web_active(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let user_id = owner_web_or_guard(&state, &headers, peer_addr, "POST", &uri)?;
+    state.note_web_active(&user_id, OffsetDateTime::now_utc());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+impl AppState {
+    pub(super) fn note_web_active(&self, user_id: &str, at: OffsetDateTime) {
+        if let Ok(mut active) = self.owner_web_active.lock() {
+            active.insert(user_id.to_owned(), at);
+        }
+    }
+
+    /// Users whose last web input is within [`WEB_ACTIVE_HOLD`] of `now`.
+    fn web_active_users(&self, now: OffsetDateTime) -> BTreeSet<String> {
+        let Ok(mut active) = self.owner_web_active.lock() else {
+            return BTreeSet::new();
+        };
+        active.retain(|_, at| now - *at < WEB_ACTIVE_HOLD);
+        active.keys().cloned().collect()
+    }
+}
+
 pub(super) async fn put_push_token(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -961,8 +995,13 @@ impl AppState {
             eprintln!("overnight step failed: {error:#}");
             false
         });
+        // The owner is at the web app (sm#2697): pushes wait until it has
+        // been idle WEB_ACTIVE_HOLD, and what they open there is never sent.
+        let web_active = self.web_active_users(now);
         // Only the owner's alerts wait; other humans' still go out.
-        let held_user = held.then(|| super::overnight::owner_notice_user(self));
+        let held_user = (held || !web_active.is_empty())
+            .then(|| super::overnight::owner_notice_user(self))
+            .filter(|owner| held || web_active.contains(owner));
         let mut problems = owner_push::deliver_holding(
             &store,
             &world,

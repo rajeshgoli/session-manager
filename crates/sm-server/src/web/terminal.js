@@ -1,7 +1,7 @@
 // Terminal page (spec 1710; 1782 G1-G4; 2543 C, E.1): session rows, phone keys, route and round-trip time.
 // It renders inside the app frame; the app's sidebar lists the sessions and its side panel holds Details.
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { html, api, bus, openPanel, closePanel, navigate, Icon, Ring, stored, toast, age, basename, readerPath, openReader } from './ui.js';
+import { html, api, bus, openPanel, closePanel, navigate, Icon, Ring, stored, toast, age, basename, readerPath, openReader, Popover } from './ui.js';
 import { AgentMenus, RetireButton, openInClaude, sectionAgents, SECTION_LABEL, SECTION_TONE, youFact, jobsFact, agentFact, pairedText, markAnswered } from './agents.js';
 import { BugButton } from './bug.js';
 import { chooseRoute, shellBrowserAllowed, relayRoute, rememberRoute, routeText, findDirect, markDirect, recentlyDirect, DIRECT_RETRY_MS } from './terminal-route.js';
@@ -41,9 +41,40 @@ export function needsYou(agent, now = Date.now()) {
   if (!you || !['message', 'blocked', 'doc_review'].includes(you.kind)) return null;
   const since = age(you.since, now) || 'now';
   const doc = you.kind === 'doc_review' ? (agent.docs || []).find((d) => d.id === you.doc_id) : null;
-  if (doc?.reader_path) return { kind: 'doc', label: 'Review doc', since, title: doc.title || you.text, reader: doc.reader_path, more: you.more || 0 };
-  return { kind: 'thread', label: you.kind === 'blocked' ? 'Blocked on you' : you.kind === 'doc_review' ? 'Review doc' : 'Read message',
-    since, title: you.text, more: you.more || 0 };
+  // The pill names the doc it opens, so an agent with several docs is not a guess (sm#2697).
+  if (doc?.reader_path) return { kind: 'doc', label: 'Review doc', since, title: doc.title || you.text, name: doc.title || '', reader: doc.reader_path, more: you.more || 0 };
+  // An opened but unanswered message keeps its pill (sm#2697).
+  const label = you.kind === 'blocked' ? 'Blocked on you' : you.kind === 'doc_review' ? 'Review doc' : you.read ? 'Answer message' : 'Read message';
+  return { kind: 'thread', label, since, title: you.text, more: you.more || 0 };
+}
+
+/** The agent's docs for the bar's Docs menu (sm#2697): newest publish first, each marked when it waits on your review. */
+export function agentDocs(agent, now = Date.now()) {
+  return [...(agent?.docs || [])].filter((doc) => doc.reader_path)
+    .sort((a, b) => String(b.published_at || '').localeCompare(String(a.published_at || '')))
+    .map((doc) => ({ id: doc.id, title: doc.title || doc.name || doc.path, reader: doc.reader_path,
+      fact: `${doc.state === 'review_requested' ? 'Review requested' : 'Published'} ${age(doc.published_at, now) || 'now'}`,
+      review: doc.state === 'review_requested' }));
+}
+
+/** The bar's Docs button: one doc opens it, several open a list (sm#2697). */
+function AgentDocs({ agent, onOpen }) {
+  const [open, setOpen] = useState(false);
+  const docs = agentDocs(agent);
+  if (!docs.length) return null;
+  const go = (doc) => { setOpen(false); onOpen(doc.reader); };
+  const label = docs.length === 1 ? 'Doc' : `Docs ${docs.length}`;
+  return html`<span class="anchor term-docs">
+    <button type="button" class=${`btn sm${open ? ' on' : ''}`} data-pop-anchor aria-expanded=${docs.length > 1 ? open : null}
+      title=${docs.length === 1 ? `Open ${docs[0].title}` : `${docs.length} docs from ${agent.name}`}
+      onClick=${(event) => { event.stopPropagation(); docs.length === 1 ? go(docs[0]) : setOpen(!open); }}>${label}</button>
+    ${open ? html`<${Popover} align="right" onClose=${() => setOpen(false)} className="term-docs-pop">
+      <div class="hidden-shells-head">Docs from ${agent.name}</div>
+      ${docs.map((doc) => html`<button type="button" key=${doc.id} class="term-doc" onClick=${() => go(doc)}>
+        <span class="term-doc-name">${doc.title}</span>
+        <span class=${`term-doc-fact${doc.review ? ' review' : ''}`}>${doc.fact}</span></button>`)}
+    <//>` : null}
+  </span>`;
 }
 
 /** The terminal a document was opened from by its pill, so ⌘. in the document view comes back. */
@@ -583,7 +614,10 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       title=${`${ask.title}${ask.more ? ` (+${ask.more} more)` : ''} · ⌘.`}
       onClick=${(event) => { event.stopPropagation(); openAsk(); }}>
       <i class="pulse" aria-hidden="true"></i><span class="lbl">${ask.label}</span>
+      ${wide && ask.name ? html`<span class="ttl">${ask.name}</span>` : null}
       ${wide ? html`<span class="age">${ask.since}</span><kbd>⌘.</kbd>` : null}</button>` : null;
+  const openDoc = (path) => { Object.assign(pillReturn, { id, path }); openReader(path); };
+  const docs = !shell && agent ? html`<${AgentDocs} key=${id} agent=${agent} onOpen=${openDoc} />` : null;
   // The agent's ticket fills the bar's empty middle (2543 C): number, title, repo. After the agent
   // releases it, the last ticket stays, marked released (#2579). Number and title open it on GitHub.
   const held = !shell && agent ? ((agent.claims || []).find((c) => c.kind === 'ticket') || (agent.claims || [])[0]) : null;
@@ -607,7 +641,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       ${pill}
       ${ticket}
       <span class="sp"></span>
-      ${notes}${details}${hide}${menus(false)}
+      ${docs}${notes}${details}${hide}${menus(false)}
       <span class="term-icons">
         <${HiddenShells} shells=${hidden} currentId=${id} onChanged=${reload} />
         ${linked ? html`<button type="button" class="icon-btn" title="Open in Claude" aria-label="Open in Claude"
@@ -637,6 +671,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       <span class="sp"></span>
       ${linked ? html`<button type="button" class="btn sm" onClick=${() => openInClaude(agent)}>Open in Claude</button>` : null}
       ${hide}
+      ${docs}
       ${retire}
       ${menus(true)}
       <${HiddenShells} shells=${hidden} currentId=${id} onChanged=${reload} />

@@ -16,6 +16,8 @@ pub const NOTICE_APPROVAL_NEEDED: &str = "approval_needed";
 pub const APPROVAL_NOTICE_DELAY: Duration = Duration::seconds(60);
 /// The push that takes a shown notice's notification off the phone (sm#1643).
 pub const NOTICE_WITHDRAW: &str = "withdraw";
+/// `notified_via` of a notice kept off the phone (sm#2697).
+pub const NOTIFIED_VIA_BOARD: &str = "board";
 /// Notices stay listed for the app this long.
 pub const RECENT_NOTICE_WINDOW: Duration = Duration::days(7);
 /// How far back the repair pass looks for subjects without a notice.
@@ -227,14 +229,48 @@ impl OwnerPushStore {
     /// Creates the subject's notice unless it has one. Returns whether this
     /// call created it; a racing create and repair leave one row.
     pub fn create_notice(&self, notice: &NewNotice, now: OffsetDateTime) -> Result<bool> {
+        self.insert_notice(notice, now, now, None)
+    }
+
+    /// [`Self::create_notice`], due no sooner than `notify_after`: delivery
+    /// then re-checks that the subject still wants the owner (sm#2697).
+    pub fn create_notice_after(
+        &self,
+        notice: &NewNotice,
+        now: OffsetDateTime,
+        notify_after: OffsetDateTime,
+    ) -> Result<bool> {
+        self.insert_notice(notice, now, notify_after.max(now), None)
+    }
+
+    /// A notice the Board badge counts but the phone never gets: it is
+    /// stored as delivered `board` (sm#2697).
+    pub fn create_board_only_notice(
+        &self,
+        notice: &NewNotice,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        self.insert_notice(notice, now, now, Some(NOTIFIED_VIA_BOARD))
+    }
+
+    fn insert_notice(
+        &self,
+        notice: &NewNotice,
+        now: OffsetDateTime,
+        notify_after: OffsetDateTime,
+        delivered_via: Option<&str>,
+    ) -> Result<bool> {
         let conn = self.open()?;
+        let notify_after = format_ts(notify_after);
         for _ in 0..16 {
             let id = format!("not_{}", random_base32(12));
             let now = format_ts(now);
+            let notified_at = delivered_via.map(|_| now.clone());
             match conn.execute(
                 "INSERT INTO owner_notices (id, user_id, kind, session_id, session_name, \
-                   subject_id, title, body, reader_path, blocking, created_at, notify_after) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11) \
+                   subject_id, title, body, reader_path, blocking, created_at, notify_after, \
+                   notified_at, notified_via) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
                  ON CONFLICT(kind, subject_id) DO NOTHING",
                 params![
                     id,
@@ -247,7 +283,10 @@ impl OwnerPushStore {
                     notice.body,
                     notice.reader_path,
                     notice.blocking,
-                    now
+                    now,
+                    notify_after,
+                    notified_at,
+                    delivered_via
                 ],
             ) {
                 Ok(changed) => return Ok(changed > 0),

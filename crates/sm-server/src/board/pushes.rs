@@ -11,6 +11,11 @@ use super::model::{short_ref, Key, TicketState, WARN_MERGED_NOT_CLOSED};
 use super::{insert_event, BoardStore, Recomputed, NOTICE_BOARD_LANE_DONE, NOTICE_BOARD_READY};
 use crate::owner_push::{format_ts, NewNotice, OwnerPushStore};
 
+/// How long a Ready alert waits before it may push. In the two weeks to
+/// 2026-11-30, 28 of 51 Ready pushes named a ticket that closed within six
+/// minutes, its agent having let go just before the close (sm#2697).
+pub const READY_PUSH_DELAY: time::Duration = time::Duration::minutes(7);
+
 /// How many ticket numbers a ready alert names before "+N more".
 const READY_NAMED: usize = 4;
 
@@ -239,7 +244,14 @@ pub fn send_excluding(
             reader_path: alert.reader_path.clone(),
             blocking: false,
         };
-        if let Err(error) = push.create_notice(&notice, now) {
+        // A ticket whose agent just let go usually closes within seconds;
+        // the wait lets delivery drop it if it is no longer Ready (sm#2697).
+        let created = if alert.kind == NOTICE_BOARD_READY {
+            push.create_notice_after(&notice, now, now + READY_PUSH_DELAY)
+        } else {
+            push.create_notice(&notice, now)
+        };
+        if let Err(error) = created {
             conn.execute(
                 "UPDATE board_events SET kind = 'push_failed', detail = ?2 WHERE id = ?1",
                 params![event_id, format!("{error:#}")],

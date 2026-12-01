@@ -668,6 +668,47 @@ async fn opening_a_message_withdraws_its_phone_notification() {
     );
 }
 
+/// sm#2697: while the owner uses the web app, phone pushes wait; ten idle
+/// minutes later the ones still unopened go out.
+#[tokio::test]
+async fn web_activity_holds_pushes_until_the_web_goes_idle() {
+    let sender = Arc::new(RecordingSender::default());
+    let f = fixture_with_push(Some(sender.clone()));
+    let (status, _) = request(
+        &f.app,
+        "PUT",
+        "/client/push-token",
+        Some(json!({"token": "tok1", "device_name": "Pixel"})),
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+    let (status, _) = request(&f.app, "POST", "/client/web-active", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    created_id(&f, "eng00001", "Keep the old fills table?", json!({})).await;
+    let pass = |at: time::OffsetDateTime| {
+        let state = f.state.clone();
+        async move {
+            tokio::task::spawn_blocking(move || state.run_follow_pass_at(false, at))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    };
+    let now = time::OffsetDateTime::now_utc();
+    pass(now).await;
+    pass(now + time::Duration::minutes(9)).await;
+    assert!(sender.sent.lock().unwrap().is_empty());
+    pass(now + time::Duration::minutes(11)).await;
+    let kinds: Vec<String> = sender
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|data| data["kind"].clone())
+        .collect();
+    assert_eq!(kinds, vec!["message".to_owned()]);
+}
+
 // ---- Inbox (sm#1647) -------------------------------------------------------
 
 async fn inbox(f: &Fixture, filter: &str) -> Value {
@@ -1852,6 +1893,61 @@ async fn check_clears_a_review_request_and_a_finished_summary_from_the_agents_pa
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// sm#2697: an ordinary message keeps its place on the agent's card after
+/// the owner opens it, until ✓ clears it or the owner types to the agent.
+#[tokio::test]
+async fn an_unanswered_message_stays_on_the_card_until_answered() {
+    let f = fixture();
+    let first = created_id(
+        &f,
+        "eng00001",
+        "Trial done; one decision for you",
+        json!({}),
+    )
+    .await;
+    let entry = watch_entry(&f, "eng00001").await;
+    assert_eq!(entry["facts"]["you"]["kind"], "message", "{entry}");
+    assert_eq!(entry["facts"]["you"]["read"], false);
+    assert_eq!(entry["facts"]["you"]["message_ids"], json!([first]));
+
+    // Opening it keeps it on the card, now as read.
+    let (status, _) = request(&f.app, "GET", &format!("/messages/{first}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = watch_entry(&f, "eng00001").await;
+    assert_eq!(entry["facts"]["you"]["kind"], "message", "{entry}");
+    assert_eq!(entry["facts"]["you"]["read"], true, "{entry}");
+
+    // ✓ clears it.
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        "/sessions/eng00001/needs-you/answered",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["facts"]["you"].is_null(), "{body}");
+
+    // Typing to the agent after a message answers it as far as the card goes.
+    created_id(&f, "eng00001", "Second report", json!({})).await;
+    assert_eq!(
+        watch_entry(&f, "eng00001").await["facts"]["you"]["kind"],
+        "message"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (status, _) = request(
+        &f.app,
+        "POST",
+        "/hooks/claude",
+        Some(json!({"hook_event_name": "UserPromptSubmit",
+                    "session_manager_id": "eng00001", "prompt": "Thanks, go with option A"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = watch_entry(&f, "eng00001").await;
+    assert!(entry["facts"]["you"].is_null(), "{entry}");
 }
 
 #[tokio::test]

@@ -246,6 +246,22 @@ impl OwnerEventStore {
         )?)
     }
 
+    /// Each session's newest owner-typed input since `since_ms`: a prompt
+    /// typed to the agent or input sent from an app terminal (sm#2697).
+    pub fn last_input_by_session(&self, since_ms: i64) -> Result<BTreeMap<String, i64>> {
+        let Some(conn) = self.open_read()? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut statement = conn.prepare(
+            "SELECT target_id, MAX(at_ms) FROM owner_events
+             WHERE action IN ('agent.prompt', 'terminal.input') AND at_ms >= ?1
+               AND target_id IS NOT NULL
+             GROUP BY target_id",
+        )?;
+        let rows = statement.query_map([since_ms], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// When the owner last did anything in sm (overnight mode's idle rule).
     pub fn last_at_ms(&self) -> Result<Option<i64>> {
         let Some(conn) = self.open_read()? else {
@@ -614,6 +630,7 @@ pub const ACTIONS: &[(&str, &str, &str, Option<&str>)] = &[
     ("DELETE", "/client/board/lanes/{lane_id}", "board.lane_remove", Some("lane")),
     ("GET", "/client/board/badge", "board.badge", None),
     ("POST", "/client/board/seen", "board.seen", None),
+    ("POST", "/client/web-active", "web.active", None),
     ("POST", "/client/board/refresh", "board.refresh", None),
     ("POST", "/claims/release", "claim.release", None),
     ("GET", "/claims/waits", "claim.wait.list", None),

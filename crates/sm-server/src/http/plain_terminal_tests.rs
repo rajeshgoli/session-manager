@@ -387,17 +387,9 @@ async fn plain_terminal_from_session_push_and_concurrent_cap() {
             .to_string_lossy()
             .as_ref()
     );
-    for _ in 0..40 {
-        if !sender.0.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    {
-        let notices = sender.0.lock().unwrap();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0]["kind"], "shell_opened");
-    }
+    // Opening a shell sends no push (sm#2697).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(sender.0.lock().unwrap().is_empty());
     assert_eq!(
         plain_call(
             &state,

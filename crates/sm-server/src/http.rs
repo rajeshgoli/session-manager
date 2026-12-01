@@ -723,6 +723,9 @@ pub struct AppState {
     board_lock: Arc<Mutex<()>>,
     /// Serializes each automatic launch with owner cancellation and Pause.
     board_auto_start_gate: Arc<AsyncMutex<()>>,
+    /// When each user last used the web app (`POST /client/web-active`);
+    /// their phone pushes wait while it is recent (sm#2697).
+    owner_web_active: Arc<Mutex<BTreeMap<String, time::OffsetDateTime>>>,
     board_wake: Arc<board::BoardWake>,
     /// The ticket clock's thread intervals per `clock_hours`, for 60s.
     board_clock_cache: Arc<Mutex<board_clock::ClockCache>>,
@@ -986,6 +989,7 @@ impl AppState {
             board_source: Arc::new(board::GhCliBoardSource),
             board_lock: Arc::new(Mutex::new(())),
             board_auto_start_gate: Arc::new(AsyncMutex::new(())),
+            owner_web_active: Arc::new(Mutex::new(BTreeMap::new())),
             board_wake,
             board_clock_cache: Arc::new(Mutex::new(BTreeMap::new())),
             codex_review_creation_locks: Arc::new(Mutex::new(BTreeSet::new())),
@@ -2048,6 +2052,7 @@ pub fn router(state: AppState) -> Router {
         .route("/client/follows", get(follows::list_follows))
         .route("/client/follows/{follow_id}/ack", post(follows::ack_follow))
         .route("/client/notices", get(follows::list_notices))
+        .route("/client/web-active", post(follows::post_web_active))
         .route("/client/notices/{notice_id}/ack", post(follows::ack_notice))
         .route(
             "/sessions/{session_id}/follow",

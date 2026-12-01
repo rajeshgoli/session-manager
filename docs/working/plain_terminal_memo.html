@@ -316,7 +316,7 @@ CREATE TABLE IF NOT EXISTS device_ssh_keys (
 <p>B.2 — <code>POST /terminals/{id}/route</code> with <code>away</code> requires the same chain, plus a device that has at least one unrevoked SSH key. A device without a key gets 409 <code>no_ssh_key</code>, and the app offers Termux setup (D.3).</p>
 <p>B.3 — The SSH login itself needs a key from the device key file (F.2). sm never holds private keys.</p>
 <p>B.4 — The web page attaches shells only when its chosen route (<code>terminal-route.js</code>) is localhost or the direct LAN listener. On the Cloudflare route the shell row opens a panel with the A.3 away command and a copy button. The server enforces this too: the relay refuses <code>kind: "shell"</code> targets on any connection that did not arrive on localhost or the LAN listener.</p>
-<p>B.5 — Every shell create, and every SSH login on the tunnel (read from the sshd log, F.4), sends an owner push: "Shell opened · &lt;cwd&gt; · from &lt;device&gt;" or "SSH login over tunnel · &lt;key comment&gt;".</p>
+<p>B.5 — Every SSH login on the tunnel (read from the sshd log, F.4) sends an owner push: "SSH login over tunnel · &lt;key comment&gt;". Creating a shell sends none: the owner just opened it (sm#2697).</p>
 <p>B.6 — Tests: kill switch off blocks create, route and relay attach, and closes the listener and the tunnel; a non-owner create is denied; <code>away</code> from a device without a key is denied; a revoked key is gone from the key file and its live SSH connection is dropped within 5 s; the relay refuses a shell over the Cloudflare route; and the cap is enforced.</p>
 
 <h3>C. Web user experience</h3>

@@ -1622,3 +1622,74 @@ fn notice_text_and_payload() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn delayed_notice_waits_then_goes_only_if_still_wanted() {
+    let (store, dir) = temp_store();
+    register(&store, "tok1", None);
+    let now = at("2026-11-30T23:54:00Z");
+    let world = FakeNoticeWorld::default();
+    let mailer = FakeNoticeMailer::default();
+    let later = now + Duration::minutes(7);
+    store
+        .create_notice_after(&message_notice("msg_closed", false), now, later)
+        .unwrap();
+    store
+        .create_notice_after(&message_notice("msg_ready", false), now, later)
+        .unwrap();
+    let sender = FakeSender::default();
+    deliver_notices(
+        &store,
+        &world,
+        Some(&sender),
+        &mailer,
+        now + Duration::minutes(6),
+    )
+    .unwrap();
+    assert!(sender.sent().is_empty());
+    // The ticket closed during the wait: closed without a push (sm#2697).
+    world.answer("msg_closed");
+    deliver_notices(&store, &world, Some(&sender), &mailer, later).unwrap();
+    assert_eq!(sender.sent().len(), 1);
+    assert_eq!(
+        notice_of(&store, NOTICE_MESSAGE, "msg_closed")
+            .notified_via
+            .as_deref(),
+        Some("resolved")
+    );
+    assert_eq!(
+        notice_of(&store, NOTICE_MESSAGE, "msg_ready")
+            .notified_via
+            .as_deref(),
+        Some("push")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn board_only_notice_is_listed_but_never_pushed() {
+    let (store, dir) = temp_store();
+    register(&store, "tok1", None);
+    let now = at("2026-12-01T02:43:30Z");
+    let world = FakeNoticeWorld::default();
+    let mailer = FakeNoticeMailer::default();
+    assert!(store
+        .create_board_only_notice(&message_notice("msg_started", false), now)
+        .unwrap());
+    let sender = FakeSender::default();
+    deliver_notices(
+        &store,
+        &world,
+        Some(&sender),
+        &mailer,
+        now + Duration::hours(1),
+    )
+    .unwrap();
+    assert!(sender.sent().is_empty());
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    let notice = notice_of(&store, NOTICE_MESSAGE, "msg_started");
+    assert_eq!(notice.notified_via.as_deref(), Some(NOTIFIED_VIA_BOARD));
+    assert!(notice.acked_at.is_none());
+    assert_eq!(store.list_notices(OWNER, now).unwrap().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}

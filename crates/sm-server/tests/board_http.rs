@@ -718,6 +718,16 @@ async fn follow_pass(f: &Fixture) {
         .unwrap();
 }
 
+/// A follow pass after a Ready alert's wait (sm#2697) has passed.
+async fn follow_pass_later(f: &Fixture) {
+    let state = f.state.clone();
+    let at = time::OffsetDateTime::now_utc() + time::Duration::minutes(8);
+    tokio::task::spawn_blocking(move || state.run_follow_pass_at(false, at))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 fn close(f: &Fixture, number: i64) {
     f.board.issues.lock().unwrap().get_mut(&number).unwrap().0 = false;
 }
@@ -764,8 +774,11 @@ async fn board_seen_acks_and_withdraws() {
     let (_, board) = request(&f.app, "GET", "/client/board", None).await;
     assert_eq!(board["unseen"]["lane_ids"], json!([lane]));
     assert_eq!(board["lanes"][0]["unseen"], true);
-    // The follow worker pushes it; the phone shows it.
+    // Not at once: a Ready alert waits in case the ticket closes (sm#2697).
     follow_pass(&f).await;
+    assert!(sent_kinds(&sender).is_empty());
+    // Then the follow worker pushes it; the phone shows it.
+    follow_pass_later(&f).await;
     let kinds = sent_kinds(&sender);
     assert_eq!(kinds.len(), 1);
     assert_eq!(kinds[0].0, "board_ready");
@@ -782,14 +795,14 @@ async fn board_seen_acks_and_withdraws() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    follow_pass(&f).await;
+    follow_pass_later(&f).await;
     assert_eq!(sent_kinds(&sender).len(), 1, "shown, not opened: it stays");
     // Opening the board takes it off the phone.
     let (status, _) = request(&f.app, "POST", "/client/board/seen", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(f.badge().await, 0);
-    follow_pass(&f).await;
-    follow_pass(&f).await;
+    follow_pass_later(&f).await;
+    follow_pass_later(&f).await;
     assert_eq!(
         sent_kinds(&sender),
         vec![
