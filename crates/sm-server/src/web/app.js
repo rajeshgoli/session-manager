@@ -486,7 +486,7 @@ function NightBanner() {
   </div>`;
 }
 
-function badges(queue, inbox, board) {
+function badges(queue, board) {
   const out = {};
   if (board) out.board = { count: board.count || 0 };
   if (queue) {
@@ -495,9 +495,7 @@ function badges(queue, inbox, board) {
     // The sidebar shows running · waiting beside Queue (2543 B.3); the folded icon and the tab bar, waiting.
     out.queue = { count: waiting.length, text: `${(queue.running || []).length} · ${waiting.length}`, tone: long ? 'amber' : '' };
   }
-  // A blocked agent (sm#2494) turns the badge red.
-  const blocked = (inbox?.blocked_count || 0) > 0;
-  if (inbox) out.inbox = { count: inbox.needs_you_count || 0, tone: blocked ? 'red' : inbox.needs_you_count ? 'magenta' : '' };
+  // No Inbox count: the top-right badge counts what waits on you (sm#2700 B.8).
   return out;
 }
 
@@ -505,7 +503,7 @@ function useBadges() {
   const queue = useShared('queue');
   const inbox = useShared('inbox');
   const board = useShared('board_badge');
-  const counts = badges(queue, inbox, board);
+  const counts = badges(queue, board);
   const artifacts = useShared('artifacts');
   counts.artifacts = { count: (artifacts?.artifacts || []).filter(a => a.needs_you?.reasons?.includes('would_delete')).length, tone: 'amber' };
   return { counts, inbox };

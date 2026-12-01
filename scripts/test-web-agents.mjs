@@ -131,6 +131,8 @@ test('sidebar on every page (2543 B, D): pages first, agents first, hover card, 
           ['Inbox', 'Board', 'Queue', 'Artifacts', 'Notes', 'Analytics', 'History', 'Guestbook']);
         assert.equal(await page.locator('.sidebar .sb-pages .item.on .lb').innerText(), 'Board');
         assert.equal(await page.locator('.sidebar .item', { hasText: 'Queue' }).locator('b').innerText(), '1 · 1');
+        // No Inbox count beside the link: the top-right badge counts what waits on you (sm#2700 B.8).
+        assert.equal(await page.locator('.sidebar .sb-pages .item', { hasText: 'Inbox' }).locator('b').count(), 0);
         assert.equal(await page.locator('.sidebar > .item .lb').innerText(), 'Settings');
         assert.equal(await page.locator('.sidebar .dash').count(), 1);
         assert.equal(await page.locator('.tabbar').isVisible(), false);
