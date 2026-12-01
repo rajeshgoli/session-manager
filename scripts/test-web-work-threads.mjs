@@ -113,6 +113,8 @@ test('the Inbox: waiting first, history by day, search, Docs, ✓ Clear and arri
         assert.match(await page.locator('.inbox-row.selected').textContent(), /sm-1782-2/);
       }
       await page.screenshot({ path:`${screenshots}/${width}-${theme}-arrival.png` });
+      // A phone reading a thread hides the list; it must not page through history meanwhile.
+      if (phone) assert.ok(!inboxQueries.some(params => params.get('before')), 'no paging while the list is hidden');
 
       // Reply targets still work.
       assert.equal(await page.getByRole('combobox', { name:'Reply to' }).inputValue(), 'successor');

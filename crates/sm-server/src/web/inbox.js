@@ -135,6 +135,19 @@ export function InboxPage({ openRef }) {
   const generation = useRef(0);
   useEffect(() => { generation.current++; setOlder({ rows: [], next: undefined, loading: false, error: null }); }, [q, docs]);
   const next = older.next !== undefined ? older.next : data?.next_before;
+  // When the first page's end moves (a new thread pushed one out), reload the
+  // older range from the new end, so no thread falls between the pages.
+  const boundary = useRef(null);
+  useEffect(() => {
+    const edge = data?.next_before;
+    const was = boundary.current;
+    boundary.current = edge;
+    if (!was || !edge || was === edge || !older.rows.length) return;
+    const mine = ++generation.current;
+    api(query({ q, kind: docs ? 'doc' : '', limit: Math.min(200, older.rows.length), before: edge }))
+      .then(page => { if (mine === generation.current) setOlder({ rows: page.rows, next: page.next_before, loading: false, error: null }); })
+      .catch(() => {});
+  }, [data?.next_before]);
   const list = useRef(null);
   const more = async () => {
     if (!next || older.loading || !data) return;
@@ -148,7 +161,8 @@ export function InboxPage({ openRef }) {
     }
   };
   // Within 600 px of the end, the next page loads (B.3 step 4), also when the list is short.
-  const nearEnd = () => { const el = list.current; if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 600) more(); };
+  // A hidden list (a phone reading a thread) measures zero and must not page.
+  const nearEnd = () => { const el = list.current; if (el && el.clientHeight > 0 && el.scrollHeight - el.scrollTop - el.clientHeight < 600) more(); };
   useEffect(() => { if (!older.error) nearEnd(); }, [data, older.rows.length, older.loading, older.error]);
   const rows = historyRows(data?.rows, older.rows, waiting, searching);
   // Arriving with a row open: select it and bring it into view once (B.2).
@@ -158,10 +172,12 @@ export function InboxPage({ openRef }) {
     scrolled.current = true;
     list.current?.querySelector('.inbox-row.selected')?.scrollIntoView({ block: 'nearest' });
   }, [!!data]);
-  const workKey = openRef?.startsWith('work:') ? openRef.slice(5) : null;
-  const mine = itemsFor(shared?.waiting || [], openRef);
+  // Only threads read inline; an agent or ticket chip opens the shell's details panel.
+  const reading = /^(thread|work):/.test(openRef || '') ? openRef : null;
+  const workKey = reading?.startsWith('work:') ? reading.slice(5) : null;
+  const mine = itemsFor(shared?.waiting || [], reading);
   const selectedRow = rows.find(row => `work:${row.thread_key}` === openRef);
-  const threadId = openRef?.startsWith('thread:') ? openRef.slice(7) : mine.find(item => item.session_id)?.session_id || selectedRow?.session_id;
+  const threadId = reading?.startsWith('thread:') ? reading.slice(7) : mine.find(item => item.session_id)?.session_id || selectedRow?.session_id;
   const [agent, reloadAgent] = useWatchedAgent(threadId);
   const [busy, setBusy] = useState(false);
   const back = backFrom(typeof history !== 'undefined' ? history.state : null);
@@ -228,7 +244,7 @@ export function InboxPage({ openRef }) {
   };
   const focusReply = !phone() && mine.some(item => ['blocked', 'ask', 'message'].includes(item.kind));
   const section = mine.length ? 'inbox/waiting' : 'inbox/history';
-  return html`<div class=${`inbox-layout${openRef ? ' reading' : ''}`}>
+  return html`<div class=${`inbox-layout${reading ? ' reading' : ''}`}>
     <section class="inbox-list" aria-label="Inbox threads" ref=${list} onScroll=${nearEnd}>
       <div class="inbox-search">
         <input type="search" aria-label="Search threads and docs" placeholder="Search threads and docs" value=${text} onInput=${e => setText(e.target.value)} />
@@ -244,7 +260,7 @@ export function InboxPage({ openRef }) {
       ${older.error ? html`<p class="empty">Could not load older threads. <button class="inbox-link" onClick=${() => { setOlder(prev => ({ ...prev, error: null })); }}>Try again</button></p>` : null}
     </section>
     <section class="inbox-reader">
-      ${openRef ? html`<${Thread} key=${openRef} id=${threadId} workKey=${workKey} agent=${agent} controls=${bar} focusReply=${focusReply} screen=${section} />` : empty}
+      ${reading ? html`<${Thread} key=${reading} id=${threadId} workKey=${workKey} agent=${agent} controls=${bar} focusReply=${focusReply} screen=${section} />` : empty}
     </section>
   </div>`;
 }
