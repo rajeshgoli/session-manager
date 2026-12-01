@@ -675,6 +675,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       ${retire}
       ${menus(true)}
       <${HiddenShells} shells=${hidden} currentId=${id} onChanged=${reload} />
+      ${moon}
       <${BugButton} page="Terminal" />
       <button type="button" class="btn sm" disabled=${!live} title="Repaint the agent's screen"
         onClick=${() => control.current?.redraw()}>Redraw</button>

@@ -38,7 +38,9 @@ test('each live ask is one item; a blocked agent is red', () => {
 test('an ordinary message counts until read; its Inbox row is selected when there is one', () => {
   const unread = agent('a', { kind: 'message', text: 'Done', since: '2026-11-30T09:00:00Z', read: false });
   const rows = [row('ticket:r#1', { session_id: 'a', cause: 'message', cause_session: 'a' })];
-  assert.equal(waitingItems([unread], { rows })[0].path, '/inbox?open=work:ticket:r#1');
+  const path = waitingItems([unread], { rows })[0].path;
+  assert.equal(path, '/inbox?open=work:ticket:r%231');
+  assert.equal(new URL(path, 'http://x').searchParams.get('open'), 'work:ticket:r#1');
   const read = agent('a', { kind: 'message', text: 'Done', since: '2026-11-30T09:00:00Z', read: true });
   assert.equal(waitingItems([read], { rows }).length, 0);
 });

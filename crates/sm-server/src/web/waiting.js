@@ -14,6 +14,9 @@ export function plainLine(text) {
   return line.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/^#+\s*|[*_`]+/g, '').trim();
 }
 
+// Ticket and PR thread keys hold `#`; unencoded it would start the fragment.
+const inboxPath = (ref) => `/inbox?open=${encodeURIComponent(ref).replace(/%3A/gi, ':')}`;
+
 /**
  * The badge's items, newest first. `sessions` is /watch/state's list and
  * `inbox` the Open Inbox (/inbox?format=json). An ordinary message counts
@@ -36,7 +39,7 @@ export function waitingItems(sessions, inbox) {
       tone: you.kind === 'blocked' ? 'red' : 'magenta',
       // An Allow prompt is answered in the agent's terminal, not in a thread.
       path: you.kind === 'prompt' ? `/terminal/${encodeURIComponent(s.id)}`
-        : `/inbox?open=${row ? `work:${row.thread_key}` : `thread:${s.id}`}`,
+        : inboxPath(row ? `work:${row.thread_key}` : `thread:${s.id}`),
     });
   }
   for (const row of rows) {
@@ -49,7 +52,7 @@ export function waitingItems(sessions, inbox) {
       key: `row:${row.thread_key}`, who: board ? 'Board' : row.agents?.[0] || row.title, what: plainLine(row.preview),
       at: row.newest_at, tone: row.group === 'blocked' ? 'red' : 'magenta',
       // Board rows open the Board at their lane, as the Inbox's Board row does.
-      path: board ? row.url : `/inbox?open=work:${row.thread_key}`,
+      path: board ? row.url : inboxPath(`work:${row.thread_key}`),
     });
   }
   return items.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
