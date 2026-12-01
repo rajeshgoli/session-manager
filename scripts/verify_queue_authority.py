@@ -10,6 +10,8 @@ import os
 import socket
 import stat
 import struct
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -276,13 +278,23 @@ def main() -> int:
     parser.add_argument("--signing-id", required=True)
     parser.add_argument("--expect-not-found", action="store_true")
     args = parser.parse_args()
-    payload = query_attested_queue_job(
-        socket_path=args.socket,
-        job_id=args.job_id,
-        expected_executable=args.executable,
-        expected_launchd_label=args.launchd_label,
-        expected_code_sign_identifier=args.signing_id,
-    )
+    attempts = 3 if args.expect_not_found else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            payload = query_attested_queue_job(
+                socket_path=args.socket,
+                job_id=args.job_id,
+                expected_executable=args.executable,
+                expected_launchd_label=args.launchd_label,
+                expected_code_sign_identifier=args.signing_id,
+            )
+            break
+        except (BrokenPipeError, ConnectionResetError) as error:
+            if attempt == attempts:
+                raise
+            print(f"Queue authority connection lost ({error}), retrying probe "
+                  f"({attempt + 1}/{attempts})", file=sys.stderr)
+            time.sleep(1)
     if args.expect_not_found:
         _require_not_found_response(payload)
     print(json.dumps(payload, sort_keys=True))
