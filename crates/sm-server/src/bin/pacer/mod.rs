@@ -58,6 +58,9 @@ struct PacerAddArgs {
     /// Seats one launch runs at once
     #[arg(long, default_value_t = 1)]
     seats: u32,
+    /// Run one launch at a time across accounts and recheck the budget after success
+    #[arg(long)]
+    serial: bool,
     /// Stop a launch after this long (for example 6h)
     #[arg(long, default_value = "6h")]
     timeout: String,
@@ -127,6 +130,7 @@ fn add(client: &ApiClient, args: PacerAddArgs) -> Result<()> {
                 "argv": args.command,
                 "env": env,
                 "seats": args.seats,
+                "serial": args.serial,
                 "timeout_seconds": parse_duration_seconds(&args.timeout)?,
                 "rotations": rotations,
             },
@@ -296,8 +300,13 @@ fn print_target(target: &Value) {
         })
         .unwrap_or_default();
     println!(
-        "  {name} · {} seat(s) · {rotations}",
-        target["seats"].as_u64().unwrap_or(1)
+        "  {name} · {} seat(s){} · {rotations}",
+        target["seats"].as_u64().unwrap_or(1),
+        if target["serial"] == true {
+            " · serial"
+        } else {
+            ""
+        }
     );
     let argv = target["argv"]
         .as_array()
@@ -372,6 +381,7 @@ mod tests {
             "rounds",
             "--claude",
             "claude-opus-5-5,claude-sonnet-5-5",
+            "--serial",
             "--seats",
             "2",
             "--",
@@ -389,6 +399,7 @@ mod tests {
         };
         assert_eq!(args.claude, ["claude-opus-5-5", "claude-sonnet-5-5"]);
         assert!(args.codex.is_empty());
+        assert!(args.serial);
         assert_eq!(args.seats, 2);
         assert_eq!(args.command, ["fr", "rounds", "--model", "{model}"]);
         assert!(Cli::try_parse_from(["sm", "pacer"]).is_ok());

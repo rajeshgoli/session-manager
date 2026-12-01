@@ -121,6 +121,7 @@ fn target(name: &str, rotation: &[&str], seats: u32) -> Target {
         ],
         env: BTreeMap::new(),
         seats,
+        serial: false,
         timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
         rotations: BTreeMap::from([(
             "claude".to_owned(),
@@ -155,6 +156,46 @@ fn pace_is_cautious_free_over_hours_to_reset_and_buys_whole_seats() {
         .launches
         .iter()
         .all(|l| l.model == "claude-opus-5-5"));
+}
+
+#[test]
+fn serial_target_is_reserved_once_across_accounts_and_parallel_targets_use_the_rest() {
+    let mut report = report(vec![weekly(&[("opus", 0.24)])], &[]);
+    let mut second = report.accounts[0].clone();
+    second.account_key = "claude:b".into();
+    report.accounts.push(second);
+    let serial = Target {
+        serial: true,
+        ..target("ledger", &["opus"], 1)
+    };
+    let targets = [serial, target("other", &["opus"], 1)];
+    let result = plan(&report, &targets, &[], at(NOW));
+    assert_eq!(result.accounts[0].launches.len(), 7);
+    assert_eq!(
+        result.accounts[0]
+            .launches
+            .iter()
+            .filter(|l| l.target == "ledger")
+            .count(),
+        1
+    );
+    assert!(result.accounts[1]
+        .launches
+        .iter()
+        .all(|l| l.target == "other"));
+
+    let flight = InFlight {
+        target: "ledger".into(),
+        account_key: "claude:b".into(),
+        model: "opus".into(),
+        seats: 1,
+    };
+    let result = plan(&report, &targets, &[flight], at(NOW));
+    assert!(result
+        .accounts
+        .iter()
+        .flat_map(|a| &a.launches)
+        .all(|l| l.target == "other"));
 }
 
 #[test]
