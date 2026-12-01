@@ -5090,7 +5090,7 @@ fn artifact_aware_wait_remaining(
     )
 }
 fn queue_job_wait_remaining_seconds(job: &QueueJobRuntimeRecord) -> Option<i64> {
-    if job.job_type == "review" {
+    if own_budget(&job.job_type) {
         return None;
     }
     let elapsed = queue_elapsed_since(&job.queued_at, OffsetDateTime::now_utc())?;
@@ -5198,7 +5198,7 @@ fn concurrency_cap_wait_detail(
     jobs: &[QueueJobRuntimeRecord],
     admission_policy: QueueAdmissionPolicy,
 ) -> JsonValue {
-    let global = job.job_type != "review"
+    let global = !own_budget(&job.job_type)
         && running_queue_job_count(jobs, None) as i64 >= admission_policy.max_running_jobs;
     let summary = |other: &QueueJobRuntimeRecord| serde_json::json!({"id": other.id, "label": other.label, "type": other.job_type});
     let running = jobs
@@ -5206,7 +5206,7 @@ fn concurrency_cap_wait_detail(
         .filter(|other| {
             // Shell jobs take no slot, so they never hold another job back.
             other.holds_slot()
-                && (!global || other.job_type != "review")
+                && (!global || !own_budget(&other.job_type))
                 && (global || other.job_type == job.job_type)
         })
         .map(summary)
@@ -5451,7 +5451,24 @@ fn release_queue_admission_retry(state_dir: &Path) {
 const DEFAULT_MAX_RUNNING_QUEUE_JOBS: i64 = 2;
 const DEFAULT_PERF_COOLDOWN_SECONDS: i64 = 30;
 pub const DEFAULT_QUEUE_MAX_WAIT_SECONDS: i64 = 5 * 60;
-const QUEUE_JOB_TYPE_ORDER: [&str; 5] = ["perf", "review", "tests", "background", "service"];
+const QUEUE_JOB_TYPE_ORDER: [&str; 6] = [
+    "perf",
+    "review",
+    "tests",
+    "background",
+    "service",
+    PACER_JOB_TYPE,
+];
+
+/// Quota pacer launches (sm#2694). Like review runs they mostly wait on
+/// agent seats, so they run on their own budget, outside the global slots.
+pub const PACER_JOB_TYPE: &str = "pacer";
+const PACER_MAX_CONCURRENT: usize = 16;
+
+/// Job types that run on their own budget and never take a global slot.
+fn own_budget(job_type: &str) -> bool {
+    job_type == "review" || job_type == PACER_JOB_TYPE
+}
 static QUEUE_ADMISSION_LOCK: Mutex<()> = Mutex::new(());
 
 /// Holds through process launch, running-row publication and monitor creation.
@@ -5683,7 +5700,7 @@ fn next_admissible_queue_job_id_conn(
         if oldest_pending_queue_job(jobs, job_type).is_none() {
             continue;
         }
-        if (job_type != "review"
+        if (!own_budget(job_type)
             && running_queue_job_count(jobs, None) as i64 >= admission_policy.max_running_jobs)
             || running_queue_job_count(jobs, Some(job_type))
                 >= admission_policy.max_concurrent_jobs(job_type)
@@ -6156,7 +6173,7 @@ fn running_queue_job_count(jobs: &[QueueJobRuntimeRecord], job_type: Option<&str
                     Some(expected) => job.job_type == expected,
                     // Review runs on its own budget; shell jobs were found
                     // already running and take no slot (sm#2412).
-                    None => job.job_type != "review" && job.job_type != shell::SHELL_JOB_TYPE,
+                    None => !own_budget(&job.job_type) && job.job_type != shell::SHELL_JOB_TYPE,
                 }
         })
         .count()
@@ -6170,6 +6187,7 @@ impl QueueAdmissionPolicy {
             "background" => self.background_max_concurrent,
             "service" => self.service_max_concurrent,
             "review" => self.review_max_concurrent,
+            PACER_JOB_TYPE => PACER_MAX_CONCURRENT,
             _ => 1,
         }
     }
@@ -8573,7 +8591,7 @@ fn queue_start_check(
     let mut warnings = Vec::new();
     if job.state == "pending" {
         let running = running_queue_job_count(jobs, None);
-        if job.job_type != "review" && running as i64 >= policy.max_running_jobs {
+        if !own_budget(&job.job_type) && running as i64 >= policy.max_running_jobs {
             warnings.push(format!(
                 "All {} job slots are in use ({running} running).",
                 policy.max_running_jobs
@@ -8775,8 +8793,8 @@ pub fn queue_hold_explanation(
             format!("The scheduler is enforcing the {}-second performance cooldown between runs. Admission retries automatically when the cooldown ends.", policy.perf_cooldown_seconds),
         ),
         "concurrency_cap" => {
-            let global = job.job_type != "review" && running.iter().filter(|j|j.job_type != "review").count() as i64 >= policy.max_running_jobs;
-            blockers = running.iter().copied().filter(|j| if global { j.job_type != "review" } else { j.job_type == job.job_type }).collect();
+            let global = !own_budget(&job.job_type) && running.iter().filter(|j| !own_budget(&j.job_type)).count() as i64 >= policy.max_running_jobs;
+            blockers = running.iter().copied().filter(|j| if global { !own_budget(&j.job_type) } else { j.job_type == job.job_type }).collect();
             let limit = if global { format!("global limit of {} running jobs", policy.max_running_jobs) }
                 else { format!("{} limit of {} running jobs", job.job_type, policy.max_concurrent_jobs(&job.job_type)) };
             let mut detail = if blockers.is_empty() {

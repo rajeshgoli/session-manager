@@ -1,0 +1,551 @@
+use super::*;
+use crate::usage_report::{
+    UsageAdditionalSeatProjection, UsageDecisionSummary, UsageProjection, UsageWindowReport,
+};
+
+const ACCOUNT: &str = "claude:a";
+const DAY: i64 = 86_400;
+
+fn at(value: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(value, &Rfc3339).unwrap()
+}
+
+/// A weekly window two days in at 20%: linear burn reaches 70% at reset,
+/// so 30 points are projected free and 2/7 of them count.
+fn weekly(seat_rates: &[(&str, f64)]) -> UsageWindowReport {
+    window(
+        "weekly_all",
+        None,
+        20.0,
+        Some(UsageProjection {
+            method: "linear",
+            confidence: "low_conservative",
+            assumptions: Vec::new(),
+            elapsed_seconds: 2 * DAY,
+            horizon_seconds: 5 * DAY,
+            burn_rate_points_per_day: 10.0,
+            projected_account_percent_at_reset: 70.0,
+            projected_free_headroom_points: 30.0,
+            seat_projection_status: "available",
+            additional_seats: seat_rates
+                .iter()
+                .map(|(model, per_day)| UsageAdditionalSeatProjection {
+                    model: (*model).to_owned(),
+                    baseline_seats: 1,
+                    burn_points_per_seat_per_day: *per_day,
+                    additional_seat_equivalents: 0.0,
+                })
+                .collect(),
+        }),
+    )
+}
+
+fn window(
+    kind: &str,
+    scope: Option<&str>,
+    percent: f64,
+    projection: Option<UsageProjection>,
+) -> UsageWindowReport {
+    UsageWindowReport {
+        window_kind: kind.to_owned(),
+        window_scope: scope.map(str::to_owned),
+        window_start: "2026-11-29T00:00:00Z".to_owned(),
+        resets_at: if kind.contains("5h") {
+            "2026-12-01T03:00:00Z".to_owned()
+        } else {
+            "2026-12-06T00:00:00Z".to_owned()
+        },
+        observed_at: "2026-12-01T00:00:00Z".to_owned(),
+        account_percent: Some(percent),
+        last_known_percent: percent,
+        sample_age_seconds: Some(60),
+        current: true,
+        freshness: "fresh",
+        stale: false,
+        weight_source: "prior",
+        residual: None,
+        possibly_inflated: true,
+        self_percent: None,
+        children_percent: None,
+        total_percent: None,
+        cap_consumed_percent: None,
+        free_headroom_points: None,
+        account_lower_bound_percent: None,
+        free_headroom_upper_bound_points: None,
+        binding_for_scoped_seats: None,
+        binding_for_other_seats: None,
+        credit_tokens: 0,
+        residual_lower_bound_percent: 0.0,
+        residual_upper_bound_percent: 0.0,
+        projection,
+        seats: Vec::new(),
+        models: Vec::new(),
+    }
+}
+
+fn report(windows: Vec<UsageWindowReport>, missing: &[&str]) -> UsageReport {
+    UsageReport {
+        mode: "prior",
+        decision: UsageDecisionSummary {
+            status: "non_actionable",
+            fresh_current_windows: 1,
+            stale_current_windows: 0,
+            missing_current_windows: missing.iter().map(|m| (*m).to_owned()).collect(),
+            reasons: Vec::new(),
+            refresh_guidance: Vec::new(),
+        },
+        residual: None,
+        possibly_inflated: true,
+        generated_at: "2026-12-01T00:00:00Z".to_owned(),
+        target: None,
+        accounts: vec![crate::usage_report::UsageAccountReport {
+            account_key: ACCOUNT.to_owned(),
+            label: None,
+            provider: "claude".to_owned(),
+            plan_tier: None,
+            active: true,
+            windows,
+        }],
+        warnings: Vec::new(),
+    }
+}
+
+fn target(name: &str, rotation: &[&str], seats: u32) -> Target {
+    Target {
+        name: name.to_owned(),
+        cwd: "/work".to_owned(),
+        argv: vec![
+            "run-round".to_owned(),
+            "--model".to_owned(),
+            "{model}".to_owned(),
+        ],
+        env: BTreeMap::new(),
+        seats,
+        timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+        rotations: BTreeMap::from([(
+            "claude".to_owned(),
+            rotation.iter().map(|m| (*m).to_owned()).collect(),
+        )]),
+        cursors: BTreeMap::new(),
+        paused_reason: None,
+        failures_since: None,
+        created_at: String::new(),
+    }
+}
+
+const NOW: &str = "2026-12-01T00:00:00Z";
+
+#[test]
+fn pace_is_cautious_free_over_hours_to_reset_and_buys_whole_seats() {
+    // Free 30 pts × 2/7 observed = 8.571 cautious pts over 120 h = 0.0714
+    // pts/h. An Opus seat burns 0.24 pts/day = 0.01 pts/h: 7 whole seats.
+    let plan = plan(
+        &report(vec![weekly(&[("claude-opus-5-5", 0.24)])], &[]),
+        &[target("rounds", &["claude-opus-5-5"], 1)],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    assert_eq!(account.status, "spending");
+    let budget = &account.windows[0];
+    assert!((budget.cautious_free_points - 30.0 * 2.0 / 7.0).abs() < 1e-9);
+    assert!((budget.pace_points_per_hour - 30.0 * 2.0 / 7.0 / 120.0).abs() < 1e-9);
+    assert_eq!(account.launches.len(), 7);
+    assert!(account
+        .launches
+        .iter()
+        .all(|l| l.model == "claude-opus-5-5"));
+}
+
+#[test]
+fn running_launches_are_charged_first_and_seats_scale_the_cost() {
+    let flights = (0..3)
+        .map(|_| InFlight {
+            target: "rounds".to_owned(),
+            account_key: ACCOUNT.to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+            seats: 1,
+        })
+        .collect::<Vec<_>>();
+    let report = report(vec![weekly(&[("claude-opus-5-5", 0.24)])], &[]);
+    let one_seat = plan(
+        &report,
+        &[target("rounds", &["claude-opus-5-5"], 1)],
+        &flights,
+        at(NOW),
+    );
+    assert_eq!(one_seat.accounts[0].in_flight, 3);
+    assert_eq!(one_seat.accounts[0].launches.len(), 4);
+    let two_seats = plan(
+        &report,
+        &[target("rounds", &["claude-opus-5-5"], 2)],
+        &flights,
+        at(NOW),
+    );
+    assert_eq!(two_seats.accounts[0].launches.len(), 2);
+}
+
+#[test]
+fn rotation_advances_per_launch_and_returns_the_cursor() {
+    let mut rounds = target("rounds", &["claude-sonnet-5-5", "claude-opus-5-5"], 1);
+    rounds.cursors.insert("claude".to_owned(), 1);
+    let plan = plan(
+        &report(
+            vec![weekly(&[
+                ("claude-opus-5-5", 0.24),
+                ("claude-sonnet-5-5", 0.24),
+            ])],
+            &[],
+        ),
+        &[rounds],
+        &[],
+        at(NOW),
+    );
+    let models = plan.accounts[0]
+        .launches
+        .iter()
+        .map(|l| l.model.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        models,
+        [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5"
+        ]
+    );
+    assert_eq!(plan.cursors["rounds"]["claude"], 0);
+}
+
+#[test]
+fn a_launch_that_does_not_fit_waits_without_skipping_its_turn() {
+    // Fable at 1.2 pts/day = 0.05 pts/h fits once (0.0714); the next Fable
+    // would not, so the target stops rather than jumping to cheaper Opus.
+    let plan = plan(
+        &report(
+            vec![weekly(&[
+                ("claude-fable-5-2", 1.2),
+                ("claude-opus-5-5", 0.24),
+            ])],
+            &[],
+        ),
+        &[target(
+            "rounds",
+            &["claude-fable-5-2", "claude-fable-5-2", "claude-opus-5-5"],
+            1,
+        )],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    assert_eq!(account.launches.len(), 1);
+    assert_eq!(plan.cursors["rounds"]["claude"], 1);
+    assert!(account.notes.iter().any(|n| n.contains("does not fit")));
+}
+
+#[test]
+fn an_unseen_model_is_priced_from_the_dearest_seen_one_by_fitted_ratio() {
+    let plan = plan(
+        &report(vec![weekly(&[("claude-opus-5-5", 0.24)])], &[]),
+        &[target("rounds", &["claude-fable-5-2"], 1)],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    let fable = account.windows[0].seat_points_per_hour["claude-fable-5-2"];
+    assert!((fable - 0.01 * 0.648 / 0.167).abs() < 1e-9);
+    assert_eq!(
+        account.windows[0].priced_from["claude-fable-5-2"],
+        "claude-opus-5-5"
+    );
+    // 0.0714 / 0.0388 = 1.84: one whole Fable seat.
+    assert_eq!(account.launches.len(), 1);
+}
+
+#[test]
+fn holds_without_a_weekly_meter_or_forecast_and_on_a_full_session_window() {
+    let rounds = [target("rounds", &["claude-opus-5-5"], 1)];
+    let none = plan(&report(Vec::new(), &[]), &rounds, &[], at(NOW));
+    assert_eq!(none.accounts[0].status, "holding");
+    assert!(none.accounts[0].reasons[0].contains("no current weekly_all meter"));
+
+    let early = plan(
+        &report(vec![window("weekly_all", None, 1.0, None)], &[]),
+        &rounds,
+        &[],
+        at(NOW),
+    );
+    assert_eq!(early.accounts[0].status, "holding");
+    assert!(early.accounts[0].reasons[0].contains("no forecast yet"));
+
+    let busy = plan(
+        &report(
+            vec![
+                weekly(&[("claude-opus-5-5", 0.24)]),
+                window("session_5h", None, 85.0, None),
+            ],
+            &[],
+        ),
+        &rounds,
+        &[],
+        at(NOW),
+    );
+    assert_eq!(busy.accounts[0].status, "holding");
+    assert!(busy.accounts[0].reasons[0].contains("session_5h at 85%"));
+    assert!(busy.accounts[0].launches.is_empty());
+}
+
+#[test]
+fn meters_the_provider_stopped_sending_are_noted_not_required() {
+    let plan = plan(
+        &report(
+            vec![weekly(&[("claude-opus-5-5", 0.24)])],
+            &[
+                "claude:a:session_5h",
+                "claude:a:weekly_scoped",
+                "codex:b:codex_300",
+            ],
+        ),
+        &[target("rounds", &["claude-opus-5-5"], 1)],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    assert_eq!(account.status, "spending");
+    assert_eq!(
+        account.notes[..2],
+        [
+            "session_5h: not published this window; not required",
+            "weekly_scoped: not published this window; not required"
+        ]
+    );
+}
+
+#[test]
+fn a_stale_meter_allows_one_launch_to_refresh_it() {
+    let mut stale = weekly(&[("claude-opus-5-5", 0.24)]);
+    stale.stale = true;
+    stale.sample_age_seconds = Some(3 * 3600);
+    let plan = plan(
+        &report(vec![stale], &[]),
+        &[target("rounds", &["claude-opus-5-5"], 1)],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    assert_eq!(account.launches.len(), 1);
+    assert!(account
+        .notes
+        .iter()
+        .any(|n| n.contains("weekly_all 180m old") && n.contains("at most one launch")));
+}
+
+#[test]
+fn a_scoped_window_charges_only_its_models() {
+    let mut scoped = weekly(&[("claude-fable-5-2", 1.2)]);
+    scoped.window_kind = "weekly_scoped".to_owned();
+    scoped.window_scope = Some("Fable".to_owned());
+    if let Some(projection) = scoped.projection.as_mut() {
+        // Nearly spent: room for no Fable seat.
+        projection.projected_account_percent_at_reset = 99.9;
+    }
+    let plan = plan(
+        &report(vec![weekly(&[("claude-opus-5-5", 0.24)]), scoped], &[]),
+        &[
+            target("fable", &["claude-fable-5-2"], 1),
+            target("opus", &["claude-opus-5-5"], 1),
+        ],
+        &[],
+        at(NOW),
+    );
+    let launches = &plan.accounts[0].launches;
+    assert!(launches.iter().all(|l| l.target == "opus"));
+    assert_eq!(launches.len(), 7);
+}
+
+#[test]
+fn a_scoped_window_that_cannot_price_its_model_holds_the_launch() {
+    // The Fable window applies but has no seat to price from; the overall
+    // window could scale Fable from Opus. Without a price in every window
+    // that charges it, Fable does not launch.
+    let mut scoped = weekly(&[]);
+    scoped.window_kind = "weekly_scoped".to_owned();
+    scoped.window_scope = Some("Fable".to_owned());
+    let plan = plan(
+        &report(vec![weekly(&[("claude-opus-5-5", 0.24)]), scoped], &[]),
+        &[target("fable", &["claude-fable-5-2"], 1)],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    assert!(account.launches.is_empty());
+    assert!(account
+        .notes
+        .iter()
+        .any(|n| n.contains("no seat rate for claude-fable-5-2")));
+}
+
+#[test]
+fn paused_targets_and_other_providers_are_left_alone() {
+    let mut paused = target("rounds", &["claude-opus-5-5"], 1);
+    paused.paused_reason = Some("broken".to_owned());
+    let mut codex_only = target("codex", &["gpt-6-sol"], 1);
+    codex_only.rotations = BTreeMap::from([("codex".to_owned(), vec!["gpt-6-sol".to_owned()])]);
+    let plan = plan(
+        &report(vec![weekly(&[("claude-opus-5-5", 0.24)])], &[]),
+        &[paused, codex_only],
+        &[],
+        at(NOW),
+    );
+    assert_eq!(plan.accounts[0].status, "idle");
+    assert!(plan.accounts[0].launches.is_empty());
+}
+
+fn launch(id: &str, ended: Option<&str>, error: Option<&str>) -> Launch {
+    Launch {
+        id: id.to_owned(),
+        target: "rounds".to_owned(),
+        account_key: ACCOUNT.to_owned(),
+        provider: "claude".to_owned(),
+        model: "claude-opus-5-5".to_owned(),
+        seats: 1,
+        job_id: Some(format!("job-{id}")),
+        error: error.map(str::to_owned),
+        launched_at: format!("2026-12-01T0{id}:00:00Z"),
+        ended_state: ended.map(str::to_owned),
+    }
+}
+
+#[test]
+fn three_failed_launches_in_a_row_pause_the_target() {
+    let failing = [
+        launch("3", Some("failed"), None),
+        launch("2", None, Some("cwd missing")),
+        launch("1", Some("timed_out"), None),
+    ];
+    let rounds = target("rounds", &["claude-opus-5-5"], 1);
+    let reason = pause_reason(&rounds, &failing).unwrap();
+    assert!(reason.contains("3 failed launches") && reason.contains("last: failed, job job-3"));
+    let recovered = [
+        launch("3", Some("failed"), None),
+        launch("2", Some("succeeded"), None),
+        launch("1", Some("failed"), None),
+    ];
+    assert_eq!(pause_reason(&rounds, &recovered), None);
+    assert_eq!(pause_reason(&rounds, &failing[..2]), None);
+    // Resumed after launch 1: only two failures count since.
+    let resumed = Target {
+        failures_since: Some("2026-12-01T01:30:00Z".to_owned()),
+        ..rounds
+    };
+    assert_eq!(pause_reason(&resumed, &failing), None);
+}
+
+#[test]
+fn ticks_run_hourly() {
+    let mut last = plan(&report(Vec::new(), &[]), &[], &[], at(NOW));
+    assert!(tick_due(None, at(NOW)));
+    assert!(!tick_due(Some(&last), at("2026-12-01T00:59:59Z")));
+    assert!(tick_due(Some(&last), at("2026-12-01T01:00:00Z")));
+    last.generated_at = "garbage".to_owned();
+    assert!(tick_due(Some(&last), at(NOW)));
+}
+
+#[test]
+fn store_keeps_targets_cursors_launches_and_ticks() {
+    let dir = std::env::temp_dir().join(format!("quota-pacer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = PacerStore::new(dir.join("messages.db"));
+    let mut rounds = target("rounds", &["claude-opus-5-5"], 1);
+    store.put_target(rounds.clone(), false).unwrap();
+    assert!(store.put_target(rounds.clone(), false).is_err());
+    let mut saved = store.target("rounds").unwrap().unwrap();
+    saved.cursors.insert("claude".to_owned(), 3);
+    store.save_target(&saved).unwrap();
+    rounds.seats = 2;
+    let replaced = store.put_target(rounds, true).unwrap();
+    assert_eq!(replaced.seats, 2);
+    assert_eq!(replaced.cursors["claude"], 3);
+
+    store.record_launch(&launch("1", None, None)).unwrap();
+    store
+        .record_launch(&launch("2", None, Some("spawn failed")))
+        .unwrap();
+    let mut no_job = launch("3", None, Some("x"));
+    no_job.job_id = None;
+    store.record_launch(&no_job).unwrap();
+    assert_eq!(
+        store
+            .open_launches()
+            .unwrap()
+            .iter()
+            .map(|l| l.id.as_str())
+            .collect::<Vec<_>>(),
+        ["2", "1"]
+    );
+    store.set_ended("1", "succeeded").unwrap();
+    store.set_ended("2", "failed").unwrap();
+    assert!(store.open_launches().unwrap().is_empty());
+    assert_eq!(store.recent_launches_of("rounds", 2).unwrap()[0].id, "3");
+
+    let plan = plan(&report(Vec::new(), &[]), &[], &[], at(NOW));
+    store.record_tick(&plan, true).unwrap();
+    assert_eq!(store.last_tick().unwrap(), None);
+    store.record_tick(&plan, false).unwrap();
+    assert_eq!(store.last_tick().unwrap(), Some(plan));
+
+    store.set_paused("rounds", Some("why".to_owned())).unwrap();
+    assert_eq!(
+        store
+            .target("rounds")
+            .unwrap()
+            .unwrap()
+            .paused_reason
+            .as_deref(),
+        Some("why")
+    );
+    assert!(store.remove_target("rounds").unwrap());
+    assert!(store.targets().unwrap().is_empty());
+}
+
+#[test]
+fn targets_validate_and_substitute_the_model() {
+    let rounds = target("rounds", &["claude-opus-5-5"], 1);
+    rounds.validate().unwrap();
+    assert_eq!(
+        rounds.argv_for("claude-opus-5-5"),
+        ["run-round", "--model", "claude-opus-5-5"]
+    );
+    for broken in [
+        Target {
+            name: "bad name".to_owned(),
+            ..rounds.clone()
+        },
+        Target {
+            cwd: "relative".to_owned(),
+            ..rounds.clone()
+        },
+        Target {
+            seats: 0,
+            ..rounds.clone()
+        },
+        Target {
+            argv: Vec::new(),
+            ..rounds.clone()
+        },
+        Target {
+            rotations: BTreeMap::from([("gemini".to_owned(), vec!["x".to_owned()])]),
+            ..rounds.clone()
+        },
+        Target {
+            rotations: BTreeMap::from([("claude".to_owned(), Vec::new())]),
+            ..rounds.clone()
+        },
+    ] {
+        assert!(broken.validate().is_err(), "{broken:?}");
+    }
+}

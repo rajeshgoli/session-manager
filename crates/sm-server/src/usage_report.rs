@@ -21,6 +21,9 @@ const DEFAULT_PREMIUM_CAP_RATIO: f64 = 0.5;
 pub struct UsageReportOptions {
     pub since_reset: bool,
     pub by_model: bool,
+    /// Project stale weekly windows too (the quota pacer, sm#2694). `sm usage`
+    /// leaves it off: a stale meter there shows bounds only.
+    pub stale_projection: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +227,7 @@ impl UsageReportStore {
                 target,
                 &names,
                 options.by_model,
+                options.stale_projection,
                 self.premium_cap_ratio,
                 now,
                 &mut warnings,
@@ -608,6 +612,7 @@ fn build_window_report(
     target: Option<&UsageReportTarget>,
     names: &BTreeMap<String, Option<String>>,
     by_model: bool,
+    stale_projection: bool,
     premium_cap_ratio: f64,
     now: OffsetDateTime,
     warnings: &mut BTreeSet<String>,
@@ -742,7 +747,7 @@ fn build_window_report(
 
     let projection = build_projection(
         window,
-        stale,
+        stale && (reset_elapsed || !stale_projection),
         is_scoped,
         premium_cap_ratio,
         if window.window_kind == "weekly_all" {
@@ -1120,6 +1125,8 @@ fn weighted_units(provider: &str, model: &str, tokens: &TokenCounts) -> (f64, bo
         Some((2.0, 12.0, 2.0, 2.0, 0.25))
     } else if model.contains("gpt-5.6-luna") {
         Some((0.2, 1.2, 0.2, 0.2, 0.1))
+    } else if let Some(rates) = gpt6_prior(&model) {
+        Some(rates)
     } else if model == "gpt-5.4" {
         Some((2.5, 15.0, 2.5, 2.5, 0.25))
     } else if model == "gpt-5.4-mini" {
@@ -1137,6 +1144,28 @@ fn weighted_units(provider: &str, model: &str, tokens: &TokenCounts) -> (f64, bo
             + tokens.cache_read as f64 * rates.4,
         known,
     )
+}
+
+/// Priors for `gpt-6-<family>` and `gpt-6.<n>-<family>` (sm#2694). Sol,
+/// Terra and Luna keep their gpt-5.6 prices; Astra is three times Sol, the
+/// per-turn ratio fitted against the Codex weekly meter
+/// (`quota_rates::family_rate`: 0.683 / 0.228).
+fn gpt6_prior(model: &str) -> Option<(f64, f64, f64, f64, f64)> {
+    let (version, family) = model.strip_prefix("gpt-6")?.split_once('-')?;
+    let minor_ok = version.is_empty()
+        || version
+            .strip_prefix('.')
+            .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()));
+    if !minor_ok {
+        return None;
+    }
+    match family {
+        "astra" => Some((15.0, 90.0, 15.0, 15.0, 1.5)),
+        "sol" => Some((5.0, 30.0, 5.0, 5.0, 0.5)),
+        "terra" => Some((2.0, 12.0, 2.0, 2.0, 0.25)),
+        "luna" => Some((0.2, 1.2, 0.2, 0.2, 0.1)),
+        _ => None,
+    }
 }
 
 fn model_matches_scope(model: &str, scope: &str) -> bool {
@@ -1171,6 +1200,32 @@ mod tests {
         let (sol_wm, present) = weighted_units("codex", "gpt-5.6-sol-wm", &tokens);
         assert!(!present);
         assert_eq!(sol_wm, 24.0);
+    }
+
+    #[test]
+    fn gpt6_models_have_priors_and_astra_costs_three_sols() {
+        let tokens = TokenCounts {
+            input: 10,
+            output: 2,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            cache_read: 5,
+        };
+        let (sol, known) = weighted_units("codex", "gpt-6-sol", &tokens);
+        assert!(known);
+        assert_eq!(sol, 112.5);
+        assert_eq!(weighted_units("codex", "gpt-6.1-sol", &tokens), (sol, true));
+        assert_eq!(
+            weighted_units("codex", "gpt-6.2-astra", &tokens),
+            (3.0 * sol, true)
+        );
+        assert_eq!(
+            weighted_units("codex", "gpt-6-astra", &tokens),
+            (3.0 * sol, true)
+        );
+        for unknown in ["gpt-6-sol-wm", "gpt-6x-sol", "gpt-6.-sol", "gpt-6-nova"] {
+            assert!(!weighted_units("codex", unknown, &tokens).1, "{unknown}");
+        }
     }
 
     #[test]
@@ -1220,6 +1275,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             true,
+            false,
             DEFAULT_PREMIUM_CAP_RATIO,
             OffsetDateTime::parse("2026-08-10T16:00:00Z", &Rfc3339).unwrap(),
             &mut warnings,
@@ -1293,6 +1349,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             false,
+            false,
             DEFAULT_PREMIUM_CAP_RATIO,
             OffsetDateTime::parse("2026-08-10T16:00:00Z", &Rfc3339).unwrap(),
             &mut warnings,
@@ -1346,6 +1403,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             true,
+            false,
             DEFAULT_PREMIUM_CAP_RATIO,
             OffsetDateTime::parse("2026-08-10T16:00:00Z", &Rfc3339).unwrap(),
             &mut warnings,
@@ -1460,6 +1518,7 @@ mod tests {
             Some(&target),
             &BTreeMap::new(),
             true,
+            false,
             DEFAULT_PREMIUM_CAP_RATIO,
             now,
             &mut warnings,
@@ -1511,6 +1570,7 @@ mod tests {
             None,
             None,
             &BTreeMap::new(),
+            false,
             false,
             DEFAULT_PREMIUM_CAP_RATIO,
             now,
@@ -1570,6 +1630,7 @@ mod tests {
             Some(&target),
             &BTreeMap::new(),
             true,
+            false,
             DEFAULT_PREMIUM_CAP_RATIO,
             OffsetDateTime::parse("2026-08-10T16:00:00Z", &Rfc3339).unwrap(),
             &mut warnings,
@@ -1613,6 +1674,7 @@ mod tests {
             None,
             None,
             &BTreeMap::new(),
+            false,
             false,
             DEFAULT_PREMIUM_CAP_RATIO,
             OffsetDateTime::parse("2026-08-11T00:00:00Z", &Rfc3339).unwrap(),
@@ -1742,6 +1804,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             false,
+            false,
             DEFAULT_PREMIUM_CAP_RATIO,
             now,
             &mut warnings,
@@ -1793,6 +1856,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             false,
+            false,
             DEFAULT_PREMIUM_CAP_RATIO,
             now,
             &mut warnings,
@@ -1838,6 +1902,7 @@ mod tests {
                 None,
                 None,
                 &BTreeMap::new(),
+                false,
                 false,
                 DEFAULT_PREMIUM_CAP_RATIO,
                 now,
@@ -1916,6 +1981,7 @@ mod tests {
                 None,
                 &BTreeMap::new(),
                 false,
+                false,
                 DEFAULT_PREMIUM_CAP_RATIO,
                 now,
                 warnings,
@@ -1973,6 +2039,7 @@ mod tests {
                 None,
                 None,
                 &BTreeMap::new(),
+                false,
                 false,
                 DEFAULT_PREMIUM_CAP_RATIO,
                 now,

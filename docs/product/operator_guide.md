@@ -708,6 +708,7 @@ EOF
 |---|---|
 | `sm watch` | Terminal dashboard of agents, jobs and reviews. Refuses to run inside an agent. See [The terminal dashboard](#the-terminal-dashboard). **op** |
 | `sm usage [agent]` | Token and quota usage. `--account`, `--by-model`, `--history`, `--include-children`, `--json`. Needs `usage.enabled` in the config. **op** |
+| `sm pacer [status\|add\|remove\|pause\|resume\|plan\|tick]` | Quota pacer: hourly, per account, launches a registered command to spend the weekly quota `sm usage` forecasts will go unused. `sm pacer add NAME --claude m1,m2 --codex m3 [--seats N] [--timeout 6h] [--cwd D] [--env K=V] -- COMMAND` (`{model}` in COMMAND, or `$SM_PACER_MODEL`, is the chosen model; a launch counts while COMMAND runs). Pace = projected free × share of week seen ÷ hours to reset. Holds without a weekly meter or forecast, or with a published 5-hour meter at 80%; a stale meter allows one launch. Launches run as `pacer` queue jobs outside the general slots; 3 failed launches in a row pause the target. `plan` is a dry run. **op** |
 | `sm bug show <id>` | A bug filed from the dashboard or app: text, page data, server facts, screenshot. **op** |
 | `sm enroll-device`, `sm list-devices`, `sm remove-device <id>` | Phone enrollment and device list; see [Enroll the phone](#enroll-the-phone). **op** |
 | `sm device enroll <name>`, `sm device repair-key-access <name>` | Mac browser certificates; see [Mac browser certificates](#mac-browser-certificates). **op** |

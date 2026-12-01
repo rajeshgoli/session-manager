@@ -391,6 +391,7 @@ mod opencode_readers;
 mod overnight;
 mod owner_events;
 mod plain_terminals;
+mod quota_pacer;
 mod review_paired;
 mod review_policies;
 mod review_runs;
@@ -1990,6 +1991,7 @@ pub fn router(state: AppState) -> Router {
     recover_btw_requests(state.clone());
     if state.config.rust_core.runtime_enabled {
         spawn_scheduled_reminder_dispatcher(state.clone());
+        quota_pacer::spawn(state.clone());
         auto_retire::spawn_auto_retire_sweeper(state.clone());
     }
     handoff::spawn_handoff_sweeper(state.clone());
@@ -2387,6 +2389,14 @@ pub fn router(state: AppState) -> Router {
         .route("/email/send", post(send_registered_email))
         .route(DEFAULT_EMAIL_WEBHOOK_PATH, post(inbound_email_webhook))
         .route("/usage/accounts", get(get_account_usage))
+        .route("/pacer", get(quota_pacer::get_pacer))
+        .route("/pacer/targets", post(quota_pacer::post_target))
+        .route("/pacer/targets/{name}", delete(quota_pacer::delete_target))
+        .route(
+            "/pacer/targets/{name}/paused",
+            post(quota_pacer::post_paused),
+        )
+        .route("/pacer/tick", post(quota_pacer::post_tick))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/reparent-requests", get(list_reparent_requests))
         .route(
@@ -4831,6 +4841,7 @@ async fn list_children_sessions(
                     UsageReportOptions {
                         since_reset: true,
                         by_model: false,
+                        stale_projection: false,
                     },
                 )?
                 .as_ref()
@@ -4880,6 +4891,7 @@ async fn get_session_usage(
             UsageReportOptions {
                 since_reset: query.since_reset,
                 by_model: query.by_model,
+                stale_projection: false,
             },
         )?
         .ok_or_else(|| ApiError::Status {
@@ -4901,6 +4913,7 @@ async fn get_account_usage(
         .usage_report_for_accounts(UsageReportOptions {
             since_reset: query.since_reset,
             by_model: query.by_model,
+            stale_projection: false,
         })?
         .ok_or_else(|| ApiError::Status {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -8676,7 +8689,7 @@ async fn client_queue(
         "local_model": crate::local_model::queue_card_with_queue_conn(&expand_home(&state.config.queue_runner_state_dir().to_string_lossy()), context.queue.as_ref(), context.messages.as_ref())?,
         "slots": {
             // Shell jobs were found already running and take no slot.
-            "running": running.iter().filter(|job| job.holds_slot() && job.job_type != "review").count(),
+            "running": running.iter().filter(|job| job.holds_slot() && job.job_type != "review" && job.job_type != crate::queue::PACER_JOB_TYPE).count(),
             "max": policy.max_running_jobs,
             "by_type": {
                 "tests": {"running": count("tests"), "max": policy.tests_max_concurrent},
@@ -8684,6 +8697,7 @@ async fn client_queue(
                 "background": {"running": count("background"), "max": policy.background_max_concurrent},
                 "service": {"running": count("service"), "max": policy.service_max_concurrent},
                 "review": {"running": count("review"), "max": policy.review_max_concurrent},
+                "pacer": {"running": count(crate::queue::PACER_JOB_TYPE)},
                 // No "max": shell jobs have no limit, and older apps read max as a number.
                 "shell": {"running": count(crate::queue::shell::SHELL_JOB_TYPE)},
             },

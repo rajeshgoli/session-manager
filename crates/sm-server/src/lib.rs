@@ -73,6 +73,7 @@ pub mod plain_terminals;
 pub mod push_fcm;
 pub mod queue;
 pub mod queue_authority;
+pub mod quota_pacer;
 pub mod quota_rates;
 pub mod review;
 pub mod runtime;
