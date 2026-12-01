@@ -261,19 +261,33 @@ test('selection identity deduplicates lane appearances and bulk excludes goals a
   assert.equal(keepEdit().behavior,'keep');
 });
 
-// sm#1981: Done and Archive open the row below, else above; agent types match by value.
-test('inbox advances to the next shown row and agent types match exactly', async () => {
-  const { shownRows, nextRow } = modules.get(`${root}/inbox.js`).namespace;
-  const r = (thread_key, group) => ({ thread_key, group });
-  const rows = [r('a', 'earlier'), r('b', 'needs_you'), r('c', 'folded'), r('d', 'finished')];
-  assert.deepEqual(shownRows(rows, 'open', false).map(x => x.thread_key), ['b', 'd', 'a']);
-  assert.deepEqual(shownRows(rows, 'open', true).map(x => x.thread_key), ['b', 'd', 'a', 'c']);
-  assert.deepEqual(shownRows(rows, 'done', false), rows);
-  const shown = shownRows(rows, 'open', false);
-  assert.equal(nextRow(shown, 'b').thread_key, 'd');
-  assert.equal(nextRow(shown, 'a').thread_key, 'd');
-  assert.equal(nextRow([r('a', 'new')], 'a'), null);
-  assert.equal(nextRow(shown, 'gone'), null);
+// sm#2700 B.3: history by day, each thread once, waiting threads above it.
+test('inbox history days, waiting refs and agent types match exactly', async () => {
+  const { dayLabel, byDay, itemRef, itemsFor, historyRows, backFrom } = modules.get(`${root}/inbox.js`).namespace;
+  const now = new Date(2026, 10, 30, 19, 0).getTime();
+  const at = (days, hour = 9) => new Date(2026, 10, 30 - days, hour).toISOString();
+  assert.equal(dayLabel(at(0), now), 'Today');
+  assert.equal(dayLabel(new Date(2026, 10, 29, 23, 59).toISOString(), now), 'Yesterday');
+  assert.equal(dayLabel(at(3), now), new Date(2026, 10, 27).toLocaleDateString([], { weekday: 'long' }));
+  assert.equal(dayLabel(at(10), now), new Date(2026, 10, 20).toLocaleDateString([], { month: 'short', day: 'numeric' }));
+  assert.equal(dayLabel(new Date(2025, 9, 2).toISOString(), now), new Date(2025, 9, 2).toLocaleDateString([], { month: 'short', year: 'numeric' }));
+  assert.deepEqual(byDay([{ newest_at: at(0) }, { newest_at: at(0, 8) }, { newest_at: at(1) }], now).map(d => [d.label, d.rows.length]),
+    [['Today', 2], ['Yesterday', 1]]);
+  const ask = { open: '/inbox?open=work:ticket:acme%2Fshop%23412', thread_key: 'ticket:acme/shop#412', session_id: 's1' };
+  const blocked = { open: '/inbox?open=thread:s2', thread_key: null, session_id: 's2' };
+  const board = { open: '/board#lane-3', thread_key: null, session_id: null };
+  assert.equal(itemRef(ask), 'work:ticket:acme/shop#412');
+  assert.equal(itemRef(board), null);
+  assert.deepEqual(itemsFor([ask, blocked, board], 'work:ticket:acme/shop#412'), [ask]);
+  assert.deepEqual(itemsFor([ask, blocked, board], 'thread:s2'), [blocked]);
+  assert.deepEqual(itemsFor([ask, blocked, board], null), []);
+  const r = thread_key => ({ thread_key });
+  // A page may repeat a thread that moved; a waiting thread stays out of history unless searching.
+  assert.deepEqual(historyRows([r('a'), r('b')], [r('b'), r('c'), r('ticket:acme/shop#412')], [ask], false).map(x => x.thread_key), ['a', 'b', 'c']);
+  assert.deepEqual(historyRows([r('ticket:acme/shop#412')], [], [ask], true).map(x => x.thread_key), ['ticket:acme/shop#412']);
+  assert.deepEqual(backFrom({ smFrom: { title: 'sm-2700', depth: 2 } }), { title: 'sm-2700', steps: 3 });
+  assert.equal(backFrom({}), null);
+  assert.equal(backFrom(null), null);
   const types = [{ name: 'Sol/Med', provider: 'codex-fork', model: 'gpt-6.1-sol', effort: 'medium' }];
   assert.equal(matchType(types, { provider: 'codex-fork', model: 'gpt-6.1-sol', reasoning_effort: 'medium' }), 'Sol/Med');
   assert.equal(matchType(types, { provider: 'codex-fork', model: 'gpt-6.1-sol', reasoning_effort: 'high' }), '');

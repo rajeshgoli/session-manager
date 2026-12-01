@@ -84,6 +84,20 @@ function urlFor(path, open) {
   return `${path}${query ? `?${query}` : ''}`;
 }
 
+/**
+ * The page `navigate` leaves, for the Inbox's "← back" (sm#2700 B.2): its
+ * tab title without the count and "sm", a terminal's being the agent's name.
+ * Moving within one page keeps the page first left, one step further back.
+ */
+export function fromEntry(path, state = history.state, title = document.title, here = location.pathname) {
+  if (path.split(/[?#]/)[0] === here) return carriedFrom(state);
+  const name = title.replace(/^\(\d+\) /, '').replace(/ · sm$/, '').replace(/^sm · /, '').trim();
+  return name ? { title: name, depth: 0 } : undefined;
+}
+export function carriedFrom(state) {
+  return state?.smFrom ? { ...state.smFrom, depth: (state.smFrom.depth || 0) + 1 } : undefined;
+}
+
 // Where a details ref shows (1710 D2): a job, or an agent on History, opens as a band under the row
 // it came from; everything else, and anything on a terminal, opens in the side panel.
 const inBand = (ref, page) => page !== 'terminal' && (/^job:/.test(ref || '') || (/^agent:/.test(ref || '') && page === 'history'));
@@ -198,7 +212,7 @@ function App() {
           location.href = urlFor(path, null);
           return;
         }
-        history.pushState({ smHistoryIndex: ++committedIndex }, '', urlFor(path, null));
+        history.pushState({ smHistoryIndex: ++committedIndex, smFrom: fromEntry(path) }, '', urlFor(path, null));
         setLoc(readLocation());
       }),
       bus.on('open', async (ref) => {
@@ -211,7 +225,7 @@ function App() {
         // A job opened from outside Queue goes to Queue; anything else opens where you are.
         const page = pageFor(current.path);
         const path = kind === 'job' && !openOrigin && page !== 'terminal' && page !== 'queue' ? '/queue' : current.path;
-        history.pushState({ smHistoryIndex: ++committedIndex }, '', urlFor(path, ref));
+        history.pushState({ smHistoryIndex: ++committedIndex, smFrom: carriedFrom(history.state) }, '', urlFor(path, ref));
         setLoc(readLocation());
       }),
       bus.on('toast', (item) => {

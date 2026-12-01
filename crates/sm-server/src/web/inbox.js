@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { html, api, inboxWrite, bus, usePoll, openPanel, closePanel, registerPanel, navigate, Seg, toast, typingIn, Links, age, stored, store, readerPath, openReader } from './ui.js';
+import { html, api, inboxWrite, bus, usePoll, useShared, openPanel, closePanel, registerPanel, navigate, toast, Links, age, readerPath, openReader } from './ui.js';
 export function safeThreadHtml(source) {
   const doc = new DOMParser().parseFromString(source, 'text/html');
   const tags = new Set('DIV SPAN P H1 H2 H3 H4 H5 H6 BLOCKQUOTE PRE CODE STRONG EM DEL UL OL LI TABLE THEAD TBODY TR TH TD A BR HR IMG SUP SUB INPUT'.split(' '));
@@ -25,27 +25,10 @@ function useWatchedAgent(id) {
 }
 const factText = facts => !facts ? '' : facts.agent?.state === 'stopped' ? 'Stopped'
   : `${facts.agent?.state === 'working' ? '● Working' : '○ Idle'}${facts.agent?.since ? ` ${age(facts.agent.since)}` : ''}`;
-const write = inboxWrite;
 const docRevision = item => {
   const link = new DOMParser().parseFromString(item.html, 'text/html').querySelector('a[href]');
   return link ? { path: readerPath(link.getAttribute('href')), title: link.textContent.trim() } : null;
 };
-// What reached the owner's phone (Needs you, New) comes before agents that
-// merely finished a turn (sm#2249).
-// An agent that ran `sm blocked` leads everything (sm#2494).
-const GROUPS = ['blocked','needs_you','new','finished','earlier'];
-const GROUP_LABELS = {blocked:'Blocked on you', needs_you:'Needs you', new:'New', finished:'Finished', earlier:'Earlier'};
-/** Rows in the order the list shows them; Folded rows only while the fold is open. */
-export function shownRows(rows, filter, foldOpen) {
-  if (filter !== 'open') return rows;
-  return [...GROUPS.flatMap(group => rows.filter(r => r.group === group)),
-    ...(foldOpen ? rows.filter(r => r.group === 'folded') : [])];
-}
-/** After Done or Archive (sm#1981): the row below, else the row above, else none. */
-export function nextRow(rows, key) {
-  const i = rows.findIndex(r => r.thread_key === key);
-  return i < 0 ? null : rows[i + 1] || rows[i - 1] || null;
-}
 /** "8m", "16h", "2d", then a date: how mail lists date a row. */
 export function rowAge(iso, now = Date.now()) {
   const at = Date.parse(iso);
@@ -58,117 +41,217 @@ export function rowAge(iso, now = Date.now()) {
 }
 const replyTime = value => value ? new Date(value).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'its last turn';
 
+/**
+ * The history heading a row sits under, in local time (sm#2700 B.3): Today,
+ * Yesterday, a weekday for the last seven days, "Nov 20", then "Nov 2025"
+ * past a year.
+ */
+export function dayLabel(iso, now = Date.now()) {
+  const at = new Date(iso);
+  if (!Number.isFinite(at.getTime())) return 'Earlier';
+  const midnight = d => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const today = new Date(now);
+  const days = Math.round((midnight(today) - midnight(at)) / 86400000);
+  if (days <= 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  if (days < 7) return at.toLocaleDateString([], { weekday: 'long' });
+  const yearAgo = new Date(today.getFullYear() - 1, today.getMonth(), today.getDate()).getTime();
+  return at.getTime() >= yearAgo
+    ? at.toLocaleDateString([], { month: 'short', day: 'numeric' })
+    : at.toLocaleDateString([], { month: 'short', year: 'numeric' });
+}
+/** Consecutive rows under their day heading: `[{label, rows}]`. */
+export function byDay(rows, now = Date.now()) {
+  const out = [];
+  for (const row of rows) {
+    const label = dayLabel(row.newest_at, now);
+    if (out.at(-1)?.label === label) out.at(-1).rows.push(row);
+    else out.push({ label, rows: [row] });
+  }
+  return out;
+}
+/** The `open=` ref a waiting item opens in the Inbox, or null when it opens elsewhere. */
+export function itemRef(item) {
+  try {
+    const url = new URL(item.open, 'http://sm.invalid');
+    return url.pathname === '/inbox' ? url.searchParams.get('open') : null;
+  } catch (_) { return null; }
+}
+/** The waiting items a thread shows: its own ref, its work thread, or its agent. */
+export function itemsFor(waiting, openRef) {
+  if (!openRef) return [];
+  const workKey = openRef.startsWith('work:') ? openRef.slice(5) : null;
+  const agentId = openRef.startsWith('thread:') ? openRef.slice(7) : null;
+  return waiting.filter(item => itemRef(item) === openRef
+    || (workKey && item.thread_key === workKey)
+    || (agentId && !item.thread_key && item.session_id === agentId));
+}
+/**
+ * History as the list draws it: the first page, then older pages, each
+ * thread once, without the threads that wait (unless searching, C.3).
+ */
+export function historyRows(first, older, waiting, searching) {
+  const seen = new Set(searching ? [] : waiting.map(item => item.thread_key).filter(Boolean));
+  const out = [];
+  for (const row of [...(first || []), ...(older || [])]) {
+    if (seen.has(row.thread_key)) continue;
+    seen.add(row.thread_key);
+    out.push(row);
+  }
+  return out;
+}
+/** A preview line without markdown's emphasis and code marks. */
+export const plainPreview = text => (text || '').replace(/\*\*|__|`/g, '');
+const KIND_LABELS = { blocked: 'blocked', ask: 'asks you', message: 'message', review: 'review', prompt: 'Allow prompt',
+  ready: 'ready', lane_done: 'lane done', auto_start_failed: 'auto-start failed', started: 'started', follow: 'follow' };
+/** The previous page's name for "← back", from the history entry `navigate` pushed (B.2). */
+export function backFrom(state) {
+  const from = state?.smFrom;
+  return from?.title ? { title: from.title, steps: 1 + (from.depth || 0) } : null;
+}
+const PAGE = 50;
+const query = (params) => {
+  const search = new URLSearchParams({ format: 'json', layout: '2' });
+  for (const [key, value] of Object.entries(params)) if (value) search.set(key, value);
+  return `/inbox?${search}`;
+};
+// The list is a phone list below this width (app.css), with the reader full width.
+const phone = () => typeof matchMedia === 'function' && matchMedia('(max-width: 600px)').matches;
+
 export function InboxPage({ openRef }) {
-  const [filter, setFilter] = useState('open');
-  const [foldOpen, setFoldOpen] = useState(() => stored('sm-inbox-folded-open', false));
-  const [data, error, reload] = usePoll(() => api(`/inbox?format=json&filter=${filter}`), 30000, [filter]);
-  const rowRef = row => `work:${row.thread_key}`;
-  const selected = data?.rows.find(row => rowRef(row) === openRef);
-  const [busy, setBusy] = useState(false);
+  const shared = useShared('inbox');
+  const [text, setText] = useState('');
+  const [q, setQ] = useState('');
+  const [docs, setDocs] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setQ(text.trim()), 250); return () => clearTimeout(t); }, [text]);
+  const searching = !!q || docs;
+  // The rail polls the first page for everyone (B.7); a search fetches its own.
+  const [found, searchError] = usePoll(() => searching
+    ? api(query({ q, kind: docs ? 'doc' : '', limit: PAGE }), { headers: { 'x-sm-screen': 'inbox/search' } })
+    : Promise.resolve(null), 30000, [q, docs]);
+  const data = searching ? found : shared;
+  const waiting = (!searching && shared?.waiting) || [];
+  const [older, setOlder] = useState({ rows: [], next: undefined, loading: false, error: null });
+  const generation = useRef(0);
+  useEffect(() => { generation.current++; setOlder({ rows: [], next: undefined, loading: false, error: null }); }, [q, docs]);
+  const next = older.next !== undefined ? older.next : data?.next_before;
+  const list = useRef(null);
+  const more = async () => {
+    if (!next || older.loading || !data) return;
+    const mine = generation.current;
+    setOlder(prev => ({ ...prev, loading: true }));
+    try {
+      const page = await api(query({ q, kind: docs ? 'doc' : '', limit: PAGE, before: next }));
+      if (mine === generation.current) setOlder(prev => ({ rows: [...prev.rows, ...page.rows], next: page.next_before, loading: false, error: null }));
+    } catch (error) {
+      if (mine === generation.current) setOlder(prev => ({ ...prev, loading: false, error }));
+    }
+  };
+  // Within 600 px of the end, the next page loads (B.3 step 4), also when the list is short.
+  const nearEnd = () => { const el = list.current; if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 600) more(); };
+  useEffect(() => { if (!older.error) nearEnd(); }, [data, older.rows.length, older.loading, older.error]);
+  const rows = historyRows(data?.rows, older.rows, waiting, searching);
+  // Arriving with a row open: select it and bring it into view once (B.2).
+  const scrolled = useRef(false);
+  useEffect(() => {
+    if (scrolled.current || !data || !openRef) return;
+    scrolled.current = true;
+    list.current?.querySelector('.inbox-row.selected')?.scrollIntoView({ block: 'nearest' });
+  }, [!!data]);
   const workKey = openRef?.startsWith('work:') ? openRef.slice(5) : null;
-  const threadId = openRef?.startsWith('thread:') ? openRef.slice(7) : selected?.session_id;
+  const mine = itemsFor(shared?.waiting || [], openRef);
+  const selectedRow = rows.find(row => `work:${row.thread_key}` === openRef);
+  const threadId = openRef?.startsWith('thread:') ? openRef.slice(7) : mine.find(item => item.session_id)?.session_id || selectedRow?.session_id;
   const [agent, reloadAgent] = useWatchedAgent(threadId);
-  const [retiring, setRetiring] = useState(false);
-  useEffect(() => setRetiring(false), [threadId]);
-  const retire = async () => {
-    if (!agent || busy) return;
-    setBusy(true);
-    try { await api(`/sessions/${encodeURIComponent(agent.id)}/retire`, { method: 'POST', body: {} }); toast(`Retired ${agent.name}`); setRetiring(false); reloadAgent(); reload(); }
-    catch (e) { toast(e.message); }
-    finally { setBusy(false); }
-  };
-  const answered = async () => {
-    if (!threadId || busy) return;
-    setBusy(true);
-    try { await api(`/sessions/${encodeURIComponent(threadId)}/needs-you/answered`, { method: 'POST', body: {} }); toast('Marked answered'); reloadAgent(); reload(); }
-    catch (e) { toast(e.message); }
-    finally { setBusy(false); }
-  };
-  const advance = key => {
-    const next = nextRow(shownRows(data?.rows || [], filter, foldOpen), key);
-    if (next) openPanel(rowRef(next)); else closePanel();
-  };
-  const done = async () => {
-    if (!selected || busy) return;
-    setBusy(true);
-    try { await write('/inbox/done', { thread_key: selected.thread_key }); advance(selected.thread_key); reload(); }
-    catch (e) { toast(e.message); }
-    finally { setBusy(false); }
-  };
-  const archive = async (row = selected) => {
-    if (!row || busy) return;
+  const [busy, setBusy] = useState(false);
+  const back = backFrom(typeof history !== 'undefined' ? history.state : null);
+  const clears = mine.filter(item => item.clear !== 'none');
+  const clear = async () => {
+    if (busy || !clears.length) return;
     setBusy(true);
     try {
-      const unarchive = row.folded_by === 'archived';
-      await write(`/inbox/${unarchive ? 'unarchive' : 'archive'}`, { thread_key: row.thread_key });
-      if (row.thread_key === workKey) advance(row.thread_key);
-      reload();
+      for (const item of clears) {
+        if (item.clear === 'answered') await api(`/sessions/${encodeURIComponent(item.session_id)}/needs-you/answered`, { method: 'POST', body: {} });
+        else await inboxWrite('/inbox/done', { thread_key: item.thread_key });
+      }
+      toast('Cleared');
+      reloadAgent();
+      bus.emit('inbox-changed');
     } catch (e) { toast(e.message); }
     finally { setBusy(false); }
   };
-  useEffect(() => {
-    const key = e => {
-      if (e.key === 'e' && !e.metaKey && !e.ctrlKey && !e.altKey && !typingIn(e)) { e.preventDefault(); done(); }
-      if (e.key === 'y' && !e.metaKey && !e.ctrlKey && !e.altKey && !typingIn(e) && selected) { e.preventDefault(); archive(); }
-    };
-    document.addEventListener('keydown', key);
-    return () => document.removeEventListener('keydown', key);
-  }, [selected, busy, data, filter, foldOpen]);
-  // Reading the newest revision is what a doc row is for, so it is one click;
-  // in the Docs list the row itself opens it (sm#2249).
-  const readLatest = item => openReader(readerPath(item.doc_url));
-  const latest = item => item.doc_url && readerPath(item.doc_url);
-  const row = item => html`<div class=${`inbox-entry ${item.group === 'earlier' || item.group === 'folded' || item.done ? 'read' : ''}`} key=${item.thread_key}>
-    <button class=${`inbox-row ${rowRef(item) === openRef ? 'selected' : ''}`}
-      onClick=${() => item.kind === 'board' ? navigate(item.url) : filter === 'docs' && latest(item) ? readLatest(item) : openPanel(rowRef(item))}>
-      <span class="inbox-row-head"><strong>${item.title}</strong><time datetime=${item.newest_at} title=${new Date(item.newest_at).toLocaleString()}>${rowAge(item.newest_at)}</time></span>
-      <span class="inbox-row-preview">${item.preview}</span>
-      <small>${[...item.agents, ...(item.doc_count ? [`${item.doc_count} ${item.doc_count === 1 ? 'doc' : 'docs'}, ${item.revision_count} ${item.revision_count === 1 ? 'revision' : 'revisions'}`] : [])].join(' · ') || item.repo}</small>
-    </button>
-    <span class="inbox-entry-actions">
-      ${latest(item) && filter !== 'docs' ? html`<button class="btn sm pri" onClick=${() => readLatest(item)}>Read latest</button>` : null}
-      ${filter === 'docs' && latest(item) ? html`<button class="btn sm" onClick=${() => openPanel(rowRef(item))}>Thread</button>` : null}
-      ${item.kind === 'board' ? null : html`<button class="inbox-entry-action" disabled=${busy} onClick=${() => archive(item)}>${item.folded_by === 'archived' ? 'Unarchive' : 'Archive'}</button>`}
-    </span>
-  </div>`;
-  const folded = (data?.rows || []).filter(item => item.group === 'folded');
-  const foldNames = folded.slice(0, 3).map(item => item.title).join(', ');
-  const inline = openRef?.startsWith('thread:') || !!workKey;
-  return html`<div class=${`inbox-layout ${inline ? 'reading' : ''}`}>
-    <section class="inbox-list" aria-label="Inbox threads">
-      <div class="inbox-filters"><${Seg} label="Inbox filter" value=${filter} onChange=${setFilter}
-        options=${['open','docs','done'].map(value => ({value, label: value[0].toUpperCase()+value.slice(1)}))} /></div>
+  const open = item => { const ref = itemRef(item); if (ref) openPanel(ref); else navigate(item.open); };
+  const row = item => {
+    const latest = item.doc_url && readerPath(item.doc_url);
+    const selected = `work:${item.thread_key}` === openRef;
+    return html`<div class=${`inbox-entry${item.unread ? ' unread' : ''}`} key=${item.thread_key}>
+      <button class=${`inbox-row${selected ? ' selected' : ''}`} aria-current=${selected ? 'true' : null}
+        onClick=${() => docs && latest ? openReader(latest) : openPanel(`work:${item.thread_key}`)}>
+        <span class="inbox-row-head">${item.unread ? html`<i class="inbox-dot" aria-label="Unread"></i>` : null}
+          ${item.waiting_tone ? html`<i class=${`sw-dot ${item.waiting_tone}`} title="Waiting on you"></i>` : null}
+          <strong>${item.title}</strong><time datetime=${item.newest_at} title=${new Date(item.newest_at).toLocaleString()}>${rowAge(item.newest_at)}</time></span>
+        <span class="inbox-row-preview">${plainPreview(item.preview)}</span>
+        <small>${[item.agents.join(', '), item.repo].filter(Boolean).join(' · ')}</small>
+      </button>
+      ${latest ? html`<span class="inbox-entry-actions">${docs
+        ? html`<button class="inbox-link" onClick=${() => openPanel(`work:${item.thread_key}`)}>Thread ›</button>`
+        : html`<button class="inbox-link" onClick=${() => openReader(latest)}>Read ›</button>`}</span>` : null}
+    </div>`;
+  };
+  const waitingRow = item => {
+    const selected = itemRef(item) === openRef && !!openRef;
+    return html`<button key=${item.key} class=${`inbox-row inbox-waiting-row${selected ? ' selected' : ''}`} aria-current=${selected ? 'true' : null} onClick=${() => open(item)}>
+      <span class="inbox-row-head"><i class=${`sw-dot ${item.tone}`}></i><strong>${item.who}</strong>
+        <em class="inbox-kind">· ${KIND_LABELS[item.kind] || item.kind}</em><time datetime=${item.at} title=${new Date(item.at).toLocaleString()}>${rowAge(item.at)}</time></span>
+      <span class="inbox-waiting-what">${item.what}</span>
+    </button>`;
+  };
+  const count = shared?.waiting?.length || 0;
+  const empty = html`<div class="inbox-empty">
+    <strong>${count ? `${count} ${count === 1 ? 'thing waits' : 'things wait'} on you` : 'Nothing waits on you'}</strong>
+    <p>${count ? 'Select one to read and reply. Older threads are below them, by day.' : 'Older threads are in the list, by day.'}</p></div>`;
+  const error = searching ? searchError : null;
+  // The thread's onward step, top right (B.5).
+  const bar = thread => {
+    // The agent the thread is about when the watch knows it, else the thread's live reply target.
+    const liveId = agent ? (agent.state !== 'stopped' && agent.facts?.agent?.state !== 'stopped' ? agent.id : null)
+      : thread?.reply_options?.find(option => option.status === 'live')?.id;
+    const doc = thread?.doc_url && readerPath(thread.doc_url);
+    const main = liveId ? html`<button class="btn sm pri" onClick=${() => navigate(`/terminal/${encodeURIComponent(liveId)}`)}>Open terminal</button>`
+      : doc && thread.status === 'review_requested' ? html`<button class="btn sm pri" onClick=${() => openReader(`${doc}#sm-review`)}>Review</button>`
+      : doc ? html`<button class="btn sm pri" onClick=${() => openReader(doc)}>Read latest</button>` : null;
+    return html`${back ? html`<button class="btn sm desk-only" title="Back" onClick=${() => history.go(-back.steps)}>← ${back.title}</button>` : null}
+      <button class="btn sm phone-only" onClick=${closePanel}>← Inbox</button>
+      <strong class="reader-title">${thread?.title || 'Thread'}</strong>
+      ${clears.length ? html`<button class="btn sm" disabled=${busy} title="You dealt with it elsewhere; stop waiting on it" onClick=${clear}>✓ Clear</button>` : null}
+      ${main}`;
+  };
+  const focusReply = !phone() && mine.some(item => ['blocked', 'ask', 'message'].includes(item.kind));
+  const section = mine.length ? 'inbox/waiting' : 'inbox/history';
+  return html`<div class=${`inbox-layout${openRef ? ' reading' : ''}`}>
+    <section class="inbox-list" aria-label="Inbox threads" ref=${list} onScroll=${nearEnd}>
+      <div class="inbox-search">
+        <input type="search" aria-label="Search threads and docs" placeholder="Search threads and docs" value=${text} onInput=${e => setText(e.target.value)} />
+        <button class=${`chip${docs ? ' on' : ''}`} aria-pressed=${docs} onClick=${() => setDocs(!docs)}>Docs</button>
+      </div>
       ${error ? html`<p role="alert">${error.message}</p>` : null}
-      ${!data ? html`<p class="empty">Loading…</p>` : data.rows.length === 0 ? html`<p class="empty">${filter === 'open' ? 'You are caught up.' : 'Nothing here.'}</p>` : null}
-      ${(filter === 'open' ? GROUPS : ['all']).map(group => {
-        const rows = (data?.rows || []).filter(r => group === 'all' || r.group === group);
-        return rows.length ? html`<div>${group !== 'all' ? html`<h2 class=${({blocked:'red',needs_you:'magenta',new:'cyan'})[group] || ''}>${GROUP_LABELS[group]} <span class="count">${rows.length}</span></h2>` : null}
-          ${rows.map(row)}</div>` : null;
-      })}
-      ${filter === 'open' && folded.length ? html`<div class="inbox-fold">
-        <button class="inbox-fold-toggle" aria-expanded=${foldOpen} onClick=${() => { store('sm-inbox-folded-open', !foldOpen); setFoldOpen(!foldOpen); }}>
-          ${foldOpen ? '▾' : '▸'} Folded · ${folded.length} threads (${foldNames}${folded.length > 3 ? ', …' : ''})
-        </button>${foldOpen ? folded.map(row) : null}
-      </div>` : null}
+      ${!data ? html`<p class="empty">Loading…</p>` : searching
+        ? html`<h2>Results</h2>${rows.length ? null : html`<p class="empty">Nothing matches.</p>`}`
+        : count ? html`<h2 class="magenta">Waiting on you <span class="count">${count}</span></h2>${waiting.map(waitingRow)}`
+        : html`<h2 class="green">Nothing waits on you</h2>`}
+      ${searching ? rows.map(row) : byDay(rows).map(day => html`<div key=${day.label}><h2>${day.label}</h2>${day.rows.map(row)}</div>`)}
+      ${older.loading ? html`<p class="empty">Loading older threads…</p>` : null}
+      ${older.error ? html`<p class="empty">Could not load older threads. <button class="inbox-link" onClick=${() => { setOlder(prev => ({ ...prev, error: null })); }}>Try again</button></p>` : null}
     </section>
-    ${inline ? html`<section class="inbox-reader">
-      <div class="inbox-actions"><button class="btn sm" onClick=${closePanel}>← Inbox</button><span></span>
-        ${agent?.facts?.you?.dismissible ? html`<button class="btn sm" disabled=${busy} title="You answered elsewhere; clear the question" onClick=${answered}>✓ Answered</button>` : null}
-        ${selected ? html`<button class="btn sm" disabled=${busy} onClick=${done}>Done <kbd>e</kbd></button>` : null}
-        ${selected ? html`<button class="btn sm" disabled=${busy} onClick=${() => archive()}>${selected.folded_by === 'archived' ? 'Unarchive' : 'Archive'} <kbd>y</kbd></button>` : null}
-        ${agent && agent.state !== 'stopped' ? retiring
-          ? html`<span class="confirm">Retire ${agent.name}?
-              <button class="btn sm danger" disabled=${busy} onClick=${retire}>Retire</button>
-              <button class="btn sm" onClick=${() => setRetiring(false)}>Cancel</button></span>`
-          : html`<button class="btn sm" onClick=${() => setRetiring(true)}>Retire…</button>` : null}</div>
-      <${Thread} key=${openRef} id=${threadId} workKey=${workKey} agent=${agent} />
-    </section>` : null}
+    <section class="inbox-reader">
+      ${openRef ? html`<${Thread} key=${openRef} id=${threadId} workKey=${workKey} agent=${agent} controls=${bar} focusReply=${focusReply} screen=${section} />` : empty}
+    </section>
   </div>`;
 }
 
-export function Thread({ id, workKey, controls, agent, embedded = false, empty = null }) {
+export function Thread({ id, workKey, controls, agent, embedded = false, empty = null, focusReply = false, screen = null }) {
   const endpoint = workKey ? `/inbox/thread/${encodeURIComponent(workKey)}` : `/inbox/agent/${encodeURIComponent(id)}`;
-  const [data, error, reload] = usePoll(() => api(`${endpoint}?format=json`), 30000, [endpoint]);
+  const [data, error, reload] = usePoll(() => api(`${endpoint}?format=json`, screen ? { headers: { 'x-sm-screen': screen } } : {}), 30000, [endpoint]);
   const [body, setBody] = useState('');
   const [quotes, setQuotes] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -176,6 +259,8 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
   const [targetId, setTargetId] = useState(null);
   const attempt = useRef(null);
   const items = useRef(null);
+  const reply = useRef(null);
+  const firstLoad = useRef(true);
   const scrollOnLoad = useRef(true);
   const pinned = useRef(false);
   // Loading a thread marks its messages and follows read (sm#2699's badge).
@@ -202,11 +287,16 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
     if (data && scrollOnLoad.current && items.current) {
       const at = new URLSearchParams(location.search).get('at');
       const target = at && [...items.current.querySelectorAll('[id]')].find(node => node.id === at);
+      // An explicit `at=` wins; else the message that waits on you (B.2); else the bottom.
+      const waits = !target && firstLoad.current && data.waiting_item_id && items.current.querySelector('.thread-waits');
       if (target) {
         target.scrollIntoView({block:'center'});
         target.classList.add('thread-highlight');
         setTimeout(() => target.classList.remove('thread-highlight'), 2000);
-      } else { items.current.scrollTop = items.current.scrollHeight; pinned.current = true; }
+      } else if (waits) waits.scrollIntoView({block:'center'});
+      else { items.current.scrollTop = items.current.scrollHeight; pinned.current = true; }
+      if (focusReply && firstLoad.current) reply.current?.focus({preventScroll:true});
+      firstLoad.current = false;
       scrollOnLoad.current = false;
     }
   }, [data]);
@@ -221,6 +311,11 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
   useLayoutEffect(() => {
     if (pinned.current && items.current) items.current.scrollTop = items.current.scrollHeight;
   }, [!!agent]);
+  // The newest item that makes the thread wait carries the magenta rule (C.5);
+  // the agent panel's embedded thread stays as it was.
+  const wid = embedded ? null : data?.waiting_item_id;
+  const waits = item => !!wid && (item.id === wid || (item.html || '').includes(`id="${wid}"`));
+  const waitsLabel = html`<span class="thread-waits-label">Waiting on you</span>`;
   const quote = e => {
     const link = e.target.closest('a');
     if (link) {
@@ -247,7 +342,7 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
     try {
       // An agent's thread may be a ticket's work thread; only its send honours the chosen recipient.
       const sendPath = data?.thread_key ? `/inbox/thread/${encodeURIComponent(data.thread_key)}/send` : `${endpoint}/send`;
-      await write(sendPath, {...payload, submission_id: attempt.current.id});
+      await inboxWrite(sendPath, {...payload, submission_id: attempt.current.id});
       scrollOnLoad.current = true;
       attempt.current = null; setBody(''); setQuotes([]); reload();
     } catch (e) { setFailure(e.message); }
@@ -256,7 +351,8 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
   // An agent that has sent nothing yet has no thread; the host shows what it offers instead.
   if (empty && error?.status === 404 && !data) return empty;
   return html`<section class=${`thread-reader${embedded ? ' embedded' : ''}`}>
-    ${embedded ? null : html`<div class="reader-bar"><strong class="reader-title">${data?.title || 'Thread'}</strong><span>${data?.status}</span>${controls}</div>`}
+    ${embedded ? null : typeof controls === 'function' ? html`<div class="reader-bar">${controls(data)}</div>`
+      : html`<div class="reader-bar"><strong class="reader-title">${data?.title || 'Thread'}</strong><span>${data?.status}</span>${controls}</div>`}
     ${agent ? html`<div class="thread-links"><${Links} ticket=${(agent.claims || []).find(item => item.kind === 'ticket')}
       prs=${(agent.claims || []).filter(item => item.kind === 'pr')}
       agent=${{ id: agent.id, name: agent.name, provider: agent.provider, fact: factText(agent.facts) }}
@@ -269,7 +365,8 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
     <div class="thread-items" ref=${items} onClick=${quote}>${(data?.items || []).map((item,i) => {
       if (item.type === 'doc_revision') {
         const doc = docRevision(item);
-        return html`<div key=${i} class="thread-doc-card">
+        return html`<div key=${i} id=${item.id || null} class=${`thread-doc-card${waits(item) ? ' thread-waits' : ''}`}>
+          ${waits(item) ? waitsLabel : null}
           <span class="thread-sender">${item.sender?.name || 'Document'} · ${new Date(item.at).toLocaleString()}</span>
           <strong>${doc?.title || 'Document revision'}</strong>
           <small>${item.pr ? `PR #${item.pr} · ` : ''}${item.sha?.slice(0, 7) || ''} · ${item.review_state === 'requested' ? 'Review requested' : 'Published'}</small>
@@ -277,7 +374,8 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
         </div>`;
       }
       const sender = item.sender?.name && !/class="[^"]*\bme\b/.test(item.html);
-      return html`<div key=${i} class="thread-entry">
+      return html`<div key=${i} class=${`thread-entry${waits(item) ? ' thread-waits' : ''}`}>
+        ${waits(item) ? waitsLabel : null}
         ${sender ? html`<span class="thread-sender">${item.sender.name}</span>` : null}
         ${item.type === 'turn'
           ? html`<div class="b turn"><div class="lbl">${item.finished === false ? 'Reply' : 'Last turn'} · ${new Date(item.at).toLocaleTimeString([], {hour:'numeric', minute:'2-digit'})}</div><div class="md" dangerouslySetInnerHTML=${{__html:safeThreadHtml(item.html)}} /></div>`
@@ -290,7 +388,7 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
       ${data?.can_send ? html`${options.length > 1 ? html`<label class="thread-target">Reply to <select aria-label="Reply to" value=${target?.id} disabled=${busy} onChange=${e => setTargetId(e.target.value)}>
           ${options.map(option => html`<option value=${option.id} disabled=${!option.can_send}>${option.name}${option.restores ? ' · restores' : option.status === 'ended' ? ' · ended' : ''}</option>`)}</select></label>` : null}
         ${replyTo?.restores ? html`<p class="thread-reply-hint">${target?.name || replyTo.name} retired at ${replyTime(replyTo.retired_at)}; replying brings it back.</p>` : null}
-        <textarea aria-label="Reply" placeholder=${`Write to ${replyTo?.name || 'agent'}… Click a paragraph to quote it.`} value=${body} disabled=${busy} onInput=${e => setBody(e.target.value)} />
+        <textarea ref=${reply} aria-label="Reply" placeholder=${`Write to ${replyTo?.name || 'agent'}… Click a paragraph to quote it.`} value=${body} disabled=${busy} onInput=${e => setBody(e.target.value)} />
         <button class="btn pri" disabled=${busy || (!body.trim() && !quotes.length)} onClick=${send}>${busy ? 'Sending…' : 'Send'}</button>` : html`<p>No agent is left to reply to.</p>`}
       ${failure ? html`<p role="alert">${failure}</p>` : null}
     </div>
