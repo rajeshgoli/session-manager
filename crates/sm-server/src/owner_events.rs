@@ -395,7 +395,8 @@ pub fn parse_nav(value: Option<&str>) -> (Option<String>, Option<String>) {
         );
     }
     match value {
-        "push" | "launch" | "link" | "nav" => (Some(value.to_owned()), None),
+        // `badge`: a click in the web's top-right waiting menu (sm#2700 B.9).
+        "push" | "launch" | "link" | "nav" | "badge" => (Some(value.to_owned()), None),
         _ => (None, None),
     }
 }

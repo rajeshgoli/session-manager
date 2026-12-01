@@ -200,7 +200,7 @@ fn nav_header_values() {
         parse_nav(Some("push:n_442")),
         (Some("push".into()), Some("n_442".into()))
     );
-    for value in ["launch", "link", "nav"] {
+    for value in ["launch", "link", "nav", "badge"] {
         assert_eq!(parse_nav(Some(value)), (Some(value.into()), None));
     }
     for value in [None, Some("deep"), Some("")] {

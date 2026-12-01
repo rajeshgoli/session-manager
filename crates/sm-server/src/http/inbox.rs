@@ -14,6 +14,7 @@ use super::messages::{
 use super::*;
 pub(super) mod alerts;
 pub(super) mod board_pings;
+pub(super) mod waiting;
 pub(super) mod work_threads;
 use crate::owner_doc_render::{inline_json, render_markdown_with_lines};
 use crate::owner_docs::{
@@ -104,6 +105,9 @@ pub(super) struct InboxRow {
     pub author: Option<String>,
     /// `blocked` (sm#2494), `needs_you`, `finished`, `new` or `earlier`.
     pub group: &'static str,
+    /// `group` before folding: a folded row's `group` is `folded`.
+    #[serde(skip)]
+    pub unfolded_group: &'static str,
     pub preview: String,
     pub newest_at: String,
     pub message_count: usize,
@@ -302,6 +306,7 @@ impl World {
                     pr_number: summary.doc.pr_number,
                     author: author.clone(),
                     group,
+                    unfolded_group: group,
                     preview: doc_preview(summary, fact.latest_verdict.as_deref()),
                     done: is_done(&marks, items),
                     newest_at,
@@ -375,11 +380,27 @@ pub(super) struct InboxQuery {
     filter: Option<String>,
     #[serde(default)]
     format: Option<String>,
+    /// `2`: the waiting list plus paged, searchable history (sm#2700 C.3).
+    #[serde(default)]
+    layout: Option<String>,
+    /// History cursor, exclusive: `<newest_at>|<thread_key>`.
+    #[serde(default)]
+    before: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    q: Option<String>,
+    /// `doc`: threads holding at least one doc.
+    #[serde(default)]
+    kind: Option<String>,
 }
 
-/// The rows a filter shows, in order, plus the badge values (which always
-/// count the Open list).
-/// The rows a filter shows and the Open badge values.
+/// History rows one `layout=2` page returns by default, and at most.
+const PAGE_DEFAULT: usize = 50;
+const PAGE_MAX: usize = 200;
+
+/// The rows a filter shows and the Open badge values (which always count
+/// the Open list).
 struct Listing {
     rows: Vec<InboxRow>,
     needs_you_count: usize,
@@ -387,29 +408,54 @@ struct Listing {
     has_new: bool,
 }
 
-fn inbox_listing(state: &AppState, filter: &str) -> Result<Listing, ApiError> {
+/// Every thread row, plus the Board row when a board event pinged this week.
+fn all_rows(state: &AppState) -> Result<Vec<InboxRow>, ApiError> {
     let mut rows = ThreadCatalog::load(state)?.rows(state)?;
     rows.extend(board_pings::board_row(state)?);
-    let cutoff = format_ts(OffsetDateTime::now_utc() - OPEN_WINDOW);
-    // Needs-you and unread Finished threads stay open until dealt with; an
-    // unread doc or message older than the window leaves Open (the Docs list
-    // keeps every doc).
-    let open = |row: &InboxRow| {
-        row.group == "folded"
-            || (!row.done
-                && (matches!(row.group, "blocked" | "needs_you" | "finished")
-                    || row.newest_at >= cutoff))
-    };
-    // Blocked threads count as needing the owner too.
-    let needs_you_count = rows
+    Ok(rows)
+}
+
+/// Whether a row is on the Open list. Needs-you and unread Finished threads
+/// stay open until dealt with; an unread doc or message older than the
+/// window leaves Open (the Docs list keeps every doc).
+fn is_open(row: &InboxRow, cutoff: &str) -> bool {
+    row.group == "folded"
+        || (!row.done
+            && (matches!(row.group, "blocked" | "needs_you" | "finished")
+                || row.newest_at.as_str() >= cutoff))
+}
+
+fn open_cutoff() -> String {
+    format_ts(OffsetDateTime::now_utc() - OPEN_WINDOW)
+}
+
+/// The Open list in its order: group, then newest first.
+fn open_rows<'a>(rows: &'a [InboxRow], cutoff: &str) -> Vec<&'a InboxRow> {
+    let mut open: Vec<&InboxRow> = rows.iter().filter(|row| is_open(row, cutoff)).collect();
+    open.sort_by(|a, b| {
+        group_rank(a.group)
+            .cmp(&group_rank(b.group))
+            .then_with(|| b.newest_at.cmp(&a.newest_at))
+    });
+    open
+}
+
+/// `needs_you_count`, `blocked_count` and `has_new` over the Open list.
+/// Blocked threads count as needing the owner too.
+fn badge_values(open: &[&InboxRow]) -> (usize, usize, bool) {
+    let needs_you = open
         .iter()
-        .filter(|row| open(row) && matches!(row.group, "blocked" | "needs_you"))
+        .filter(|row| matches!(row.group, "blocked" | "needs_you"))
         .count();
-    let has_new = rows.iter().any(|row| open(row) && row.group == "new");
-    let blocked_count = rows
-        .iter()
-        .filter(|row| open(row) && row.group == "blocked")
-        .count();
+    let blocked = open.iter().filter(|row| row.group == "blocked").count();
+    let has_new = open.iter().any(|row| row.group == "new");
+    (needs_you, blocked, has_new)
+}
+
+fn inbox_listing(state: &AppState, filter: &str) -> Result<Listing, ApiError> {
+    let rows = all_rows(state)?;
+    let cutoff = open_cutoff();
+    let (needs_you_count, blocked_count, has_new) = badge_values(&open_rows(&rows, &cutoff));
     let newest_first = |a: &InboxRow, b: &InboxRow| b.newest_at.cmp(&a.newest_at);
     let mut rows: Vec<InboxRow> = match filter {
         "done" => rows
@@ -420,7 +466,10 @@ fn inbox_listing(state: &AppState, filter: &str) -> Result<Listing, ApiError> {
             .into_iter()
             .filter(|row| row.doc_id.is_some())
             .collect(),
-        _ => rows.into_iter().filter(|row| open(row)).collect(),
+        _ => rows
+            .into_iter()
+            .filter(|row| is_open(row, &cutoff))
+            .collect(),
     };
     if filter == "open" {
         rows.sort_by(|a, b| {
@@ -438,6 +487,108 @@ fn inbox_listing(state: &AppState, filter: &str) -> Result<Listing, ApiError> {
         blocked_count,
         has_new,
     })
+}
+
+/// Whether a row matches a search: title, preview, agents, repo, or the
+/// ticket or PR number (`412` and `#412` both match).
+fn matches_query(row: &InboxRow, query: &str) -> bool {
+    let mut haystack = format!(
+        "{}\n{}\n{}\n{}",
+        row.title,
+        row.preview,
+        row.agents.join("\n"),
+        row.repo
+    );
+    if let Some((_, number)) = row.thread_key.rsplit_once('#') {
+        haystack.push_str(&format!("\n#{number}"));
+    }
+    if let Some(number) = row.pr_number {
+        haystack.push_str(&format!("\n#{number}"));
+    }
+    haystack.to_lowercase().contains(&query.to_lowercase())
+}
+
+/// `GET /inbox?format=json&layout=2` (sm#2700 C.3): what waits on the
+/// owner, then every other thread newest first, a page at a time.
+fn inbox_layout_two(state: &AppState, query: &InboxQuery) -> Result<Value, ApiError> {
+    let search = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let docs_only = match query.kind.as_deref() {
+        None | Some("") => false,
+        Some("doc") => true,
+        Some(_) => return Err(bad_request("kind must be doc")),
+    };
+    let limit = query.limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX);
+    let before = query
+        .before
+        .as_deref()
+        .filter(|before| !before.is_empty())
+        .map(|before| match before.split_once('|') {
+            Some((at, key)) => (norm(at), key.to_owned()),
+            None => (norm(before), String::new()),
+        });
+    let rows = all_rows(state)?;
+    let cutoff = open_cutoff();
+    let open = open_rows(&rows, &cutoff);
+    let (needs_you_count, blocked_count, has_new) = badge_values(&open);
+    let watch = super::watch::watch_state(state, &super::watch::WatchParams::default())?;
+    let sessions = watch["sessions"].as_array().map_or(&[][..], Vec::as_slice);
+    let waiting = waiting::waiting_items(sessions, &open, &board_pings::unread_pinged(state)?);
+    // A thread's tone: red when any of its items is blocked.
+    let mut tones: BTreeMap<&str, &str> = BTreeMap::new();
+    for item in &waiting {
+        if let Some(key) = item.thread_key.as_deref() {
+            let tone = tones.entry(key).or_insert(item.tone);
+            if item.tone == "red" {
+                *tone = "red";
+            }
+        }
+    }
+    let searching = search.is_some() || docs_only;
+    let mut history: Vec<&InboxRow> = rows
+        .iter()
+        .filter(|row| row.kind != "board")
+        .filter(|row| searching || !tones.contains_key(row.thread_key.as_str()))
+        .filter(|row| !docs_only || row.doc_id.is_some())
+        .filter(|row| search.is_none_or(|q| matches_query(row, q)))
+        .filter(|row| {
+            before.as_ref().is_none_or(|(at, key)| {
+                (row.newest_at.as_str(), row.thread_key.as_str()) < (at.as_str(), key.as_str())
+            })
+        })
+        .collect();
+    history.sort_by(|a, b| {
+        b.newest_at
+            .cmp(&a.newest_at)
+            .then_with(|| b.thread_key.cmp(&a.thread_key))
+    });
+    let next_before = (history.len() > limit).then(|| {
+        format!(
+            "{}|{}",
+            history[limit - 1].newest_at,
+            history[limit - 1].thread_key
+        )
+    });
+    history.truncate(limit);
+    let rows: Vec<Value> = history
+        .into_iter()
+        .map(|row| {
+            let mut value = serde_json::to_value(row)?;
+            value["unread"] = json!(!row.done && matches!(row.unfolded_group, "new" | "finished"));
+            value["waiting_tone"] = json!(tones.get(row.thread_key.as_str()));
+            Ok(value)
+        })
+        .collect::<Result<_, serde_json::Error>>()?;
+    let mut body = json!({
+        "rows": rows,
+        "next_before": next_before,
+        "needs_you_count": needs_you_count,
+        "blocked_count": blocked_count,
+        "has_new": has_new,
+    });
+    if !searching {
+        body["waiting"] = json!(waiting);
+    }
+    Ok(body)
 }
 
 fn html(body: String) -> Response {
@@ -469,8 +620,22 @@ pub(super) async fn get_inbox(
     if let Some(shell) = web::shell_page(&state, &request) {
         return Ok(shell);
     }
+    let json_format = query.format.as_deref() == Some("json") || web::wants_json(&request);
+    match query.layout.as_deref() {
+        None | Some("") => {}
+        Some("2") if json_format => {
+            let body = inbox_layout_two(&state, &query)?;
+            return Ok((
+                [(CACHE_CONTROL, "private, no-cache".to_owned())],
+                Json(body),
+            )
+                .into_response());
+        }
+        Some("2") => {}
+        Some(_) => return Err(bad_request("layout must be 2")),
+    }
     let listing = inbox_listing(&state, filter)?;
-    if query.format.as_deref() == Some("json") || web::wants_json(&request) {
+    if json_format {
         return Ok(Json(json!({
             "filter": filter,
             "needs_you_count": listing.needs_you_count,

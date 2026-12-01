@@ -284,7 +284,7 @@ function App() {
   // Pages without a New agent button (the terminal, Notes) still open the sheet, at the top right.
   const barHost = term || page === 'notes';
   // The top-right corner every page shares (sm#2699): what waits on you, then the moon.
-  const corner = html`<${WaitingBadge} sessions=${sessions} /><${MoonButton} />`;
+  const corner = html`<${WaitingBadge} /><${MoonButton} />`;
   const closePalette = () => { setPalette(false); if (term) setTimeout(() => activeTerminal.focus(), 0); };
   return html`<div class=${cls} style=${`--panel-w:${clampWidth(layout.panel_width_rem)}rem`}>
       <${Sidebar} page=${page} termId=${termId} watch=${watch} folded=${folded} arrangement=${arrangement[arrangeKind(kind)]}
@@ -395,7 +395,7 @@ function useRailData() {
   // The rail's counters are the shell's own reads, never the owner's (spec 2170 A.5).
   const [, , reloadQueue] = usePoll(async () => setShared('queue', await api('/client/queue')), 30000, [], { background: true });
   useEffect(() => bus.on('queue-changed', reloadQueue), [reloadQueue]);
-  const [, , reloadInbox] = usePoll(async () => setShared('inbox', await api('/inbox?format=json')), 30000, [], { background: true });
+  const [, , reloadInbox] = usePoll(async () => setShared('inbox', await api('/inbox?format=json&layout=2')), 30000, [], { background: true });
   // Opening a thread marks it read; the top-right badge follows without waiting for the next poll.
   useEffect(() => bus.on('inbox-changed', reloadInbox), [reloadInbox]);
   usePoll(async () => setShared('board_badge', await api('/client/board/badge')), 30000, [], { background: true });
@@ -482,7 +482,7 @@ function badges(queue, inbox, board) {
     out.queue = { count: waiting.length, text: `${(queue.running || []).length} · ${waiting.length}`, tone: long ? 'amber' : '' };
   }
   // A blocked agent (sm#2494) turns the badge red.
-  const blocked = (inbox?.rows || []).some((row) => row.group === 'blocked');
+  const blocked = (inbox?.blocked_count || 0) > 0;
   if (inbox) out.inbox = { count: inbox.needs_you_count || 0, tone: blocked ? 'red' : inbox.needs_you_count ? 'magenta' : '' };
   return out;
 }
@@ -534,7 +534,7 @@ function Sidebar({ page, termId, watch, folded, arrangement, setFolded, swap, on
   const { groups } = switcherGroups(sessions, current, idleOpen);
   const agents = sessions.filter((s) => !isShell(s) && live(s));
   const needs = agents.filter((s) => ['blocked', 'you'].includes(s.attention?.section)).length;
-  const signal = agents.some((s) => s.attention?.section === 'blocked') || (inbox?.rows || []).some((row) => row.group === 'blocked') ? 'red'
+  const signal = agents.some((s) => s.attention?.section === 'blocked') || (inbox?.blocked_count || 0) > 0 ? 'red'
     : needs || inbox?.needs_you_count ? 'magenta' : '';
   useEffect(() => () => clearTimeout(timer.current), []);
   useEffect(() => { if (folded) setCard(null); }, [folded]);
@@ -657,7 +657,7 @@ function TopBar({ page, offline, stale, onSearch, creating, setCreating, newAgen
     ${offline ? html`<span class="offline" role="status">Offline, retrying</span>` : null}
     ${stale ? html`<button type="button" class="stale-build" onClick=${() => location.reload()}>sm was updated · Reload</button>` : null}
     ${hidden.length ? html`<${HiddenShells} shells=${hidden} onChanged=${reload} />` : null}
-    <${WaitingBadge} sessions=${doc?.sessions} />
+    <${WaitingBadge} />
     <${MoonButton} />
     <${BugButton} page=${current.label} />
     ${page === 'notes'
