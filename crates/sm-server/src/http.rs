@@ -22802,7 +22802,10 @@ mod tests {
         // The document view (2543 F.1) is a shell path only; `/docs/…` keeps its page.
         let response = app.clone().oneshot(app_host("/read/docs/x")).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        for uri in ["/inbox", "/history", "/guestbook"] {
+        let response = app.clone().oneshot(app_host("/inbox")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        for uri in ["/history", "/guestbook"] {
             let response = app.clone().oneshot(app_host(uri)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{uri}");
             let html = body_text(response).await;
