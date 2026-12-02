@@ -27,7 +27,7 @@ function sockets() {
     constructor(url) {
       this.url = url; this.readyState = 0; window.sockets.push(this);
       setTimeout(() => {
-        if (window.failDirect) { this.readyState = 3; this.onclose({ code: 1006 }); return; }
+        if (window.failDirect === true || (window.failDirect === 'once' && window.sockets.length === 1)) { this.readyState = 3; this.onclose({ code: 1006 }); return; }
         this.readyState = 1; this.onopen();
       }, 5);
     }
@@ -216,15 +216,15 @@ for (const colorScheme of ['light', 'dark']) for (const width of [390, 1440]) te
   } finally { await browser.close(); }
 });
 
-for (const failDirect of [false, true]) test(`Home shell attaches directly; failure never opens public relay: ${failDirect}`, async () => {
+for (const failDirect of [false, true, 'once']) test(`Home shell attaches directly; failure never opens public relay: ${failDirect}`, async () => {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
     const { page, errors } = await setup(browser, { home: true, failDirect });
     await page.goto(`${ORIGIN}/terminal/term-abcd`);
-    if (failDirect) await page.getByRole('heading', { name: 'Connect to your shell' }).waitFor();
+    if (failDirect === true) await page.getByRole('heading', { name: 'Connect to your shell' }).waitFor();
     else await page.waitForSelector('[data-connection="Live"]');
     const urls = await page.evaluate(() => window.sockets.map(s => s.url));
-    assert.deepEqual(urls, ['ws://localhost:8420/client/terminal']);
+    assert.deepEqual(urls, Array(failDirect ? 2 : 1).fill('ws://localhost:8420/client/terminal'));
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -232,7 +232,8 @@ for (const failDirect of [false, true]) test(`Home shell attaches directly; fail
 test('Agent New shell here follows Clone, reports cap, then opens shell from that session', async () => {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
-    const { page, requests, state, errors } = await setup(browser);
+    const { page, requests, state, errors } = await setup(browser, { home: true });
+    state.sessions = [row('agent')];
     await page.goto(`${ORIGIN}/terminal/agent`);
     await page.waitForSelector('[data-connection="Live"]');
     await page.getByRole('button', { name: 'More', exact: true }).click();
@@ -242,8 +243,13 @@ test('Agent New shell here follows Clone, reports cap, then opens shell from tha
     await page.getByRole('button', { name: 'New shell here', exact: true }).click();
     await page.getByText(/Too many open shells.*term-old/).waitFor();
     state.createError = null;
+    let releaseWatch;
+    state.watchWait = new Promise(resolve => { releaseWatch = resolve; });
     await page.getByRole('button', { name: 'New shell here', exact: true }).click();
     await page.waitForURL('**/terminal/term-abcd');
+    await page.waitForSelector('[data-connection="Live"]');
+    state.sessions.push(row('term-abcd', true));
+    releaseWatch();
     assert.deepEqual(requests.filter(r => r.path === '/terminals').at(-1).body, { from_session: 'agent' });
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }

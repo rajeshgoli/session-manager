@@ -109,10 +109,22 @@ pub(super) async fn create(
         "cli"
     };
     let payload = body(request).await?;
-    board::blocking(&state, move |state| {
+    let response = board::blocking(&state, move |state| {
         create_locked(state, &payload, owner, device, via)
     })
-    .await
+    .await?;
+    if via == "web" && response.status() == StatusCode::CREATED {
+        // The browser only needs tmux. Recheck the current SSH policy under
+        // the lifecycle lock in case the shell was closed in the meantime.
+        tokio::task::spawn_blocking(move || {
+            let _gate = state
+                .plain_terminal_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            reconcile_shell_ssh(&state);
+        });
+    }
+    Ok(response)
 }
 
 fn create_locked(
@@ -222,12 +234,18 @@ fn create_locked(
         store.retire(&t.id, "tmux_gone")?;
         return Err(e.into());
     }
-    if let Err(e) = ssh_transport::reconcile_locked(state, false) {
-        eprintln!("shell SSH listener: {e:#}");
+    if via != "web" {
+        reconcile_shell_ssh(state);
     }
     // No push: the owner just opened it, so a phone alert tells them nothing
     // (sm#2697). SSH logins over the tunnel still push.
     Ok((StatusCode::CREATED,Json(json!({"id":t.id,"tmux_session":t.tmux_session,"cwd":t.cwd,"tmux_socket_name":state.runtime().socket_name()}))).into_response())
+}
+
+fn reconcile_shell_ssh(state: &AppState) {
+    if let Err(e) = ssh_transport::reconcile_locked(state, false) {
+        eprintln!("shell SSH listener: {e:#}");
+    }
 }
 
 pub(super) async fn retire(

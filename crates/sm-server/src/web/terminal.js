@@ -445,12 +445,20 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       timer = setTimeout(() => connect(), Math.min(10000, 500 * 2 ** Math.min(retries++, 5)));
     };
     // A direct socket that ends before attaching uses a fresh ticket through the relay (G4).
+    let retriedShell = false;
+    const retryShell = () => {
+      if (retriedShell) return false;
+      retriedShell = true;
+      timer = setTimeout(() => connect(), 250);
+      return true;
+    };
     const fallback = (ws, instance, message = 'The local connection ended before the shell could open.') => {
       clearTimeout(handshakeTimer);
       if (switching) directSwitch = false;
       if (socket === ws) socket = null;
       ws.close();
       rememberRoute(session(), 'relay', instance, Date.now());
+      if (shell && retryShell()) return;
       if (shell) { setDirectError(message); setAway(true); setConnection('SSH'); return; }
       connect(true);
     };
@@ -489,6 +497,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
         samples = [];
         setRoute({ label: chosen.label, samples });
         if (shell && !shellBrowserAllowed(chosen)) {
+          if (retryShell()) return;
           setAway(true); setConnection('SSH'); return;
         }
         const ws = new WebSocket(chosen.url);
@@ -517,6 +526,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
           try { frame = JSON.parse(event.data); } catch { return; }
           if (frame.type === 'status' && frame.state === 'attached') {
             clearTimeout(handshakeTimer);
+            retriedShell = false;
             attached = true; live = true; retries = 0; setConnection('Live'); focus();
             stopPing(); ping(); pinger = setInterval(ping, PING_MS);
             switching = false;

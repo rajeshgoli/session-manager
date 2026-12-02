@@ -1,6 +1,6 @@
 // Plain shell presentation and owner actions (plain_terminal_memo, appendix C).
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { html, api, age, basename, navigate, Popover, Icon, toast } from './ui.js';
+import { html, api, bus, age, basename, navigate, Popover, Icon, toast } from './ui.js';
 
 export const isShell = row => row?.kind === 'shell';
 // The server allows this many characters in a shell name.
@@ -50,6 +50,10 @@ export function shellError(error) {
 }
 export async function createShell(body) {
   const result = await api('/terminals', { method: 'POST', body });
+  bus.emit('shell-created', {
+    id: result.id, kind: 'shell', state: 'idle', working_dir: result.cwd,
+    name: body.name?.trim() || `zsh · ${basename(result.cwd)}`, named: !!body.name?.trim(),
+  });
   navigate(`/terminal/${encodeURIComponent(result.id)}`);
   return result;
 }
