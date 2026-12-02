@@ -52,6 +52,14 @@ function useTabCount(count) {
   }, [count]);
 }
 
+/** Only acknowledge a badge click once the shell commits the requested URL. */
+export async function openBadgeItem(item) {
+  clientNav.state.pending = 'badge';
+  const path = item.badge_open || item.open;
+  await Promise.all(bus.request('navigate', path));
+  if (location.href === new URL(path, location.origin).href) markBadgeSeen(item);
+}
+
 /** The badge and its menu. Mounted in each page's top-right corner. */
 export function WaitingBadge() {
   const inbox = useShared('inbox');
@@ -74,10 +82,7 @@ export function WaitingBadge() {
   // The page's first request after the click says it came from the badge (B.9).
   const go = async (item) => {
     setOpen(false);
-    clientNav.state.pending = 'badge';
-    const path = item.badge_open || item.open;
-    await Promise.all(navigate(path));
-    if (location.href === new URL(path, location.origin).href) markBadgeSeen(item);
+    await openBadgeItem(item);
     setTimeout(() => bus.emit('inbox-changed'), 3000);
   };
   const toggle = () => { setNow(Date.now()); setOpen(!open); };

@@ -16,7 +16,7 @@ function load(path) {
 const waiting = load(`${root}/waiting.js`);
 await waiting.link((name, parent) => load(name === 'preact' ? `${root}/vendor/preact.module.js` : name === 'preact/hooks' ? `${root}/vendor/hooks.module.js` : name === 'htm' ? `${root}/vendor/htm.module.js` : resolve(dirname(parent.identifier), name)));
 await waiting.evaluate();
-const { waitingItems, countedTitle, markBadgeSeen } = waiting.namespace;
+const { waitingItems, countedTitle, markBadgeSeen, openBadgeItem } = waiting.namespace;
 
 test('the badge shows the server\'s waiting list in the server\'s order', () => {
   // The server computes the rule and the order (sm#2700 C.1); the web adds nothing.
@@ -44,4 +44,27 @@ test('opening a notification hides only that occurrence across later polls', () 
   assert.deepEqual(waitingItems({ waiting: [{ ...item }, other] }), [other]);
   const next = { ...item, badge_open: item.badge_open.replace('first', 'second') };
   assert.deepEqual(waitingItems({ waiting: [next] }), [next]);
+});
+
+test('a badge click waits for the real navigation handler and preserves unread on cancellation', async () => {
+  const { bus } = load(`${root}/ui.js`).namespace;
+  const item = { key: 'agent:click', badge_open: '/terminal/click?open=thread:click&at=id' };
+  const previous = globalThis.location;
+  globalThis.location = new URL('https://sm.example.com/inbox');
+  let allow = false;
+  const off = bus.on('navigate', async path => {
+    await Promise.resolve();
+    if (allow) globalThis.location = new URL(path, location.origin);
+  });
+  try {
+    await openBadgeItem(item);
+    assert.deepEqual(waitingItems({ waiting: [item] }), [item]);
+    allow = true;
+    await openBadgeItem(item);
+    assert.deepEqual(waitingItems({ waiting: [item] }), []);
+  } finally {
+    off();
+    if (previous === undefined) delete globalThis.location;
+    else globalThis.location = previous;
+  }
 });
