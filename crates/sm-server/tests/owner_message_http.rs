@@ -1232,6 +1232,16 @@ async fn one_waiting_list_blocked_first_then_newest() {
         ],
         "{listing:#}"
     );
+    let blocked = waiting[0]["badge_open"].as_str().unwrap();
+    assert!(
+        blocked.starts_with("/terminal/blk00001?open=thread:blk00001&at=msg_"),
+        "{blocked}"
+    );
+    let review = waiting[3]["badge_open"].as_str().unwrap();
+    assert!(
+        review.starts_with("/read/docs/widgets/docs/guide.md?version="),
+        "{review}"
+    );
     assert_eq!(waiting[0]["what"], "Which venue?");
     assert_eq!(waiting[0]["open"], "/inbox?open=work:agent:blk00001");
     assert_eq!(waiting[0]["thread_key"], "agent:blk00001");

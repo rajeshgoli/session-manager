@@ -1,7 +1,8 @@
 // The document view (2543 F): a same-origin document fills the main area under
 // a bar that matches the terminal's. The document keeps its own review sheet.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { html, openPanel, navigate, readHref, readerPath, openReader, Icon } from './ui.js';
+import { html, openPanel, navigate, readHref, readerPath, openReader, Icon, useShared } from './ui.js';
+import { markBadgeSeen } from './waiting.js';
 import { openInClaude, SECTION_TONE } from './agents.js';
 import { BugButton } from './bug.js';
 import { followReaderTheme } from './reader-theme.js';
@@ -72,6 +73,13 @@ export function Reader({ id, watch, moon = null }) {
   const [src] = useState(() => readerPath(id));
   const [current, setCurrent] = useState(id);
   const [doc, setDoc] = useState(null);
+  const inbox = useShared('inbox');
+  useEffect(() => {
+    if (!doc?.docId) return;
+    for (const item of inbox?.waiting || []) {
+      if (item.kind === 'review' && item.badge_open === readHref(current)) markBadgeSeen(item);
+    }
+  }, [inbox, current, doc]);
   const [replies, setReplies] = useState(0);
   // The review client's state, posted whenever it would have redrawn its own bar (sm#2568).
   const [review, setReview] = useState(null);

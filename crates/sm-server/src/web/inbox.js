@@ -299,13 +299,15 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
     || options.find(option => option.can_send);
   const target = options.find(option => option.id === targetId && option.can_send) || defaultTarget;
   const replyTo = target ? { name: target.recipient_name || target.name, restores: target.restores, retired_at: target.retired_at } : data?.reply_to;
+  const at = new URLSearchParams(location.search).get('at');
+  const lastAnchor = useRef(null);
   useLayoutEffect(() => {
-    if (data && scrollOnLoad.current && items.current) {
-      const at = new URLSearchParams(location.search).get('at');
+    if (data && items.current && (scrollOnLoad.current || (at && at !== lastAnchor.current))) {
       const target = at && [...items.current.querySelectorAll('[id]')].find(node => node.id === at);
       // An explicit `at=` wins; else the message that waits on you (B.2); else the bottom.
       const waits = !target && firstLoad.current && data.waiting_item_id && items.current.querySelector('.thread-waits');
       if (target) {
+        lastAnchor.current = at;
         target.scrollIntoView({block:'center'});
         target.classList.add('thread-highlight');
         setTimeout(() => target.classList.remove('thread-highlight'), 2000);
@@ -315,7 +317,7 @@ export function Thread({ id, workKey, controls, agent, embedded = false, empty =
       firstLoad.current = false;
       scrollOnLoad.current = false;
     }
-  }, [data]);
+  }, [data, at]);
   // Keep the newest message in view when the links row arrives above the
   // thread while the reader is at the bottom.
   useEffect(() => {

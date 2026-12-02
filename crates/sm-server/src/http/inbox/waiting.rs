@@ -20,8 +20,11 @@ pub(super) struct WaitingItem {
     pub at: String,
     /// `red` for blocked, else `magenta`.
     pub tone: &'static str,
-    /// The path the badge menu and the Inbox both open.
+    /// The path opened from the Inbox.
     pub open: String,
+    /// Direct destination from the web badge when it differs from the Inbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge_open: Option<String>,
     pub thread_key: Option<String>,
     pub session_id: Option<String>,
     /// What ✓ Clear calls: `answered` (`POST /sessions/<id>/needs-you/answered`),
@@ -169,7 +172,34 @@ pub(super) fn waiting_items(
         } else {
             (inbox_path(&format!("thread:{id}")), None)
         };
+        let terminal = format!("/terminal/{}", encode_component(&id));
+        let badge_open = match kind {
+            "review" => session["docs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|doc| doc["id"] == you["doc_id"])
+                .and_then(|doc| doc["reader_path"].as_str())
+                .map(|path| format!("/read{path}"))
+                .or_else(|| {
+                    you["doc_id"]
+                        .as_str()
+                        .map(|id| format!("/read/docs/{}", encode_component(id)))
+                }),
+            "ask" | "blocked" | "message" => {
+                let anchor = you["message_id"]
+                    .as_str()
+                    .map(|id| format!("&at={}", encode_component(id)))
+                    .unwrap_or_default();
+                Some(format!(
+                    "{terminal}?open=thread:{}{anchor}",
+                    encode_component(&id)
+                ))
+            }
+            _ => None,
+        };
         items.push(WaitingItem {
+            badge_open,
             key: format!("agent:{id}"),
             who: text(session, "name"),
             kind,
@@ -206,6 +236,7 @@ pub(super) fn waiting_items(
                 at: norm(&notice.created_at),
                 tone: "magenta",
                 open: notice.reader_path.clone(),
+                badge_open: None,
                 thread_key: None,
                 session_id: None,
                 clear: "none",
@@ -219,6 +250,7 @@ pub(super) fn waiting_items(
             _ => continue,
         };
         items.push(WaitingItem {
+            badge_open: None,
             key: format!("row:{}", row.thread_key),
             who: row
                 .agents
@@ -252,6 +284,7 @@ mod tests {
             at: at.to_owned(),
             tone,
             open: String::new(),
+            badge_open: None,
             thread_key: None,
             session_id: None,
             clear: "none",

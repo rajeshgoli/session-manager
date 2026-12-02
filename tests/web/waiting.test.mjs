@@ -16,7 +16,7 @@ function load(path) {
 const waiting = load(`${root}/waiting.js`);
 await waiting.link((name, parent) => load(name === 'preact' ? `${root}/vendor/preact.module.js` : name === 'preact/hooks' ? `${root}/vendor/hooks.module.js` : name === 'htm' ? `${root}/vendor/htm.module.js` : resolve(dirname(parent.identifier), name)));
 await waiting.evaluate();
-const { waitingItems, countedTitle } = waiting.namespace;
+const { waitingItems, countedTitle, markBadgeSeen } = waiting.namespace;
 
 test('the badge shows the server\'s waiting list in the server\'s order', () => {
   // The server computes the rule and the order (sm#2700 C.1); the web adds nothing.
@@ -35,4 +35,13 @@ test('the tab title carries the count and drops it at zero', () => {
   assert.equal(countedTitle('sm · Board', 2), '(2) sm · Board');
   assert.equal(countedTitle('(2) sm · Board', 3), '(3) sm · Board');
   assert.equal(countedTitle('(3) sm · Board', 0), 'sm · Board');
+});
+
+test('opening a notification hides only that occurrence across later polls', () => {
+  const item = { key: 'agent:abc', kind: 'ask', what: 'Proceed?', badge_open: '/terminal/abc?open=thread:abc&at=first' };
+  const other = { ...item, key: 'agent:def' };
+  markBadgeSeen(item);
+  assert.deepEqual(waitingItems({ waiting: [{ ...item }, other] }), [other]);
+  const next = { ...item, badge_open: item.badge_open.replace('first', 'second') };
+  assert.deepEqual(waitingItems({ waiting: [next] }), [next]);
 });
