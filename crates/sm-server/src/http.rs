@@ -16239,13 +16239,6 @@ fn consume_terminal_ticket(
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let ticket =
         mobile_terminal_ticket_for_consume(state, &ticket_id, &ticket_secret, &device_key_id, now)?;
-    let _plain_gate = (ticket.provider == "shell").then(|| {
-        state
-            .plain_terminal_gate
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    });
-    plain_terminals::relay_allowed(state, &ticket, home)?;
     match ticket.kind {
         TerminalTicketKind::Browser => {
             if browser_email != Some(ticket.actor_email.as_str())
@@ -16367,6 +16360,10 @@ fn consume_terminal_ticket(
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 detail: "Mobile terminal active attach store is unavailable".to_owned(),
             })?;
+    // Retirement persists the stopped state before taking this same lock to
+    // stop active attaches. It either wins the check or sees our registration.
+    // SSH listener setup may hold plain_terminal_gate for several seconds.
+    plain_terminals::relay_allowed(state, &current_ticket, home)?;
     enforce_mobile_terminal_active_limits(state, active.values(), &current_ticket)?;
     let ticket = tickets.remove(&ticket_id).expect("ticket checked above");
     let attach_id = random_urlsafe_token(16);

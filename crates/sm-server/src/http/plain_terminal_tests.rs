@@ -206,14 +206,26 @@ async fn plain_terminal_browser_tickets_reject_public_relay_and_disabled_shells(
     assert_eq!(status, StatusCode::OK, "{ticket}");
     let frame = browser_terminal_frame(&ticket);
     assert!(consume_terminal_ticket(&state, &frame, Some("rajeshgoli@gmail.com"), false).is_err());
-    let (_, attach, stop) =
-        consume_terminal_ticket(&state, &frame, Some("rajeshgoli@gmail.com"), true).unwrap();
+    // Hold the lock that SSH reconciliation owns during launchctl calls.
+    // Release it even on timeout so a regression cannot strand the test.
+    let gate = state.plain_terminal_gate.lock().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let attach_state = state.clone();
+    let worker = std::thread::spawn(move || {
+        let result = consume_terminal_ticket(&attach_state, &frame, Some("rajeshgoli@gmail.com"), true);
+        let _ = send.send(result);
+    });
+    let result = recv.recv_timeout(Duration::from_secs(2));
+    drop(gate);
+    worker.join().unwrap();
+    let (_, attach, stop) = result.expect("browser attach waited for SSH reconciliation").unwrap();
     assert!(!stop.load(Ordering::SeqCst));
-    remove_mobile_terminal_active_attach(&state, &attach);
     plain_set_limits(&state, json!({"plain_terminal_enabled":false}));
     let session = plain_terminals::browser_session(&state, &id);
     assert!(session.is_err());
     state.reconcile_plain_terminals().unwrap();
+    assert!(stop.load(Ordering::SeqCst));
+    remove_mobile_terminal_active_attach(&state, &attach);
 }
 
 #[tokio::test]
