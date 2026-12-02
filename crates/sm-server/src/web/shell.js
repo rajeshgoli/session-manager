@@ -200,7 +200,7 @@ export function ShellCloseButton({ shell, onClosed, small = true }) {
   const keepButton = useRef(null);
   useEffect(() => {
     if (!asking) return;
-    keepButton.current?.focus();
+    keepButton.current?.focus({ preventScroll: true });
     const escape = event => { if (event.key === 'Escape') { event.preventDefault(); setAsking(false); closeButton.current?.focus(); } };
     window.addEventListener('keydown', escape);
     return () => window.removeEventListener('keydown', escape);
@@ -214,12 +214,16 @@ export function ShellCloseButton({ shell, onClosed, small = true }) {
     } catch (error) { toast(shellError(error)); }
     finally { setBusy(false); }
   };
-  return html`<span class="retire-action shell-close" onClick=${event => event.stopPropagation()}>
-    <button type="button" class=${`btn danger${small ? ' sm' : ''}`} aria-label="Close shell" ref=${closeButton} onClick=${() => setAsking(true)} disabled=${busy}>Close</button>
-    ${asking ? html`<span class="retire-confirm shell-close-confirm" role="alertdialog" aria-label="Close this shell?">
+  return html`<span class="retire-action shell-close" onClick=${event => event.stopPropagation()}
+    role=${asking ? 'alertdialog' : undefined} aria-label=${asking ? 'Close this shell?' : undefined}>
+    <button type="button" class=${`btn danger${small ? ' sm' : ''}`} aria-label=${asking ? undefined : 'Close shell'}
+      ref=${closeButton} onClick=${asking ? close : () => setAsking(true)} disabled=${busy}>
+      <span aria-hidden="true" class="shell-close-size">I’m sure</span><span>${busy ? 'Closing…' : asking ? 'I’m sure' : 'Close'}</span>
+    </button>
+    ${asking ? html`<span class="retire-confirm shell-close-confirm">
       <strong>Close this shell?</strong><span>Any processes running in it will stop.</span>
-      <span class="row"><button type="button" class="btn sm" ref=${keepButton} disabled=${busy} onClick=${() => { setAsking(false); closeButton.current?.focus(); }}>Keep open</button>
-        <button type="button" class="btn sm danger" disabled=${busy} onClick=${close}>${busy ? 'Closing…' : 'Close shell'}</button></span>
+      <button type="button" class="btn sm" ref=${keepButton} disabled=${busy}
+        onClick=${() => { setAsking(false); closeButton.current?.focus(); }}>Keep open</button>
     </span>` : null}
   </span>`;
 }

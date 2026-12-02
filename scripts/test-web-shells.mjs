@@ -207,8 +207,14 @@ for (const colorScheme of ['light', 'dark']) for (const width of [390, 1440]) te
     if (process.env.SHOTS_DIR) await page.screenshot({ path: `${process.env.SHOTS_DIR}/shell-close-${width}-${colorScheme}.png` });
     await page.getByRole('button', { name: 'Keep open', exact: true }).click();
     assert.equal(requests.filter(r => r.method === 'DELETE').length, 0);
+    await headerClose.scrollIntoViewIfNeeded();
+    const originalBounds = await headerClose.boundingBox();
     await headerClose.click();
-    await page.getByRole('alertdialog').getByRole('button', { name: 'Close shell', exact: true }).click();
+    const confirm = page.getByRole('alertdialog').getByRole('button', { name: 'I’m sure', exact: true });
+    assert.deepEqual(await confirm.boundingBox(), originalBounds);
+    // The pointer is still where Playwright clicked Close.
+    await page.mouse.down();
+    await page.mouse.up();
     await page.waitForURL(url => url.pathname !== '/terminal/term-abcd');
     assert.ok(requests.some(r => r.path === '/terminals/term-abcd' && r.method === 'DELETE'));
     assert.ok(!requests.some(r => /\/sessions\/term-abcd\/(retire|restore)/.test(r.path)));

@@ -991,7 +991,10 @@ a.term-ticket:hover .tk, a.term-ticket:hover .ttl { text-decoration: underline; 
 .term-doc-fact.review { color: var(--magenta); }
 .term-bar .shell-close-confirm { top: 44px; display: flex; flex-direction: column; align-items: stretch; text-align: left; gap: 8px; padding: 16px; width: min(21rem, calc(100vw - 24px)); max-width: min(21rem, calc(100vw - 24px)); box-shadow: var(--shadow); }
 .shell-close-confirm > span { font-size: .9rem; color: var(--ink-2); }
-.shell-close-confirm .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.shell-close > .btn { display: inline-grid; place-items: center; }
+.shell-close > .btn > span { grid-area: 1 / 1; }
+.shell-close-size { visibility: hidden; }
+.shell-close-confirm > .btn { align-self: flex-end; }
 .shell-away { grid-area: term; min-width: 0; overflow: auto; display: grid; align-items: center; padding: 36px; background: var(--bg); color: var(--ink); }
 .shell-connect-card { width: 100%; max-width: 38rem; margin: auto; padding: 32px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); box-shadow: 0 8px 30px #00000008; }
 .shell-connect-icon { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; margin-bottom: 20px; color: var(--accent); background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; }
