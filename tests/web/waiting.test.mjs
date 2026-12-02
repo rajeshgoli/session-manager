@@ -16,7 +16,7 @@ function load(path) {
 const waiting = load(`${root}/waiting.js`);
 await waiting.link((name, parent) => load(name === 'preact' ? `${root}/vendor/preact.module.js` : name === 'preact/hooks' ? `${root}/vendor/hooks.module.js` : name === 'htm' ? `${root}/vendor/htm.module.js` : resolve(dirname(parent.identifier), name)));
 await waiting.evaluate();
-const { waitingItems, countedTitle, markBadgeSeen, openBadgeItem } = waiting.namespace;
+const { waitingItems, countedTitle, markBadgeSeen, openBadgeItem, readingReview } = waiting.namespace;
 
 test('the badge shows the server\'s waiting list in the server\'s order', () => {
   // The server computes the rule and the order (sm#2700 C.1); the web adds nothing.
@@ -67,4 +67,16 @@ test('a badge click waits for the real navigation handler and preserves unread o
     if (previous === undefined) delete globalThis.location;
     else globalThis.location = previous;
   }
+});
+
+test('the loaded document revision acknowledges the review through any reader link', () => {
+  const revisions = ['old', 'new'].map(sha => ({ sha, path: '/docs/repo/memo?version=' + sha }));
+  const doc = { docId: 'memo', sha: 'new', latestSha: 'new', revisions };
+  const item = { kind: 'review', badge_open: '/read' + revisions[1].path };
+  assert.equal(readingReview(item, doc), true);
+  assert.equal(readingReview(item, { ...doc, sha: 'old' }), false);
+  assert.equal(readingReview({ ...item, badge_open: '/read/docs/repo/other?version=new' }, doc), false);
+  const byId = { ...item, badge_open: '/read/docs/memo' };
+  assert.equal(readingReview(byId, doc), true);
+  assert.equal(readingReview(byId, { ...doc, sha: 'old' }), false);
 });

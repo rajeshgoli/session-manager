@@ -2,7 +2,7 @@
 // a bar that matches the terminal's. The document keeps its own review sheet.
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, openPanel, navigate, readHref, readerPath, openReader, Icon, useShared } from './ui.js';
-import { markBadgeSeen } from './waiting.js';
+import { markBadgeSeen, readingReview } from './waiting.js';
 import { openInClaude, SECTION_TONE } from './agents.js';
 import { BugButton } from './bug.js';
 import { followReaderTheme } from './reader-theme.js';
@@ -77,9 +77,9 @@ export function Reader({ id, watch, moon = null }) {
   useEffect(() => {
     if (!doc?.docId) return;
     for (const item of inbox?.waiting || []) {
-      if (item.kind === 'review' && item.badge_open === readHref(current)) markBadgeSeen(item);
+      if (readingReview(item, doc)) markBadgeSeen(item);
     }
-  }, [inbox, current, doc]);
+  }, [inbox, doc]);
   const [replies, setReplies] = useState(0);
   // The review client's state, posted whenever it would have redrawn its own bar (sm#2568).
   const [review, setReview] = useState(null);

@@ -13,6 +13,14 @@ const memory = new Map();
 const version = item => JSON.stringify([item.kind, item.badge_open || item.open, item.at, item.what]);
 const seenVersion = key => stored(SEEN + key, memory.get(key));
 
+/** Match the revision the reader loaded, including through an unversioned link. */
+export function readingReview(item, doc) {
+  if (item.kind !== 'review' || !doc?.docId || !doc.sha) return false;
+  const revision = doc.revisions?.find(r => r.sha === doc.sha);
+  return (revision && item.badge_open === '/read' + revision.path)
+    || (doc.sha === doc.latestSha && item.badge_open === '/read/docs/' + encodeURIComponent(doc.docId));
+}
+
 export function markBadgeSeen(item) {
   const value = version(item);
   if (seenVersion(item.key) === value) return;
