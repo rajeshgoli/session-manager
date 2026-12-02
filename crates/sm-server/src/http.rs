@@ -8049,6 +8049,7 @@ fn session_obligations(state: &AppState) -> Result<Value, ApiError> {
 
 struct ObligationInputs {
     records: Vec<SessionRecord>,
+    docs: Vec<crate::owner_docs::OwnerDocSummary>,
     jobs: Vec<QueueJobRecord>,
     reviews: Vec<CodexReviewRequestRegistration>,
     messages: Vec<messages::ObligationMessage>,
@@ -8070,6 +8071,7 @@ impl ObligationInputs {
             },
         )?;
         Ok(Self {
+            docs: docs::obligation_doc_summaries(state)?,
             records,
             jobs,
             reviews,
@@ -8087,7 +8089,7 @@ fn session_obligations_with_inputs(
     let jobs = &inputs.jobs;
     let reviews = &inputs.reviews;
     let messages = &inputs.messages;
-    let docs = docs::obligation_doc_summaries(state)?;
+    let docs = &inputs.docs;
     let claims = claims::work_claim_store(state).active_claims()?;
     let completions = RetainedQueueStore::new(expand_home(&state.config.sm_send.db_path))
         .pending_queue_completion_recipients()?;
@@ -8113,7 +8115,7 @@ fn session_obligations_with_inputs(
     let mut projected = project_session_obligations(
         jobs,
         reviews,
-        &docs,
+        docs,
         &claims,
         docs::doc_browser_base_url(&state.config).as_deref(),
         &ended_sessions,

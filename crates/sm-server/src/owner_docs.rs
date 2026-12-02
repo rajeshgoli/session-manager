@@ -90,6 +90,9 @@ pub struct OwnerDocSummary {
     pub latest_blob_sha: String,
     pub published_at: String,
     pub publish_count: usize,
+    /// Every session that published a revision, even after review ownership moves.
+    #[serde(skip)]
+    pub publisher_ids: BTreeSet<String>,
     /// The latest posted review reached no session (its author was retired
     /// with no parent to take it) and no revision was published after it.
     pub review_undelivered: bool,
@@ -1323,6 +1326,7 @@ impl OwnerDocStore {
                 latest_blob_sha: latest.blob_sha.clone(),
                 published_at: latest.published_at.clone(),
                 publish_count: doc_publishes.len(),
+                publisher_ids: doc_publishes.iter().map(|p| p.session_id.clone()).collect(),
                 review_undelivered: latest_review.get(&doc.id).is_some_and(
                     |(delivered, posted_at)| {
                         review_awaits_agent(*delivered, posted_at, Some(&latest.published_at))
@@ -2753,6 +2757,10 @@ mod tests {
             .summaries(Some(&["agent003".to_owned()].into()), false)
             .unwrap();
         assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].publisher_ids,
+            ["agent001".into(), "agent002".into(), "agent003".into()].into()
+        );
 
         // The author republishing its own doc never asks about liveness.
         store
