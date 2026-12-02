@@ -113,6 +113,31 @@ fn generated_at(now: OffsetDateTime) -> String {
         .unwrap_or_default()
 }
 
+/// Add publications from the handoff chain to the agent's existing document links.
+fn line_docs(
+    id: &str,
+    mut docs: Vec<Value>,
+    predecessors: &BTreeMap<&str, &str>,
+    publications: &BTreeMap<&str, Vec<&Value>>,
+) -> Vec<Value> {
+    let mut seen_docs: BTreeSet<String> = docs.iter().map(|doc| s(doc, "id").to_owned()).collect();
+    let mut visited = BTreeSet::new();
+    let mut session = Some(id);
+    while let Some(current) = session {
+        if !visited.insert(current) {
+            break;
+        }
+        for &doc in publications.get(current).into_iter().flatten() {
+            if seen_docs.insert(s(doc, "id").to_owned()) {
+                docs.push(doc.clone());
+            }
+        }
+        session = predecessors.get(current).copied();
+    }
+    docs.sort_by(|a, b| s(b, "published_at").cmp(s(a, "published_at")));
+    docs
+}
+
 /// The same sources `sm watch` polls (`/sessions`, `/queue-jobs`,
 /// `/session-obligations`), read in-process, in `sm watch`'s tree order.
 pub(super) fn watch_state(state: &AppState, params: &WatchParams) -> Result<Value, ApiError> {
@@ -166,6 +191,25 @@ pub(super) fn watch_state(state: &AppState, params: &WatchParams) -> Result<Valu
         .into_iter()
         .map(|entry| (s(&entry, "session_id").to_owned(), entry))
         .collect();
+    let predecessors = records
+        .iter()
+        .filter_map(|r| Some((r.id.as_str(), r.predecessor_session_id.as_deref()?)))
+        .collect();
+    let doc_entries: BTreeMap<_, _> = obligations
+        .values()
+        .flat_map(|entry| entry["docs"].as_array().into_iter().flatten())
+        .filter(|doc| s(doc, "state") != "handoff")
+        .map(|doc| (s(doc, "id"), doc))
+        .collect();
+    let mut publications = BTreeMap::<&str, Vec<&Value>>::new();
+    for summary in &inputs.docs {
+        if let Some(&entry) = doc_entries.get(summary.doc.id.as_str()) {
+            for publisher in &summary.publisher_ids {
+                publications.entry(publisher).or_default().push(entry);
+            }
+        }
+    }
+
     let jobs = &inputs.jobs;
     let positions: BTreeMap<String, usize> = crate::queue::pending_queue_job_consideration_order(
         jobs,
@@ -327,7 +371,7 @@ pub(super) fn watch_state(state: &AppState, params: &WatchParams) -> Result<Valu
             "remote_control": remote_control.get(id).cloned().unwrap_or(Value::Null),
             "claims": field("claims"),
             "last_ticket": last_ticket,
-            "docs": field("docs"),
+            "docs": line_docs(id, obligation.map_or_else(Vec::new, |o| array(o, "docs")), &predecessors, &publications),
             "waiting_on": waiting_on,
             "waiting_on_review": reviews.get(id).map_or(Value::Null, |r| r["waiting_on_review"].clone()),
             "paired_reviewer": reviews.get(id).map_or(Value::Null, |r| r["paired_reviewer"].clone()),
@@ -1412,6 +1456,35 @@ fn attach_html(v: &Value) -> String {
 #[cfg(test)]
 mod facts_tests {
     use super::*;
+
+    #[test]
+    fn line_docs_include_each_publish_once_across_multiple_handoffs() {
+        let old = json!({"id":"old","published_at":"01"});
+        let own = json!({"id":"own","published_at":"03"});
+        let note = json!({"id":"handoff-middle","published_at":"02"});
+        let unrelated = json!({"id":"unrelated","published_at":"04"});
+        let predecessors = [("current", "middle"), ("middle", "first")].into();
+        let publications = [
+            ("current", vec![&own]),
+            ("middle", vec![&own]),
+            ("first", vec![&old]),
+            ("other", vec![&unrelated]),
+        ]
+        .into();
+        assert_eq!(
+            line_docs(
+                "current",
+                vec![own.clone(), note.clone()],
+                &predecessors,
+                &publications
+            ),
+            vec![own.clone(), note, old.clone()]
+        );
+        assert_eq!(
+            line_docs("first", vec![], &predecessors, &publications),
+            vec![old.clone()]
+        );
+    }
 
     #[test]
     fn queue_delivery_labels_the_web_summary_and_prevents_a_false_stall() {

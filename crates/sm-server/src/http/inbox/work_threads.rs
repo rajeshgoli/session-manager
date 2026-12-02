@@ -1279,6 +1279,7 @@ mod tests {
                     latest_blob_sha: "def".into(),
                     published_at: first.into(),
                     publish_count: 1,
+                    publisher_ids: Default::default(),
                     review_undelivered: false,
                 },
                 facts: DocInboxFacts::default(),
