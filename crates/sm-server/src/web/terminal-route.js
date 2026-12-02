@@ -95,9 +95,11 @@ export async function chooseRoute(ticket, { location, fetchImpl, storage, now = 
 export async function findDirect(ticket, { fetchImpl, ms = PROBE_MS }) {
   const direct = Array.isArray(ticket.direct) ? ticket.direct : [];
   if (!ticket.server_instance || !direct.length) return null;
-  const answers = await Promise.all(direct.map((entry) => probe(fetchImpl, entry.probe, ticket.server_instance, ms)));
-  const index = answers.indexOf(true);
-  return index < 0 ? null : direct[index].url;
+  const answers = direct.map(entry => probe(fetchImpl, entry.probe, ticket.server_instance, ms));
+  for (const [index, answer] of answers.entries()) {
+    if (await answer) return direct[index].url;
+  }
+  return null;
 }
 
 /** The median of the last three round trips, in whole ms. */

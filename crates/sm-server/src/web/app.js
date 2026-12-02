@@ -182,7 +182,20 @@ function App() {
   const updateSidebar = useCallback(remembered(SIDEBAR_KEY, setSidebar), []);
   const updateArrangement = useCallback(remembered(ARRANGE_KEY, setArrangement), []);
   // The sidebar, the terminal and the landing share one poll of the live sessions.
-  const watch = usePoll(() => api('/watch/state'), refreshMs(), [], { background: true });
+  const [createdShell, setCreatedShell] = useState(null);
+  // A create response identifies the new shell before the session list refreshes.
+  // Restart the poll so a request started before creation cannot remove its row.
+  const [snapshot, watchError, reloadWatch] = usePoll(async () => ({
+    doc: await api('/watch/state'), createdShell,
+  }), refreshMs(), [createdShell], { background: true });
+  let currentDoc = snapshot?.doc;
+  if (createdShell && snapshot?.createdShell !== createdShell) {
+    const sessions = currentDoc?.sessions || [];
+    if (!sessions.some(row => row.id === createdShell.id)) {
+      currentDoc = { ...currentDoc, sessions: [...sessions, createdShell] };
+    }
+  }
+  const watch = [currentDoc, watchError, reloadWatch];
 
   useEffect(() => {
     let committedIndex = Number.isInteger(history.state?.smHistoryIndex) ? history.state.smHistoryIndex : 0;
@@ -204,6 +217,7 @@ function App() {
     };
     window.addEventListener('popstate', pop);
     const offs = [
+      bus.on('shell-created', setCreatedShell),
       bus.on('navigate', async (path) => {
         clientNav.acted();
         if (!(await canLeaveNotes())) return;
