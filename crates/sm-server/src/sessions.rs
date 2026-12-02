@@ -14630,9 +14630,11 @@ fn missing_claude_conversation(
     let file_name = format!("{conversation_id}.jsonl");
     let moved = projects_roots.iter().any(|root| {
         fs::read_dir(root).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|entry| entry.path().join(&file_name).is_file())
+            entries.flatten().any(|entry| {
+                let project = entry.path();
+                project.join(&file_name).is_file()
+                    || project.join(&conversation_id).join("chat.jsonl").is_file()
+            })
         })
     });
     (!moved).then(|| transcript_path.to_owned())
@@ -23468,12 +23470,15 @@ sleep 30
 
     #[test]
     fn claude_restore_refuses_a_conversation_claude_code_deleted() {
-        let state_file = unique_temp_path("restore-claude-conversation-gone");
-        let projects_root = state_file.with_extension("claude-projects");
-        let working_dir = state_file.with_extension("repo");
+        // Its own folder: the conversation copies live beside the state file.
+        let test_root = unique_temp_path("restore-claude-conversation-gone").with_extension("d");
+        let state_file = test_root.join("sessions.json");
+        let projects_root = test_root.join("claude-projects");
+        let working_dir = test_root.join("repo");
         fs::create_dir_all(&working_dir).unwrap();
         fs::create_dir_all(&projects_root).unwrap();
         let conversation_id = "63e56f5f-c91b-40fd-bb53-1fd63d3ed572";
+        let now = now_python_naive_iso();
         let transcript_path = projects_root
             .join("-old-project")
             .join(format!("{conversation_id}.jsonl"));
@@ -23491,9 +23496,10 @@ sleep 30
                     "log_file": working_dir.join("gone.log"),
                     "status": "stopped",
                     "completion_status": "killed",
-                    "stopped_at": "2026-10-08T05:30:00Z",
-                    "created_at": "2026-10-08T01:11:32Z",
-                    "last_activity": "2026-10-08T05:30:00Z"
+                    // After boot, so restore needs no tmux server anchor.
+                    "stopped_at": now,
+                    "created_at": now,
+                    "last_activity": now
                 }]
             })
             .to_string(),
@@ -23538,12 +23544,14 @@ sleep 30
         // The same conversation found under another project folder is not gone.
         let moved = projects_root.join("-new-project");
         fs::create_dir_all(&moved).unwrap();
-        fs::write(moved.join(format!("{conversation_id}.jsonl")), "{}\n").unwrap();
+        fs::create_dir_all(moved.join(conversation_id)).unwrap();
+        fs::write(moved.join(conversation_id).join("chat.jsonl"), "{}\n").unwrap();
         let record = store.get_session("gone0001").unwrap().unwrap();
         assert_eq!(
             missing_claude_conversation(&record, std::slice::from_ref(&projects_root)),
             None
         );
+        fs::remove_dir_all(&test_root).unwrap();
     }
 
     #[test]
