@@ -435,6 +435,12 @@ pub(super) fn restore_session_with_work(
                 detail: format!("Cannot restore {provider} session without provider_resume_id"),
             })
         }
+        Some(CoreRestoreOutcome::ConversationGone(detail)) => {
+            return Err(ApiError::Status {
+                status: StatusCode::CONFLICT,
+                detail,
+            })
+        }
     };
     if let Some(retired_at) = before
         .completed_at

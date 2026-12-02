@@ -1188,6 +1188,10 @@ impl AppState {
         crate::local_model::register_live_with_store(&self.config, self.session_store.clone())?;
         Ok(())
     }
+    pub fn refresh_claude_conversation_copies(&self) -> anyhow::Result<usize> {
+        self.session_store.refresh_claude_conversation_copies()
+    }
+
     pub fn reconcile_current_seat_sessions(&self) -> anyhow::Result<()> {
         self.session_store.reconcile_current_seat_sessions()
     }
@@ -4023,6 +4027,12 @@ async fn inbound_email_webhook(
                     detail: format!("Cannot restore {provider} session without provider_resume_id"),
                 })
             }
+            Some(CoreRestoreOutcome::ConversationGone(detail)) => {
+                return Err(ApiError::Status {
+                    status: StatusCode::CONFLICT,
+                    detail,
+                })
+            }
             None => return Err(ApiError::NotFound("Session not found")),
         }
     }
@@ -5650,6 +5660,10 @@ async fn restore_node_restore_candidate(
         Some(CoreRestoreOutcome::MissingProviderResumeId(provider)) => Err(ApiError::Status {
             status: StatusCode::BAD_REQUEST,
             detail: format!("Cannot restore {provider} session without provider_resume_id"),
+        }),
+        Some(CoreRestoreOutcome::ConversationGone(detail)) => Err(ApiError::Status {
+            status: StatusCode::CONFLICT,
+            detail,
         }),
         None => Err(ApiError::Status {
             status: StatusCode::BAD_REQUEST,

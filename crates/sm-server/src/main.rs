@@ -732,6 +732,32 @@ async fn main() -> Result<()> {
             }
         });
 
+        // Claude Code deletes conversations idle for 30 days; sm's copies let a
+        // restore resume them anyway (sm#2726). The first tick runs at startup.
+        if state.config().rust_core.runtime_enabled {
+            let copies_state = state.clone();
+            let copies_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(60 * 60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    if copies_shutdown.is_stopped() {
+                        break;
+                    }
+                    let state = copies_state.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        state.refresh_claude_conversation_copies()
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        result => eprintln!("Claude conversation copies: {result:?}"),
+                    }
+                }
+            });
+        }
+
         // Log accounting and revocation must keep running while launchctl is slow.
         let ssh_observer = state.clone();
         let ssh_observer_shutdown = shutdown.clone();

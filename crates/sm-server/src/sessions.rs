@@ -24,6 +24,7 @@ use time::{
     OffsetDateTime, PrimitiveDateTime,
 };
 
+use crate::claude_conversations::{self, ConversationCopies};
 use crate::queue::{
     followup_notification_text, ParentRoutingMessageRow, ParentRoutingSnapshot,
     ParentRoutingWakeRow, PendingMessage, QueueMessageMetadata, RetainedQueueStore,
@@ -2076,6 +2077,50 @@ impl SessionStore {
     fn with_claude_projects_root(mut self, projects_root: PathBuf) -> Self {
         self.claude_projects_roots = vec![projects_root];
         self
+    }
+
+    /// sm's compressed copies of Claude conversations, beside the registry.
+    pub fn conversation_copies(&self) -> ConversationCopies {
+        let parent = self
+            .state_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        ConversationCopies::new(parent.join(claude_conversations::DIR_NAME))
+    }
+
+    /// Copy every Claude agent's conversation file that changed since its last
+    /// copy, so a restore survives Claude Code deleting the original.
+    /// Returns how many copies were written.
+    pub fn refresh_claude_conversation_copies(&self) -> Result<usize> {
+        let copies = self.conversation_copies();
+        let mut written = 0;
+        for record in self.list_sessions(true)? {
+            if record.provider != "claude" {
+                continue;
+            }
+            let Some(transcript_path) = record
+                .transcript_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let Some(conversation_id) = provider_resume_id_from_transcript_path(transcript_path)
+            else {
+                continue;
+            };
+            match copies.refresh(&conversation_id, &expand_home(transcript_path)) {
+                Ok(true) => written += 1,
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "copying the Claude conversation of {} failed: {error:#}",
+                    record.id
+                ),
+            }
+        }
+        Ok(written)
     }
 
     pub fn list_sessions(&self, include_stopped: bool) -> Result<Vec<SessionRecord>> {
@@ -6497,6 +6542,45 @@ impl SessionStore {
             );
         }
         let provider_resume_id = provider_resume_id_for_restore(&record);
+        if let Some(transcript_path) =
+            missing_claude_conversation(&record, &self.claude_projects_roots)
+        {
+            // Claude Code deleted the file; put sm's copy where a resume from
+            // this agent's working directory looks for it.
+            let restored_path = provider_resume_id.as_deref().and_then(|conversation_id| {
+                let root = self
+                    .claude_projects_roots
+                    .iter()
+                    .find(|root| Path::new(&transcript_path).starts_with(root))
+                    .or_else(|| self.claude_projects_roots.first())?;
+                let destination = root
+                    .join(claude_project_dir_name(&record.working_dir))
+                    .join(format!("{conversation_id}.jsonl"));
+                match self
+                    .conversation_copies()
+                    .put_back(conversation_id, &destination)
+                {
+                    Ok(true) => Some(Ok(destination)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            });
+            match restored_path {
+                Some(Ok(destination)) => {
+                    record.transcript_path = Some(destination.display().to_string());
+                }
+                Some(Err(error)) => return Err(error),
+                None => {
+                    return Ok(Some(CoreRestoreOutcome::ConversationGone(format!(
+                        "Cannot restore {}: Claude Code deleted its conversation \
+                         ({transcript_path}) after 30 days without activity, and sm has no copy \
+                         of it. sm keeps a copy of every Claude agent's conversation from sm#2726 \
+                         on; this agent went idle before then. Spawn a fresh agent instead.",
+                        record.id
+                    ))));
+                }
+            }
+        }
         let session_runtime = runtime.for_socket_name(record.tmux_socket_name.as_deref());
         if provider_resume_id.is_none()
             && !session_runtime.allows_restore_without_resume_id(&record.provider)
@@ -11235,6 +11319,9 @@ pub enum CoreRestoreOutcome {
     UnsupportedNode(String),
     UnsupportedProvider(String),
     MissingProviderResumeId(String),
+    /// The provider deleted the conversation the restore would resume, so a
+    /// relaunch would exit at once. Carries the owner-facing reason.
+    ConversationGone(String),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -14517,6 +14604,40 @@ fn codex_transcript_end_ns(path: &Path, started_at_ns: i128) -> i128 {
         ended_at_ns = ended_at_ns.max(timestamp);
     }
     ended_at_ns
+}
+
+/// The recorded transcript of a Claude session when neither it nor a
+/// transcript with the same conversation id under any Claude projects root
+/// exists. `claude --resume` of such an id prints "No conversation found" and
+/// exits (sm#2726). A record without a transcript path is left to the
+/// launch, since nothing proves its conversation is gone.
+fn missing_claude_conversation(
+    record: &SessionRecord,
+    projects_roots: &[PathBuf],
+) -> Option<String> {
+    if record.provider != "claude" {
+        return None;
+    }
+    let transcript_path = record
+        .transcript_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if expand_home(transcript_path).exists() {
+        return None;
+    }
+    let conversation_id = provider_resume_id_from_transcript_path(transcript_path)?;
+    let file_name = format!("{conversation_id}.jsonl");
+    let moved = projects_roots.iter().any(|root| {
+        fs::read_dir(root).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let project = entry.path();
+                project.join(&file_name).is_file()
+                    || project.join(&conversation_id).join("chat.jsonl").is_file()
+            })
+        })
+    });
+    (!moved).then(|| transcript_path.to_owned())
 }
 
 fn jsonl_files_recursive(root: &Path) -> Vec<PathBuf> {
@@ -23345,6 +23466,92 @@ sleep 30
                 None,
             )]
         );
+    }
+
+    #[test]
+    fn claude_restore_refuses_a_conversation_claude_code_deleted() {
+        // Its own folder: the conversation copies live beside the state file.
+        let test_root = unique_temp_path("restore-claude-conversation-gone").with_extension("d");
+        let state_file = test_root.join("sessions.json");
+        let projects_root = test_root.join("claude-projects");
+        let working_dir = test_root.join("repo");
+        fs::create_dir_all(&working_dir).unwrap();
+        fs::create_dir_all(&projects_root).unwrap();
+        let conversation_id = "63e56f5f-c91b-40fd-bb53-1fd63d3ed572";
+        let now = now_python_naive_iso();
+        let transcript_path = projects_root
+            .join("-old-project")
+            .join(format!("{conversation_id}.jsonl"));
+        fs::write(
+            &state_file,
+            json!({
+                "sessions": [{
+                    "id": "gone0001",
+                    "name": "claude-gone",
+                    "provider": "claude",
+                    "provider_resume_id": conversation_id,
+                    "transcript_path": transcript_path.display().to_string(),
+                    "working_dir": working_dir.display().to_string(),
+                    "tmux_session": "claude-gone0001",
+                    "log_file": working_dir.join("gone.log"),
+                    "status": "stopped",
+                    "completion_status": "killed",
+                    // After boot, so restore needs no tmux server anchor.
+                    "stopped_at": now,
+                    "created_at": now,
+                    "last_activity": now
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = SessionStore::new_with_legacy_fallback(state_file.clone(), state_file.clone())
+            .with_claude_projects_root(projects_root.clone());
+        // Any tmux call would fail loudly: the refusal must come first.
+        let runtime = TmuxRuntime::from_config(&crate::config::RustCoreConfig::default())
+            .with_tmux_binary_for_test(working_dir.join("no-tmux").display().to_string());
+        let before = store.load_raw_json_value().unwrap();
+
+        let outcome = store
+            .restore_core_session_with_runtime("gone0001", &runtime)
+            .unwrap();
+        let Some(CoreRestoreOutcome::ConversationGone(detail)) = outcome else {
+            panic!("expected ConversationGone, got {outcome:?}");
+        };
+        assert!(detail.contains("sm has no copy"), "{detail}");
+        assert!(
+            detail.contains(&transcript_path.display().to_string()),
+            "{detail}"
+        );
+        assert_eq!(store.load_raw_json_value().unwrap(), before);
+
+        // With sm's copy, the restore writes it back where a resume from the
+        // agent's working directory looks, then goes on to launch.
+        let original = working_dir.join("original.jsonl");
+        fs::write(&original, "{\"type\":\"user\",\"n\":1}\n").unwrap();
+        assert!(store
+            .conversation_copies()
+            .refresh(conversation_id, &original)
+            .unwrap());
+        let put_back = projects_root
+            .join(claude_project_dir_name(working_dir.to_str().unwrap()))
+            .join(format!("{conversation_id}.jsonl"));
+        let launch = store.restore_core_session_with_runtime("gone0001", &runtime);
+        assert!(launch.is_err(), "the fake tmux cannot launch: {launch:?}");
+        assert_eq!(fs::read(&put_back).unwrap(), fs::read(&original).unwrap());
+        fs::remove_file(&put_back).unwrap();
+
+        // The same conversation found under another project folder is not gone.
+        let moved = projects_root.join("-new-project");
+        fs::create_dir_all(&moved).unwrap();
+        fs::create_dir_all(moved.join(conversation_id)).unwrap();
+        fs::write(moved.join(conversation_id).join("chat.jsonl"), "{}\n").unwrap();
+        let record = store.get_session("gone0001").unwrap().unwrap();
+        assert_eq!(
+            missing_claude_conversation(&record, std::slice::from_ref(&projects_root)),
+            None
+        );
+        fs::remove_dir_all(&test_root).unwrap();
     }
 
     #[test]
