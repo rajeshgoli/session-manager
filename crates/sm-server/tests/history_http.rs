@@ -159,6 +159,7 @@ fn fixture() -> Fixture {
         json!({
             "id": id, "name": format!("claude-{id}"), "friendly_name": format!("{id}-agent"),
             "working_dir": "/repo", "tmux_session": format!("claude-{id}"),
+            "transcript_path": dir.join(format!("{id}.jsonl")),
             "log_file": "/tmp/history.log", "status": status,
             "created_at": "2026-09-24T00:00:00Z", "last_activity": "2026-09-24T00:01:00Z",
             "parent_session_id": parent,
@@ -584,6 +585,40 @@ async fn agent_history_lists_stopped_agents_with_their_work_and_drops_restored_o
     post(&f.app, "/sessions/gone0001/restore", json!({})).await;
     let (_, after) = get_json(&f.app, "/history/agents").await;
     assert_eq!(agent_ids(&after), vec!["eng00001"]);
+}
+
+#[tokio::test]
+async fn history_searches_full_last_turn_and_pages_through_saved_transcripts() {
+    let f = seeded().await;
+    post(&f.app, "/sessions/eng00001/retire", json!({})).await;
+    sm_server::turn_messages::TurnMessageStore::new(f.dir.join("message_queue.db"))
+        .record_turn(
+            "gone0001",
+            "claude",
+            time::OffsetDateTime::now_utc(),
+            sm_server::turn_messages::ReplyTiming::AtMessage,
+            &format!("{} Saved phrase", "x".repeat(400)),
+        )
+        .unwrap();
+    let (_, page) = get_json(&f.app, "/history/agents?q=SAVED%20PHRASE&limit=1").await;
+    assert_eq!(agent_ids(&page), ["gone0001"]);
+    assert_eq!(page["total"], 1);
+    fs::write(f.dir.join("gone0001.jsonl"), [
+        json!({"type":"user","message":{"content":[{"type":"tool_result","content":"Earlier tool output"}]}}),
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":"Earlier conversation"}]}}),
+    ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+    let search = "/history/agents?transcript=true&q=EARLIER&limit=1";
+    let (_, page) = get_json(&f.app, search).await;
+    assert_eq!(agent_ids(&page), Vec::<&str>::new());
+    assert_eq!(page["scanned"], 1);
+    let cursor = page["next_before"].as_str().unwrap();
+    let (_, page) = get_json(&f.app, &format!("{search}&before={cursor}")).await;
+    assert_eq!(agent_ids(&page), ["gone0001"]);
+    assert_eq!(
+        page["agents"][0]["transcript_match"],
+        "Earlier conversation"
+    );
+    assert!(page["next_before"].is_null());
 }
 
 async fn watch_state(app: &axum::Router, query: &str) -> Value {

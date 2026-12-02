@@ -171,6 +171,27 @@ impl SeatSessionStore {
         Ok(sessions)
     }
 
+    pub(crate) fn transcript_paths(&self, seat: &str) -> Result<Vec<String>> {
+        if !self.db_path.exists() {
+            return Ok(Vec::new());
+        }
+        let conn =
+            Connection::open_with_flags(&self.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(USAGE_DB_BUSY_TIMEOUT)?;
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='seat_sessions')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare("SELECT DISTINCT artifact_path FROM seat_sessions WHERE seat_id = ? AND artifact_path IS NOT NULL")?;
+        let paths = stmt
+            .query_map([seat], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(paths)
+    }
+
     fn open(&self) -> Result<Connection> {
         if let Some(parent) = self.db_path.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
