@@ -95,14 +95,16 @@ export function installPageMouse(terminal, host, send, copyText) {
   const up = (event) => {
     const start = press;
     press = null;
-    if (!start || !wanted || event.button !== 0 || terminal.hasSelection()) return;
+    if (!start || !wanted || event.defaultPrevented || event.button !== 0 || terminal.hasSelection()) return;
     if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 3) return;
     const { col, row } = cellAt(event);
     if (col !== start.cell.col || row !== start.cell.row) return;
     send(tapReport(col, row));
   };
   host.addEventListener('mousedown', down, true);
-  host.addEventListener('mouseup', up, true);
+  // xterm activates links on mouseup and our link handlers preventDefault. Let
+  // that run first, so a link opens in the page without also telling Codex to open it.
+  host.addEventListener('mouseup', up);
 
   // A Copy button over the terminal while text is selected, for touch screens and
   // anyone who does not reach for the keyboard.
@@ -136,7 +138,7 @@ export function installPageMouse(terminal, host, send, copyText) {
     dispose() {
       on.dispose(); off.dispose(); parsed.dispose(); selection.dispose(); button.remove();
       host.removeEventListener('mousedown', down, true);
-      host.removeEventListener('mouseup', up, true);
+      host.removeEventListener('mouseup', up);
     },
   };
 }

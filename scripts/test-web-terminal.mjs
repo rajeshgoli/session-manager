@@ -229,7 +229,7 @@ test('switcher, keys and route at desktop and phone sizes', async () => {
             // The desktop bar (#2242, 2543 C): who and how full on the left, actions on the right, then Moon,
             // Bug and Retire last; no Back button, no "sm" link and no "Live" while live.
             assert.deepEqual(await page.locator('.term-bar button').evaluateAll((b) => b.map((x) => x.getAttribute('aria-label') || x.textContent.trim())),
-              ['Notes ⌘J', 'Details', 'Hand off…', 'More', 'Open in Claude', 'Redraw', 'Overnight mode', 'Report a bug', 'Retire']);
+              ['Notes ⌘J', 'Details', 'Hand off…', 'More', 'Open in Claude', 'Redraw', 'Nothing waiting on you', 'Overnight mode', 'Report a bug', 'Retire']);
             assert.equal(await page.locator('.term-bar .term-home').count(), 0);
             assert.equal(await page.locator('.term-bar .term-connection').count(), 0);
             assert.equal(await page.locator('.term-who .t').innerText(), 'iter8-run');
@@ -665,12 +665,19 @@ test('links: URLs, OSC 8 and local file paths open in a new tab, sm documents in
       const w = span.getBoundingClientRect().width / 100; span.remove(); return w;
     });
     const at = (col, row) => [cell.x + (col + 0.5) * cw, cell.y + (row + 0.5) * cell.h];
-    const click = async (col, row) => {
+    const mouseInputs = () => page.evaluate(() => window.sockets.flatMap(ws => ws.sent)
+      .filter(frame => frame.type === 'input' && frame.data.startsWith('\x1b[<')).map(frame => frame.data));
+    const click = async (col, row, handled = true) => {
+      const before = await mouseInputs();
       const [x, y] = at(col, row);
       await page.mouse.move(x, y);
       await page.waitForTimeout(100);
       await page.mouse.click(x, y);
+      if (handled) assert.deepEqual(await mouseInputs(), before,
+        'a link click must not also reach Codex, which opens the URL again (#2732)');
     };
+    await click(10, 0);
+    // Clicking the same link again is a separate activation, not a duplicate to discard.
     await click(10, 0);
     // A link to one of sm's documents opens the document view (2543 F.4); Back returns to the live terminal.
     await click(2, 1);
@@ -679,11 +686,12 @@ test('links: URLs, OSC 8 and local file paths open in a new tab, sm documents in
     await page.goBack();
     await page.locator('.term-page[data-connection="Live"]').waitFor();
     await page.waitForTimeout(200);
-    await click(1, 2);
+    await click(1, 2, false);
     await click(3, 3);
     await click(3, 4);
     await click(5, 6);
     assert.deepEqual(await page.evaluate(() => window.opened), [
+      ['https://github.com/rajeshgoli/session-manager/pull/2177', '_blank', 'noopener,noreferrer'],
       ['https://github.com/rajeshgoli/session-manager/pull/2177', '_blank', 'noopener,noreferrer'],
       ['/client/terminal/file?session=iter8-run&path=%2FUsers%2Frajesh%2Fmemo.html', '_blank', 'noopener,noreferrer'],
       ['/client/terminal/file?session=iter8-run&path=src%2Fmain.rs', '_blank', 'noopener,noreferrer'],
