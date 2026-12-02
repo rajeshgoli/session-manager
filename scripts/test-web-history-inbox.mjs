@@ -36,6 +36,11 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
               last_turn:{at:'2026-09-30T12:00:00Z',text:'Memo 1768 is merged…',
                 html:`<p><strong>Memo 1768 is merged</strong> and published at https://sm.example.com/docs/memo.</p>${'<p>More detail.</p>'.repeat(12)}<p>Final line.</p>`},
               work:{tickets:[{repo:'owner/repo',number:1768,title:'Memo',state:'closed'}],prs:[],docs:[]}}]};
+          if (url.searchParams.has('transcript')) {
+            const older = url.searchParams.get('before') === 'older-cursor';
+            data = {agents:older ? [{...data.agents[0], transcript_match:'Earlier conversation'}] : [],
+              scanned:1, next_before:older ? null : 'older-cursor'};
+          }
         } else if (url.pathname === '/watch/state') {
           data = {sessions:[{id:'fixture',name:'fixture-agent',provider:'claude',state:'idle',claims:[{kind:'ticket',repo:'owner/repo',number:1782}],jobs:[],
             facts:{agent:{state:'idle',since:new Date(Date.now()-300000).toISOString()},you:answered ? null : {kind:'message',dismissible:true}}}]};
@@ -87,6 +92,12 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
       const restore = agent.getByRole('button', {name:'Restore'});
       assert.ok(await restore.isDisabled());
       assert.equal(await restore.getAttribute('title'), 'Runs on node mini');
+      await page.locator('.list-filter input').fill('earlier');
+      await page.getByRole('button', {name:'Search saved transcripts'}).click();
+      await agent.getByText(/Earlier conversation/).waitFor();
+      await page.getByText(/2 agents checked/).waitFor();
+      await page.getByRole('button', {name:'Back to Find'}).click();
+      await agent.getByText(/Earlier conversation/).waitFor({state:'detached'});
       await page.getByRole('radio', {name:'Tickets'}).click();
       await page.waitForFunction(() => location.pathname === '/history/tickets' && document.querySelector('.history-card button.text-button')?.textContent.includes('Fixture ticket'));
       // An older `/history` link that filters tickets lands on the tickets tab.

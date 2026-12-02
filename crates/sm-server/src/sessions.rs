@@ -228,7 +228,7 @@ pub struct SessionStore {
     credential_rotation_workers: Arc<Mutex<BTreeSet<String>>>,
     seat_session_appends: Arc<Mutex<BTreeSet<(String, String, String)>>>,
     clear_operation_locks: Arc<Mutex<BTreeMap<String, Weak<SessionClearLock>>>>,
-    seat_session_store: SeatSessionStore,
+    pub(crate) seat_session_store: SeatSessionStore,
     usage_identity_store: Option<UsageIdentityStore>,
     usage_burn_store: Option<UsageBurnStore>,
     usage_ledger_store: Option<UsageLedgerStore>,
@@ -10376,7 +10376,7 @@ fn codex_fork_event_starts_turn(event: &Map<String, Value>) -> bool {
     }
 }
 
-fn codex_fork_event_matches_root_thread(
+pub(crate) fn codex_fork_event_matches_root_thread(
     event: &Map<String, Value>,
     root_thread_id: Option<&str>,
 ) -> bool {

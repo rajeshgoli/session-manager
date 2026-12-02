@@ -5,6 +5,8 @@
 //! and carries the tickets, PRs and docs it worked on
 //! (`HistoryData::agent_work`). Restore itself is `POST /sessions/{id}/restore`.
 
+mod transcript;
+
 use super::*;
 use crate::turn_messages::TurnMessage;
 use crate::work_history::{AgentWork, HistoryData};
@@ -23,6 +25,9 @@ pub(super) struct AgentHistoryParams {
     /// the agents that claimed a ticket or PR with that number.
     #[serde(default)]
     q: Option<String>,
+    /// Search saved conversation text in bounded batches when explicitly requested.
+    #[serde(default)]
+    transcript: bool,
     /// The previous page's `next_before`.
     #[serde(default)]
     before: Option<String>,
@@ -53,6 +58,8 @@ struct AgentRow {
     last_status: Option<String>,
     /// What it wrote at the end of its latest turn.
     last_turn: Option<LastTurn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_match: Option<String>,
     restorable: bool,
     /// Why this server cannot restore it; null when `restorable`.
     unrestorable_reason: Option<String>,
@@ -75,7 +82,10 @@ struct AgentHistoryPage {
     /// The cursor for the next older page; null on the last page.
     next_before: Option<String>,
     /// Agents matching `q` across every page.
-    total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scanned: Option<usize>,
 }
 
 /// `(ended_at, id)`: rows sort descending on the pair.
@@ -154,6 +164,7 @@ fn row(
 ) -> AgentRow {
     let reason = unrestorable_reason(&record);
     AgentRow {
+        transcript_match: None,
         last_turn: turns.remove(&record.id).map(|turn| LastTurn {
             html: crate::owner_doc_render::render_markdown_sanitized(&turn.text),
             text: match turn.text.char_indices().nth(LAST_TURN_CHARS) {
@@ -206,48 +217,85 @@ pub(super) async fn get_agent_history(
         _ => None,
     };
     let query = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
-    let data = HistoryData::load(&expand_home(&state.config.sm_send.db_path))?;
-    // `1768` or `#1768` also finds the agents that claimed that number.
-    let claimants = query
-        .and_then(|q| q.trim_start_matches('#').parse::<i64>().ok())
-        .map(|number| data.sessions_claiming(number))
-        .unwrap_or_default();
-    let mut records: Vec<SessionRecord> = state
-        .session_store
-        .list_sessions(true)?
-        .into_iter()
-        .filter(SessionRecord::is_stopped)
-        .filter(|record| {
-            query.is_none_or(|q| matches_query(record, q)) || claimants.contains(record.id.as_str())
-        })
-        .collect();
-    let total = records.len();
-    records.sort_by_cached_key(|record| std::cmp::Reverse(key(record)));
-    if let Some(before) = &before {
-        records.retain(|record| key(record) < *before);
-    }
-    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let next_before = (records.len() > limit).then(|| encode_cursor(&key(&records[limit - 1])));
-    records.truncate(limit);
-    let mut work = data.agent_work(&records.iter().map(|r| r.id.as_str()).collect());
-    for (id, docs) in state.session_store.handoff_doc_rows()? {
-        work.entry(id).or_default().docs.extend(docs);
-    }
     let mut turns = state
         .session_store
         .turn_message_store()
         .map(|store| store.last_turns())
         .transpose()?
         .unwrap_or_default();
+    let mut records: Vec<_> = state
+        .session_store
+        .list_sessions(true)?
+        .into_iter()
+        .filter(SessionRecord::is_stopped)
+        .collect();
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let data = HistoryData::load(&expand_home(&state.config.sm_send.db_path))?;
+    let mut snippets = BTreeMap::new();
+    let deep = params.transcript && query.is_some();
+    if !deep {
+        let claimants = query
+            .and_then(|q| q.trim_start_matches('#').parse::<i64>().ok())
+            .map(|number| data.sessions_claiming(number))
+            .unwrap_or_default();
+        if let Some(query) = query.map(str::to_lowercase) {
+            records.retain(|record| {
+                matches_query(record, &query)
+                    || claimants.contains(record.id.as_str())
+                    || turns
+                        .get(&record.id)
+                        .is_some_and(|turn| turn.text.to_lowercase().contains(&query))
+                    || record
+                        .agent_status_text
+                        .as_ref()
+                        .is_some_and(|text| text.to_lowercase().contains(&query))
+            });
+        }
+    }
+    let total = (!deep).then_some(records.len());
+    records.sort_by_cached_key(|record| std::cmp::Reverse(key(record)));
+    if let Some(before) = &before {
+        records.retain(|record| key(record) < *before);
+    }
+    // A transcript cursor tracks agents examined, including batches with zero hits.
+    let page_size = if deep { limit.min(8) } else { limit };
+    let next_before =
+        (records.len() > page_size).then(|| encode_cursor(&key(&records[page_size - 1])));
+    records.truncate(page_size);
+    let scanned = deep.then_some(records.len());
+    if let Some(needle) = query.filter(|_| deep) {
+        let pattern = regex::RegexBuilder::new(&regex::escape(needle))
+            .case_insensitive(true)
+            .build()
+            .map_err(|_| ApiError::Status {
+                status: StatusCode::BAD_REQUEST,
+                detail: "Search phrase is too long".into(),
+            })?;
+        let state = state.clone();
+        (records, snippets) =
+            tokio::task::spawn_blocking(move || transcript::search(&state, records, &pattern))
+                .await
+                .map_err(anyhow::Error::from)??;
+    }
+    let mut work = data.agent_work(&records.iter().map(|r| r.id.as_str()).collect());
+    for (id, docs) in state.session_store.handoff_doc_rows()? {
+        work.entry(id).or_default().docs.extend(docs);
+    }
     let agents = records
         .into_iter()
-        .map(|record| row(record, &mut work, &mut turns))
+        .map(|record| {
+            let snippet = snippets.remove(&record.id);
+            let mut result = row(record, &mut work, &mut turns);
+            result.transcript_match = snippet;
+            result
+        })
         .collect();
     Ok(Json(serde_json::to_value(AgentHistoryPage {
         schema_version: AGENT_HISTORY_SCHEMA_VERSION,
         agents,
         next_before,
         total,
+        scanned,
     })?)
     .into_response())
 }

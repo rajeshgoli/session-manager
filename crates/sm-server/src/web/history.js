@@ -1,4 +1,4 @@
-import { useState, useRef, useLayoutEffect } from 'preact/hooks';
+import { useEffect, useState, useRef, useLayoutEffect } from 'preact/hooks';
 import { html, api, usePoll, openPanel, openDoc, openReader, registerPanel, Seg, navigate, toast, Links, LinkedText, linkifyHtml, providerLabel, age, basename } from './ui.js';
 import { safeThreadHtml } from './inbox.js';
 
@@ -54,6 +54,7 @@ function AgentRow({ row, busy, restore }) {
     ${row.last_turn?.html ? html`<${LastTurn} html=${row.last_turn.html} />`
       : row.last_turn?.text ? html`<p class="history-last-turn">Last turn: “<${LinkedText} text=${row.last_turn.text} />”</p>`
       : row.last_status ? html`<p class="history-last-turn">Last words: “<${LinkedText} text=${row.last_status} />”</p>` : null}
+    ${row.transcript_match && html`<p class="history-last-turn"><strong>Transcript match</strong> · ${row.transcript_match}</p>`}
     <${Links} ticket=${ticket} tickets=${tickets} prs=${work.prs || []} docs=${work.docs || []} />
   </article>`;
 }
@@ -62,6 +63,32 @@ function HistoryList({ agents }) {
   const [query, setQuery] = useState(() => filters.get(agents ? 'q' : 'repo') || '');
   const [before, setBefore] = useState(() => filters.get('before') || '');
   const [busy, setBusy] = useState(null);
+  const [transcript, setTranscript] = useState('');
+  const [results, setResults] = useState(null);
+  useEffect(() => {
+    if (!transcript) return;
+    let active = true;
+    async function search() {
+      let cursor = '';
+      let scanned = 0;
+      let agents = [];
+      try {
+        do {
+          const params = new URLSearchParams({format:'json', q:transcript, transcript:'true', before:cursor});
+          const page = await api(`/history/agents?${params}`);
+          if (!active) return;
+          agents = agents.concat(page.agents);
+          scanned += page.scanned;
+          cursor = page.next_before;
+          setResults({agents, scanned, done:!cursor});
+        } while (cursor);
+      } catch (error) {
+        if (active) setResults({agents, scanned, done:true, error});
+      }
+    }
+    search();
+    return () => { active = false; };
+  }, [transcript]);
   const [data, error, reload] = usePoll(() => {
     const params = new URLSearchParams({format:'json', [agents ? 'q' : 'repo']:query, before});
     for (const key of agents ? ['limit'] : ['agent','open','limit']) {
@@ -78,18 +105,24 @@ function HistoryList({ agents }) {
     catch (e) { toast(e.message); }
     finally { setBusy(null); }
   };
-  const rows = data?.[agents ? 'agents' : 'rows'] || [];
-  return html`<label class="list-filter">${agents ? 'Find' : 'Repository'} <input value=${query} placeholder=${agents ? 'By name, ticket or folder' : 'All repositories'} onInput=${e => {setQuery(e.target.value);setBefore('');}} /></label>
-    ${error ? html`<p role="alert">${error.message}</p>` : null}
-    ${!data ? html`<p>Loading…</p>` : !rows.length ? html`<p class="empty">No history matches.</p>` : null}
+  const rows = transcript ? results?.agents || [] : data?.[agents ? 'agents' : 'rows'] || [];
+  return html`<label class="list-filter">${agents ? 'Find' : 'Repository'} <input value=${query} placeholder=${agents ? 'Name, ticket, folder or last turn' : 'All repositories'} onInput=${e => {setTranscript('');setQuery(e.target.value);setBefore('');}} /></label>
+    ${agents && query.trim() ? html`<button class="btn sm" onClick=${() => {
+      if (transcript) setTranscript('');
+      else { setResults(null); setTranscript(query.trim()); }
+    }}>${transcript ? 'Back to Find' : 'Search saved transcripts'}</button>` : null}
+    ${transcript ? html`<p role="status">${results?.done ? 'Searched' : 'Searching'} saved local transcripts · ${results?.scanned || 0} agents checked.</p>` : null}
+    ${results?.error && transcript ? html`<p role="alert">${results.error.message}</p>` : null}
+    ${error && !transcript ? html`<p role="alert">${error.message}</p>` : null}
+    ${!data && !transcript ? html`<p>Loading…</p>` : !rows.length && (!transcript || (results?.done && !results.error)) ? html`<p class="empty">No history matches.</p>` : null}
     ${rows.map(row => agents ? html`<${AgentRow} key=${row.id} row=${row} busy=${busy} restore=${restore} />`
       : html`<article class="history-card">
         <button class="text-button" onClick=${() => openPanel(`ticket:${row.repo}#${row.number}`)}>#${row.number} ${row.title}</button>
         <p class="history-meta">${row.repo} · ${row.state}${(row.flags || []).length ? ` · ${row.flags.join(' · ')}` : ''}</p>
         <${Links} prs=${(row.prs || []).map(pr => ({...pr, repo: row.repo}))} docs=${row.docs || []} />
       </article>`)}
-    <div class="list-pagination">${before ? html`<button class="btn" onClick=${() => setBefore('')}>Newest</button>` : null}
-    ${data?.next_before ? html`<button class="btn" onClick=${() => setBefore(data.next_before)}>Older →</button>` : null}</div>`;
+    <div class="list-pagination">${!transcript && before ? html`<button class="btn" onClick=${() => setBefore('')}>Newest</button>` : null}
+    ${!transcript && data?.next_before ? html`<button class="btn" onClick=${() => setBefore(data.next_before)}>Older →</button>` : null}</div>`;
 }
 function Ticket({ id, controls }) {
   const split = id.lastIndexOf('#');
