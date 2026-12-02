@@ -847,7 +847,7 @@ fn agent_facts(
         let preview: String = shown.body_markdown.chars().take(120).collect();
         json!({"kind": if blocked.is_some() { "blocked" } else { "message" },
             "since": blocked.map_or(&oldest.created_at, |message| &message.created_at), "text": preview,
-            "more": open_messages.len() - 1 + doc_reviews.len() + usize::from(prompt) + unanswered.len(),
+            "message_id": shown.id, "more": open_messages.len() - 1 + doc_reviews.len() + usize::from(prompt) + unanswered.len(),
             "message_ids": open_messages.iter().map(|message| &message.id).collect::<Vec<_>>(),
             "dismissible": true})
     } else if let Some(doc) = doc_review {
@@ -863,7 +863,7 @@ fn agent_facts(
     } else if let Some(newest) = unanswered.last() {
         let preview: String = newest.body_markdown.chars().take(120).collect();
         json!({"kind": "message", "since": newest.created_at, "text": preview,
-            "more": unanswered.len() - 1,
+            "message_id": newest.id, "more": unanswered.len() - 1,
             "message_ids": unanswered.iter().map(|message| &message.id).collect::<Vec<_>>(),
             "read": newest.first_viewed_at.is_some(), "dismissible": true})
     } else {

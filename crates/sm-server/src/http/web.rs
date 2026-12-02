@@ -293,7 +293,9 @@ mod tests {
         // main had since reached 532.2 KiB; web activity for the push hold,
         // the named doc pill and the terminal bar's Docs menu (#2697) add ~3.3 KiB.
         // The top-right badge of what waits on you (#2699) adds ~6 KiB.
-        const BUDGET: usize = 542 * 1024;
+        // main at 417b985 totals 546.3 KiB. Direct badge navigation and its
+        // per-notification read state (#2717) add under 2 KiB.
+        const BUDGET: usize = 549 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",

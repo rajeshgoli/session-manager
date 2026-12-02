@@ -1,15 +1,36 @@
 // The top-right badge (sm#2699): one count of everything waiting on the
-// owner, on every page, with a menu that opens each item in the Inbox.
+// owner, on every page, with direct links to the work.
 // The server computes the list (sm#2700 C.1): `waiting` on
 // /inbox?format=json&layout=2, blocked first, then newest. The badge, its
 // menu and the Inbox all read that one list.
 import { useEffect, useState } from 'preact/hooks';
-import { html, bus, navigate, useShared, Popover, Icon, clientNav } from './ui.js';
+import { html, bus, navigate, useShared, Popover, Icon, clientNav, stored, store } from './ui.js';
 import { rowAge } from './inbox.js';
 
 /** The badge's items, in the server's order; none until the first poll. */
+const SEEN = 'sm-waiting-seen:';
+const memory = new Map();
+const version = item => JSON.stringify([item.kind, item.badge_open || item.open, item.at, item.what]);
+const seenVersion = key => stored(SEEN + key, memory.get(key));
+
+/** Match the revision the reader loaded, including through an unversioned link. */
+export function readingReview(item, doc) {
+  if (item.kind !== 'review' || !doc?.docId || !doc.sha) return false;
+  const revision = doc.revisions?.find(r => r.sha === doc.sha);
+  return (revision && item.badge_open === '/read' + revision.path)
+    || (doc.sha === doc.latestSha && item.badge_open === '/read/docs/' + encodeURIComponent(doc.docId));
+}
+
+export function markBadgeSeen(item) {
+  const value = version(item);
+  if (seenVersion(item.key) === value) return;
+  memory.set(item.key, value);
+  store(SEEN + item.key, value);
+  bus.emit('badge-seen');
+}
+
 export function waitingItems(inbox) {
-  return inbox?.waiting || [];
+  return (inbox?.waiting || []).filter(item => seenVersion(item.key) !== version(item));
 }
 
 const PREFIX = /^\(\d+\) /;
@@ -39,11 +60,27 @@ function useTabCount(count) {
   }, [count]);
 }
 
+/** Only acknowledge a badge click once the shell commits the requested URL. */
+export async function openBadgeItem(item) {
+  clientNav.state.pending = 'badge';
+  const path = item.badge_open || item.open;
+  await Promise.all(bus.request('navigate', path));
+  if (location.href === new URL(path, location.origin).href) markBadgeSeen(item);
+}
+
 /** The badge and its menu. Mounted in each page's top-right corner. */
 export function WaitingBadge() {
   const inbox = useShared('inbox');
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [, refresh] = useState(0);
+  useEffect(() => {
+    const redraw = () => refresh(n => n + 1);
+    const changed = e => { if (e.key?.startsWith(SEEN)) redraw(); };
+    window.addEventListener('storage', changed);
+    const off = bus.on('badge-seen', redraw);
+    return () => { off(); window.removeEventListener('storage', changed); };
+  }, []);
   const items = waitingItems(inbox);
   const count = items.length;
   const tone = items.some((item) => item.tone === 'red') ? 'red' : 'magenta';
@@ -51,10 +88,9 @@ export function WaitingBadge() {
   const label = count ? `${count} waiting on you` : 'Nothing waiting on you';
   // Opening an item marks it read or seen; refresh soon after, not at the next 30 s poll.
   // The page's first request after the click says it came from the badge (B.9).
-  const go = (item) => {
+  const go = async (item) => {
     setOpen(false);
-    clientNav.state.pending = 'badge';
-    navigate(item.open);
+    await openBadgeItem(item);
     setTimeout(() => bus.emit('inbox-changed'), 3000);
   };
   const toggle = () => { setNow(Date.now()); setOpen(!open); };

@@ -716,8 +716,7 @@ GLOBAL = [
     "/client/board/badge",
     "/client/queue", "/client/queue?ended_hours=24",
     "/client/host-status", "/client/usage/meters", "/client/follows",
-    "/inbox?format=json", "/inbox?format=json&filter=open", "/inbox?format=json&filter=docs",
-    "/inbox?format=json&filter=done",
+    "/inbox?format=json&layout=2", "/inbox?format=json&layout=2&kind=doc&limit=50",
     "/guestbook?format=json&repo=&before=",
     "/history?format=json&repo=&before=", "/history/agents?format=json&q=&before=",
     "/docs", "/client/sessions", "/client/settings",
@@ -784,8 +783,9 @@ def detail_urls(captured):
         jid = urllib.parse.quote(job["id"])
         urls += [f"/queue-jobs/{jid}", f"/queue-jobs/{jid}/log?lines=40", f"/client/queue/jobs/{jid}/usage"]
     keys = set()
-    for name in ("/inbox?format=json&filter=open", "/inbox?format=json&filter=docs", "/inbox?format=json&filter=done"):
-        for row in json.loads(captured.get(name, b"{}") or b"{}").get("rows", []):
+    for name in ("/inbox?format=json&layout=2", "/inbox?format=json&layout=2&kind=doc&limit=50"):
+        listing = json.loads(captured.get(name, b"{}") or b"{}")
+        for row in listing.get("rows", []) + listing.get("waiting", []):
             if row.get("thread_key"):
                 keys.add(row["thread_key"])
     urls += [f"/inbox/thread/{urllib.parse.quote(key, safe='')}?format=json" for key in sorted(keys)]

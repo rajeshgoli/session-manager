@@ -35,8 +35,6 @@ use work_threads::ThreadCatalog;
 /// The Open list holds threads with activity this recent, plus every thread
 /// that needs the owner or holds an unread Finished turn.
 const OPEN_WINDOW: time::Duration = time::Duration::days(7);
-/// Rows the Docs and Done lists return, newest first.
-const LIST_LIMIT: usize = 200;
 /// Quoted passages one send may carry.
 const MAX_QUOTES: usize = 100;
 /// The signed page token's subject: one token covers every Inbox write.
@@ -376,10 +374,6 @@ fn follow_line(follow: &Follow) -> (String, Option<String>) {
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct InboxQuery {
-    #[serde(default)]
-    filter: Option<String>,
-    #[serde(default)]
-    format: Option<String>,
     /// `2`: the waiting list plus paged, searchable history (sm#2700 C.3).
     #[serde(default)]
     layout: Option<String>,
@@ -398,15 +392,6 @@ pub(super) struct InboxQuery {
 /// History rows one `layout=2` page returns by default, and at most.
 const PAGE_DEFAULT: usize = 50;
 const PAGE_MAX: usize = 200;
-
-/// The rows a filter shows and the Open badge values (which always count
-/// the Open list).
-struct Listing {
-    rows: Vec<InboxRow>,
-    needs_you_count: usize,
-    blocked_count: usize,
-    has_new: bool,
-}
 
 /// Every thread row, plus the Board row when a board event pinged this week.
 fn all_rows(state: &AppState) -> Result<Vec<InboxRow>, ApiError> {
@@ -450,43 +435,6 @@ fn badge_values(open: &[&InboxRow]) -> (usize, usize, bool) {
     let blocked = open.iter().filter(|row| row.group == "blocked").count();
     let has_new = open.iter().any(|row| row.group == "new");
     (needs_you, blocked, has_new)
-}
-
-fn inbox_listing(state: &AppState, filter: &str) -> Result<Listing, ApiError> {
-    let rows = all_rows(state)?;
-    let cutoff = open_cutoff();
-    let (needs_you_count, blocked_count, has_new) = badge_values(&open_rows(&rows, &cutoff));
-    let newest_first = |a: &InboxRow, b: &InboxRow| b.newest_at.cmp(&a.newest_at);
-    let mut rows: Vec<InboxRow> = match filter {
-        "done" => rows
-            .into_iter()
-            .filter(|row| row.done && row.folded_by.is_none())
-            .collect(),
-        "docs" => rows
-            .into_iter()
-            .filter(|row| row.doc_id.is_some())
-            .collect(),
-        _ => rows
-            .into_iter()
-            .filter(|row| is_open(row, &cutoff))
-            .collect(),
-    };
-    if filter == "open" {
-        rows.sort_by(|a, b| {
-            group_rank(a.group)
-                .cmp(&group_rank(b.group))
-                .then_with(|| newest_first(a, b))
-        });
-    } else {
-        rows.sort_by(newest_first);
-        rows.truncate(LIST_LIMIT);
-    }
-    Ok(Listing {
-        rows,
-        needs_you_count,
-        blocked_count,
-        has_new,
-    })
 }
 
 /// Whether a row matches a search: title, preview, agents, repo, or the
@@ -603,201 +551,24 @@ fn html(body: String) -> Response {
         .into_response()
 }
 
-/// `GET /inbox`: the list, as a page or `?format=json`. `?filter=` is
-/// `open` (default), `docs` or `done`.
+/// Serve the browser shell or the waiting list and paged history.
 pub(super) async fn get_inbox(
     State(state): State<Arc<AppState>>,
     Query(query): Query<InboxQuery>,
     request: Request,
 ) -> Result<Response, ApiError> {
     ensure_owner_page_read_allowed(&state, &request)?;
-    let filter = match query.filter.as_deref() {
-        None | Some("" | "open") => "open",
-        Some("docs") => "docs",
-        Some("done") => "done",
-        Some(_) => return Err(bad_request("filter must be open, docs or done")),
-    };
     if let Some(shell) = web::shell_page(&state, &request) {
         return Ok(shell);
     }
-    let json_format = query.format.as_deref() == Some("json") || web::wants_json(&request);
-    match query.layout.as_deref() {
-        None | Some("") => {}
-        Some("2") if json_format => {
-            let body = inbox_layout_two(&state, &query)?;
-            return Ok((
-                [(CACHE_CONTROL, "private, no-cache".to_owned())],
-                Json(body),
-            )
-                .into_response());
-        }
-        Some("2") => {}
-        Some(_) => return Err(bad_request("layout must be 2")),
+    if !matches!(query.layout.as_deref(), None | Some("" | "2")) {
+        return Err(bad_request("layout must be 2"));
     }
-    let listing = inbox_listing(&state, filter)?;
-    if json_format {
-        return Ok(Json(json!({
-            "filter": filter,
-            "needs_you_count": listing.needs_you_count,
-            "blocked_count": listing.blocked_count,
-            "has_new": listing.has_new,
-            "rows": listing.rows,
-        }))
-        .into_response());
-    }
-    Ok(html(render_inbox_page(
-        &state,
-        filter,
-        &listing.rows,
-        listing.needs_you_count,
-    )))
-}
-
-const INBOX_STYLE: &str = r#"
-.filters { display: flex; gap: 6px; margin: 0 0 10px; }
-.filters a { font: 12px var(--mono); padding: 2px 10px; border-radius: 999px; border: 1px solid var(--kl); color: var(--kt2); }
-.filters a.on { color: var(--kc); border-color: #143744; background: #0f2530; }
-.row-card { display: block; }
-.row-card .row { flex-wrap: nowrap; }
-.row-card .t { font-weight: 600; min-width: 0; flex: 0 1 auto; }
-.row-card .m { flex-shrink: 0; }
-.row-card .p { margin: 2px 0; }
-.card.nw { border-left-color: #F0ABFC; }
-.card.bl { border-left-color: #FB7185; } .lbl.bl { color: #FB7185; }
-.lbl.a { color: var(--ka); } .lbl.nw { color: #F0ABFC; } .lbl.fin { color: var(--kc); }
-.card.fin { border-left-color: var(--kc); }
-button.done { font: 11px var(--mono); color: var(--kt2); background: var(--k2); border: 1px solid var(--kl);
-  border-radius: 999px; padding: 1px 8px; cursor: pointer; }
-.empty { color: var(--kt3); margin: 24px 4px; }
-.fold { margin: 18px 0; }
-.fold > summary { cursor: pointer; font: 12px var(--mono); color: var(--kt2); padding: 8px 4px; }
-"#;
-
-fn render_row(row: &InboxRow, now: OffsetDateTime, show_done: bool) -> String {
-    let edge = match row.group {
-        "blocked" => "bl",
-        "needs_you" => "a",
-        "finished" => "fin",
-        "new" => "nw",
-        _ => "",
-    };
-    let tag = if row.kind == "doc" {
-        r#"<span class="chip v">DOC</span> "#
-    } else {
-        ""
-    };
-    let mut sub = Vec::new();
-    if !row.repo.is_empty() {
-        sub.push(escape_html(&row.repo));
-    }
-    sub.extend(row.agents.iter().map(|name| escape_html(name)));
-    if row.doc_count > 0 {
-        sub.push(format!(
-            "{} docs, {} revisions",
-            row.doc_count, row.revision_count
-        ));
-    }
-    let done_button = if show_done && !row.done {
-        format!(
-            r#" <button class="done" data-key="{}">Done</button>"#,
-            escape_html(&row.thread_key)
-        )
-    } else {
-        String::new()
-    };
-    let archive_button = if row.folded_by == Some("archived") {
-        format!(
-            r#" <button class="unarchive" data-key="{}">Unarchive</button>"#,
-            escape_html(&row.thread_key)
-        )
-    } else {
-        format!(
-            r#" <button class="archive" data-key="{}">Archive</button>"#,
-            escape_html(&row.thread_key)
-        )
-    };
-    format!(
-        r#"<div class="card {edge}"><a class="row-card" href="{url}"><div class="row">{tag}<span class="t">{title}</span><span class="sp"></span><span class="m">{when}</span></div><div class="p">{preview}</div></a><div class="row"><span class="m">{sub}</span><span class="sp"></span>{done_button}{archive_button}</div></div>"#,
-        url = escape_html(&row.url),
-        title = escape_html(&row.title),
-        when = escape_html(&relative_time(&row.newest_at, now)),
-        preview = escape_html(&row.preview),
-        sub = sub.join(" · "),
+    Ok((
+        [(CACHE_CONTROL, "private, no-cache")],
+        Json(inbox_layout_two(&state, &query)?),
     )
-}
-
-fn render_inbox_page(
-    state: &AppState,
-    filter: &str,
-    rows: &[InboxRow],
-    needs_you_count: usize,
-) -> String {
-    let now = OffsetDateTime::now_utc();
-    let chip = |name: &str, label: &str| {
-        let class = if name == filter { " class=\"on\"" } else { "" };
-        format!(r#"<a{class} href="/inbox?filter={name}">{label}</a>"#)
-    };
-    let mut body = format!(
-        r#"<style>{INBOX_STYLE}</style><div class="filters">{}{}{}</div>"#,
-        chip("open", "Open"),
-        chip("docs", "Docs"),
-        chip("done", "Done")
-    );
-    if rows.is_empty() {
-        body.push_str(r#"<p class="empty">Nothing here.</p>"#);
-    } else if filter == "open" {
-        for (group, label, class) in [
-            ("blocked", "Blocked on you", "bl"),
-            ("needs_you", "Needs you", "a"),
-            ("new", "New", "nw"),
-            ("finished", "Finished", "fin"),
-            ("earlier", "Earlier", ""),
-        ] {
-            let group_rows: Vec<&InboxRow> = rows.iter().filter(|r| r.group == group).collect();
-            if group_rows.is_empty() {
-                continue;
-            }
-            body.push_str(&format!(
-                r#"<h2 class="lbl {class}">{label} · {}</h2>"#,
-                group_rows.len()
-            ));
-            for row in group_rows {
-                body.push_str(&render_row(row, now, true));
-            }
-        }
-        let folded: Vec<_> = rows.iter().filter(|row| row.group == "folded").collect();
-        if !folded.is_empty() {
-            let names = folded
-                .iter()
-                .take(3)
-                .map(|row| escape_html(&row.title))
-                .collect::<Vec<_>>()
-                .join(", ");
-            body.push_str(&format!(r#"<details class="fold" id="folded"><summary>Folded · {} threads ({names}{more})</summary>"#, folded.len(), more = if folded.len() > 3 { ", …" } else { "" }));
-            for row in folded {
-                body.push_str(&render_row(row, now, false));
-            }
-            body.push_str("</details>");
-        }
-    } else {
-        for row in rows {
-            body.push_str(&render_row(row, now, filter != "done"));
-        }
-    }
-    let config = json!({
-        "token": docs::issue_doc_token(&state.config, TOKEN_SUBJECT),
-        "page": "list",
-    });
-    body.push_str(&format!(
-        "<script>{INBOX_CLIENT_JS}({});</script>",
-        inline_json(&config)
-    ));
-    let status = if needs_you_count > 0 {
-        format!(r#"<span class="chip a">{needs_you_count} need you</span>"#)
-    } else {
-        String::new()
-    };
-    page_shell_with_status("Inbox", "inbox", &status, &body)
+        .into_response())
 }
 
 /// One entry on an agent thread's page.

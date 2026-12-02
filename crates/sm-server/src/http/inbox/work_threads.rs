@@ -1026,7 +1026,7 @@ pub(crate) fn thread_page(
     if let Some(choices) = &assign {
         body.push_str(&assign_sheet(choices));
     }
-    let config = json!({"page": "thread", "token": docs::issue_doc_token(&state.config, TOKEN_SUBJECT),
+    let config = json!({"token": docs::issue_doc_token(&state.config, TOKEN_SUBJECT),
         "threadKey": key, "sessionId": selected.as_ref().and_then(|v| v["id"].as_str()),
         "replyOptions": options, "canSend": reply_to.is_some(), "at": at});
     body.push_str(&format!(

@@ -717,18 +717,6 @@ async fn web_activity_holds_pushes_until_the_web_goes_idle() {
 
 // ---- Inbox (sm#1647) -------------------------------------------------------
 
-async fn inbox(f: &Fixture, filter: &str) -> Value {
-    let (status, body) = request(
-        &f.app,
-        "GET",
-        &format!("/inbox?format=json&filter={filter}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    body
-}
-
 fn keys(listing: &Value) -> Vec<String> {
     listing["rows"]
         .as_array()
@@ -793,7 +781,7 @@ async fn a_ticket_collects_two_agents_and_a_doc_while_an_unlinked_pr_stays_separ
     created_id(&f, "child001", "Successor", json!({})).await;
     publish_doc(&f, "eng00001", "docs/memo.md", false);
     created_id(&f, "orphan01", "PR update", json!({})).await;
-    let listing = inbox(&f, "open").await;
+    let listing = layout_two(&f, "&q=acme").await;
     assert_eq!(keys(&listing).len(), 2, "{listing}");
     let ticket = row(&listing, "ticket:acme/widgets#1782");
     assert_eq!(ticket["message_count"], 2);
@@ -836,17 +824,13 @@ async fn old_done_mark_moves_to_the_ticket_without_reappearing() {
     assert_eq!(status, StatusCode::OK);
     seed_claim(&f, "eng00001", "ticket", 1782);
     assert_eq!(
-        row(&inbox(&f, "open").await, "ticket:acme/widgets#1782"),
-        Value::Null
-    );
-    assert_eq!(
-        row(&inbox(&f, "done").await, "ticket:acme/widgets#1782")["done"],
+        row(&layout_two(&f, "").await, "ticket:acme/widgets#1782")["done"],
         true
     );
     created_id(&f, "eng00001", "New work", json!({})).await;
     assert_eq!(
-        row(&inbox(&f, "open").await, "ticket:acme/widgets#1782")["group"],
-        "new"
+        row(&layout_two(&f, "&q=1782").await, "ticket:acme/widgets#1782")["unread"],
+        true
     );
 }
 
@@ -906,12 +890,13 @@ async fn old_done_mark_stays_with_the_first_ticket_when_an_agent_changes_tickets
     )
     .unwrap();
     assert_eq!(
-        row(&inbox(&f, "done").await, "ticket:acme/widgets#1782")["done"],
+        row(&layout_two(&f, "").await, "ticket:acme/widgets#1782")["done"],
         true
     );
-    // The second ticket's message is older than the Open window, so check
-    // it is not Done rather than looking for it in Open.
-    assert!(!keys(&inbox(&f, "done").await).contains(&"ticket:acme/widgets#1783".to_owned()));
+    assert_eq!(
+        row(&layout_two(&f, "").await, "ticket:acme/widgets#1783")["done"],
+        false
+    );
 }
 
 #[tokio::test]
@@ -967,8 +952,8 @@ async fn done_reads_only_finished_work_in_the_selected_ticket() {
     assert!(finished[0].read_at.is_some());
     assert!(finished[1].read_at.is_none());
     assert_eq!(
-        row(&inbox(&f, "open").await, "ticket:acme/widgets#1783")["group"],
-        "finished"
+        row(&layout_two(&f, "").await, "ticket:acme/widgets#1783")["unread"],
+        true
     );
 }
 
@@ -980,7 +965,10 @@ async fn doc_waits_for_archive_and_a_revision_unfolds_it() {
     let store = OwnerDocStore::new(f.dir.join("message_queue.db"));
     store.record_view(&doc, &"b".repeat(40)).unwrap();
     let key = "pr:acme/widgets#12";
-    assert_eq!(row(&inbox(&f, "open").await, key)["folded_by"], Value::Null);
+    assert_eq!(
+        row(&layout_two(&f, "").await, key)["folded_by"],
+        Value::Null
+    );
     let (status, body) = request(
         &f.app,
         "POST",
@@ -989,7 +977,7 @@ async fn doc_waits_for_archive_and_a_revision_unfolds_it() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(row(&inbox(&f, "open").await, key)["folded_by"], "archived");
+    assert_eq!(row(&layout_two(&f, "").await, key)["folded_by"], "archived");
     let (status, _) = request(
         &f.app,
         "POST",
@@ -998,7 +986,10 @@ async fn doc_waits_for_archive_and_a_revision_unfolds_it() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(row(&inbox(&f, "open").await, key)["folded_by"], Value::Null);
+    assert_eq!(
+        row(&layout_two(&f, "").await, key)["folded_by"],
+        Value::Null
+    );
     let (status, _) = request(
         &f.app,
         "POST",
@@ -1025,13 +1016,13 @@ async fn doc_waits_for_archive_and_a_revision_unfolds_it() {
             |_| false,
         )
         .unwrap();
-    let row = row(&inbox(&f, "open").await, key);
+    let row = row(&layout_two(&f, "").await, key);
     assert_eq!(row["folded_by"], Value::Null);
     assert_eq!(row["revision_count"], 2);
 }
 
 #[tokio::test]
-async fn an_unread_finished_retired_agent_folds_as_ended() {
+async fn finished_history_is_unread_only_while_the_agent_is_live() {
     // sm#1981: Finished work matters only while its agent is live.
     let f = fixture();
     let turns = sm_server::turn_messages::TurnMessageStore::new(f.dir.join("message_queue.db"));
@@ -1048,15 +1039,14 @@ async fn an_unread_finished_retired_agent_folds_as_ended() {
             )
             .unwrap();
     }
-    let listing = inbox(&f, "open").await;
+    let listing = layout_two(&f, "").await;
     let retired = row(&listing, "agent:child001");
-    assert_eq!(retired["group"], "folded");
-    assert_eq!(retired["folded_by"], "ended");
-    assert_eq!(row(&listing, "agent:eng00001")["group"], "finished");
+    assert_eq!(retired["unread"], false);
+    assert_eq!(row(&listing, "agent:eng00001")["unread"], true);
 }
 
 #[tokio::test]
-async fn a_retired_agents_recent_message_stays_out_of_the_fold() {
+async fn reading_a_retired_agents_message_clears_unread_in_history() {
     // sm#2249: a message the owner was pinged about stays findable after its
     // agent retires, even once viewed.
     let f = fixture();
@@ -1069,9 +1059,9 @@ async fn a_retired_agents_recent_message_stays_out_of_the_fold() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let retired = row(&inbox(&f, "open").await, "agent:child001");
-    assert_eq!(retired["group"], "earlier", "{retired}");
-    assert_eq!(retired["folded_by"], Value::Null);
+    let retired = row(&layout_two(&f, "").await, "agent:child001");
+    assert_eq!(retired["unread"], false, "{retired}");
+    assert_eq!(retired["status"], "ended");
 }
 
 #[tokio::test]
@@ -1101,25 +1091,19 @@ async fn pinged_board_events_collect_in_one_board_row() {
             )
             .unwrap();
     }
-    let listing = inbox(&f, "open").await;
-    let board = row(&listing, "board");
-    assert_eq!(board["kind"], "board");
-    assert_eq!(board["group"], "new", "{board}");
-    assert_eq!(board["cause"], "board", "{board}");
-    assert_eq!(board["url"], "/board#lane-1");
-    // Only the two events that pinged the phone count.
-    assert_eq!(board["message_count"], 2, "{board}");
-    assert_eq!(
-        keys(&listing).iter().filter(|key| *key == "board").count(),
-        1
-    );
+    let listing = layout_two(&f, "").await;
+    let waiting = listing["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 2);
+    assert!(waiting
+        .iter()
+        .all(|item| item["who"] == "Board" && item["open"] == "/board#lane-1"));
 
     // Reading the row as a thread lists the events and marks it read.
     let (status, thread) = request(&f.app, "GET", "/inbox/thread/board?format=json", None).await;
     assert_eq!(status, StatusCode::OK, "{thread}");
     assert_eq!(thread["items"].as_array().unwrap().len(), 2, "{thread}");
     assert_eq!(thread["items"][0]["link"], "/board#lane-1");
-    assert_eq!(row(&inbox(&f, "open").await, "board")["group"], "earlier");
+    assert_eq!(layout_two(&f, "").await["waiting"], json!([]));
 
     // Done and Archive, which every client offers on a row, mark it read.
     for path in ["/inbox/done", "/inbox/archive", "/inbox/unarchive"] {
@@ -1127,7 +1111,7 @@ async fn pinged_board_events_collect_in_one_board_row() {
             request(&f.app, "POST", path, Some(json!({"thread_key": "board"}))).await;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
-    assert_eq!(row(&inbox(&f, "open").await, "board")["group"], "earlier");
+    assert_eq!(layout_two(&f, "").await["waiting"], json!([]));
 }
 
 // ---- Waiting list and history (sm#2700 C.1–C.5) ------------------------------
@@ -1248,6 +1232,16 @@ async fn one_waiting_list_blocked_first_then_newest() {
         ],
         "{listing:#}"
     );
+    let blocked = waiting[0]["badge_open"].as_str().unwrap();
+    assert!(
+        blocked.starts_with("/terminal/blk00001?open=thread:blk00001&at=msg_"),
+        "{blocked}"
+    );
+    let review = waiting[3]["badge_open"].as_str().unwrap();
+    assert!(
+        review.starts_with("/read/docs/widgets/docs/guide.md?version="),
+        "{review}"
+    );
     assert_eq!(waiting[0]["what"], "Which venue?");
     assert_eq!(waiting[0]["open"], "/inbox?open=work:agent:blk00001");
     assert_eq!(waiting[0]["thread_key"], "agent:blk00001");
@@ -1264,16 +1258,10 @@ async fn one_waiting_list_blocked_first_then_newest() {
     assert!(row(&listing, "agent:eng00001")["waiting_tone"].is_null());
     assert!(listing["next_before"].is_null());
 
-    // The sidebar values keep today's meaning.
-    let old = inbox(&f, "open").await;
-    for key in ["needs_you_count", "blocked_count", "has_new"] {
-        assert_eq!(listing[key], old[key], "{key}");
-    }
     assert_eq!(listing["blocked_count"], 1);
-    // The old shape is untouched without layout=2.
-    assert!(old.get("waiting").is_none());
-    assert!(old["rows"][0].get("unread").is_none());
-    assert_eq!(old["filter"], "open");
+    let (status, default) = request(&f.app, "GET", "/inbox?format=json", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(default, listing);
 }
 
 #[tokio::test]
@@ -1385,7 +1373,7 @@ async fn a_thread_names_the_item_that_waits() {
 }
 
 #[tokio::test]
-async fn inbox_groups_threads_by_what_they_need() {
+async fn inbox_search_preserves_message_and_document_details() {
     let f = fixture();
     // Read, so earlier.
     created_id(&f, "orphan01", "# Old news\nx", json!({})).await;
@@ -1400,16 +1388,10 @@ async fn inbox_groups_threads_by_what_they_need() {
     publish_doc(&f, "eng00001", "docs/memo.md", true);
     publish_doc(&f, "eng00001", "docs/readout.md", false);
 
-    let listing = inbox(&f, "open").await;
+    let listing = layout_two(&f, "").await;
     assert_eq!(listing["needs_you_count"], 2);
     assert_eq!(listing["has_new"], true);
-    let order = keys(&listing);
-    assert_eq!(order.len(), 4, "{listing}");
-    assert!(order[..2].contains(&"agent:eng00001".to_owned()));
-    assert!(order[..2].contains(&"pr:acme/widgets#12".to_owned()));
-    assert_eq!(order[2], "agent:child001");
-    assert_eq!(order[3], "agent:orphan01");
-
+    let listing = layout_two(&f, "&q=eng00001").await;
     let eng = row(&listing, "agent:eng00001");
     assert_eq!(eng["group"], "needs_you");
     assert_eq!(eng["preview"], "Keep it?");
@@ -1417,6 +1399,7 @@ async fn inbox_groups_threads_by_what_they_need() {
     assert_eq!(eng["open_asks"], 1);
     assert_eq!(eng["status"], "live");
     assert_eq!(eng["url"], "/inbox/thread/agent%3Aeng00001");
+    let listing = layout_two(&f, "&kind=doc").await;
     let doc = row(&listing, "pr:acme/widgets#12");
     assert_eq!(doc["kind"], "pr");
     assert_eq!(doc["group"], "needs_you");
@@ -1427,21 +1410,7 @@ async fn inbox_groups_threads_by_what_they_need() {
     assert_eq!(doc["doc_count"], 2);
     assert_eq!(doc["revision_count"], 2);
     assert_eq!(doc["url"], "/inbox/thread/pr%3Aacme%2Fwidgets%2312");
-    assert_eq!(row(&listing, "agent:child001")["status"], "ended");
-
-    // The Docs filter lists every doc; the page shows the groups.
-    assert_eq!(keys(&inbox(&f, "docs").await).len(), 1);
-    let (status, page) = send(&f.app, "GET", "/inbox", None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(page.contains("Needs you · 2"), "{page}");
-    assert!(page.contains("New · 1"), "{page}");
-    // child001 retired, but its message is recent, so it stays out of the
-    // fold (sm#2249).
-    assert!(page.contains("Earlier · 1"), "{page}");
-    assert!(!page.contains("Folded ·"), "{page}");
-    assert!(page.contains(r#"class="tab on" href="/inbox""#), "{page}");
-    let (status, _) = send(&f.app, "GET", "/inbox?filter=bogus", None).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(keys(&listing).len(), 1);
 }
 
 #[tokio::test]
@@ -1477,7 +1446,7 @@ async fn a_verdict_shows_only_while_the_latest_revision_has_it() {
         )
         .unwrap();
     let key = "pr:acme/widgets#12";
-    let reviewed = row(&inbox(&f, "docs").await, key);
+    let reviewed = row(&layout_two(&f, "&kind=doc").await, key);
     assert_eq!(reviewed["status"], "reviewed");
     assert_eq!(reviewed["verdict"], "approve");
     assert_eq!(reviewed["preview"], "You reviewed · Approved");
@@ -1501,7 +1470,7 @@ async fn a_verdict_shows_only_while_the_latest_revision_has_it() {
         )
         .unwrap();
     store.record_view(&doc, &git_blob_sha(b"v2")).unwrap();
-    let read = row(&inbox(&f, "docs").await, key);
+    let read = row(&layout_two(&f, "&kind=doc").await, key);
     assert_eq!(read["status"], "read");
     assert_eq!(read["verdict"], Value::Null);
     assert_eq!(read["preview"], "Read");
@@ -1511,9 +1480,9 @@ async fn a_verdict_shows_only_while_the_latest_revision_has_it() {
 async fn a_review_request_from_an_ended_agent_is_new_not_needs_you() {
     let f = fixture();
     publish_doc(&f, "orphan01", "docs/memo.md", true);
-    let listing = inbox(&f, "open").await;
+    let listing = layout_two(&f, "").await;
     assert_eq!(listing["needs_you_count"], 0);
-    assert_eq!(row(&listing, "pr:acme/widgets#12")["group"], "new");
+    assert_eq!(row(&listing, "pr:acme/widgets#12")["unread"], true);
 }
 
 #[tokio::test]
@@ -1554,7 +1523,7 @@ async fn thread_send_answers_the_open_question_once() {
     );
     let (_, message) = request(&f.app, "GET", &format!("/messages/{ask}?format=json"), None).await;
     assert_eq!(message["state"], "replied");
-    let listing = inbox(&f, "open").await;
+    let listing = layout_two(&f, "&q=eng00001").await;
     assert_eq!(listing["needs_you_count"], 0);
     assert_eq!(row(&listing, "agent:eng00001")["preview"], "Copying");
     let (_, page) = send(&f.app, "GET", "/inbox/thread/agent%3Aeng00001", None).await;
@@ -1609,10 +1578,10 @@ async fn writing_first_sends_a_note_without_a_re_line() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].0, "eng00001");
     assert_eq!(queued[0].1, "Pause the copy.\n\n[sent from sm app]");
-    let listing = inbox(&f, "open").await;
+    let listing = layout_two(&f, "").await;
     let thread = row(&listing, "agent:eng00001");
     assert_eq!(thread["preview"], "You: Pause the copy.");
-    assert_eq!(thread["group"], "earlier");
+    assert_eq!(thread["unread"], false);
     let (_, page) = send(&f.app, "GET", "/inbox/thread/agent%3Aeng00001", None).await;
     assert!(page.contains("Pause the copy."), "{page}");
 }
@@ -1632,13 +1601,13 @@ async fn done_clears_the_ask_and_anything_new_reopens_the_thread() {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    let listing = inbox(&f, "open").await;
-    assert_eq!(keys(&listing), Vec::<String>::new());
+    let listing = layout_two(&f, "").await;
+    assert_eq!(listing["waiting"], json!([]));
     assert_eq!(listing["needs_you_count"], 0);
-    assert_eq!(keys(&inbox(&f, "done").await).len(), 2);
+    assert_eq!(row(&listing, "agent:eng00001")["done"], true);
     let (_, message) = request(&f.app, "GET", &format!("/messages/{ask}?format=json"), None).await;
     assert_eq!(message["state"], "handled");
-    let docs = inbox(&f, "docs").await;
+    let docs = layout_two(&f, "&kind=doc").await;
     assert_eq!(row(&docs, "pr:acme/widgets#12")["status"], "new");
     assert_eq!(row(&docs, "pr:acme/widgets#12")["done"], true);
     let conn = Connection::open(f.dir.join("message_queue.db")).unwrap();
@@ -1652,11 +1621,11 @@ async fn done_clears_the_ask_and_anything_new_reopens_the_thread() {
         "Done messages nobody"
     );
 
-    // The agent writes again: the thread is back in Open.
+    // A new message reopens the thread and makes it unread.
     created_id(&f, "eng00001", "# One more thing\nx", json!({})).await;
-    let listing = inbox(&f, "open").await;
-    assert_eq!(keys(&listing), vec!["agent:eng00001".to_owned()]);
-    assert_eq!(row(&listing, "agent:eng00001")["group"], "new");
+    let listing = layout_two(&f, "&q=eng00001").await;
+    assert_eq!(row(&listing, "agent:eng00001")["done"], false);
+    assert_eq!(row(&listing, "agent:eng00001")["unread"], true);
     assert_eq!(row(&listing, "agent:eng00001")["cause"], "message");
 
     for (key, status) in [
@@ -1695,9 +1664,10 @@ async fn a_fired_follow_is_new_until_its_thread_is_read() {
     store
         .fire(&follow.id, REASON_TASK_COMPLETE, now, None)
         .unwrap();
-    let listing = inbox(&f, "open").await;
-    let thread = row(&listing, "agent:eng00001");
-    assert_eq!(thread["group"], "new");
+    let listing = layout_two(&f, "").await;
+    assert_eq!(listing["waiting"][0]["kind"], "follow");
+    let thread = row(&layout_two(&f, "&q=eng00001").await, "agent:eng00001");
+    assert_eq!(thread["unread"], true);
     // The top-right badge counts a row that a fired follow made new (sm#2699).
     assert_eq!(thread["cause"], "follow", "{thread}");
     assert_eq!(thread["cause_session"], "eng00001", "{thread}");
@@ -1711,8 +1681,8 @@ async fn a_fired_follow_is_new_until_its_thread_is_read() {
         "{page}"
     );
     assert_eq!(
-        row(&inbox(&f, "open").await, "agent:eng00001")["group"],
-        "earlier"
+        row(&layout_two(&f, "").await, "agent:eng00001")["unread"],
+        false
     );
     // A follow that fires in the same second as the read is still new.
     let (job, _) = store
@@ -1732,8 +1702,8 @@ async fn a_fired_follow_is_new_until_its_thread_is_read() {
         .fire(&job.id, REASON_TASK_COMPLETE, now, None)
         .unwrap();
     assert_eq!(
-        row(&inbox(&f, "open").await, "agent:eng00001")["group"],
-        "new"
+        row(&layout_two(&f, "&q=eng00001").await, "agent:eng00001")["unread"],
+        true
     );
 }
 
@@ -1823,7 +1793,7 @@ async fn thread_json_carries_the_fields_a_native_thread_draws() {
     assert!(reply["to"].is_null(), "sent to the thread's own agent");
     // A row with a doc names the doc's reader page, which the phone opens.
     publish_doc(&f, "doc00001", "docs/memo.md", false);
-    let listing = inbox(&f, "docs").await;
+    let listing = layout_two(&f, "&kind=doc").await;
     let doc = row(&listing, "pr:acme/widgets#12");
     assert!(
         doc["doc_url"].as_str().unwrap().starts_with("/docs/"),
@@ -1877,7 +1847,10 @@ async fn task_complete_puts_the_summary_written_after_it_in_finished() {
     let entry = watch_entry(&f, "eng00001").await;
     assert_eq!(entry["attention"]["section"], "finished", "{entry}");
     assert!(entry["facts"]["finished"]["text"].is_null(), "{entry}");
-    assert_eq!(row(&inbox(&f, "open").await, "agent:eng00001"), Value::Null);
+    assert_eq!(
+        row(&layout_two(&f, "").await, "agent:eng00001"),
+        Value::Null
+    );
 
     stop_hook(
         &f,
@@ -1903,13 +1876,13 @@ async fn task_complete_puts_the_summary_written_after_it_in_finished() {
     // The Inbox shows it in Finished, below New (a message the owner was
     // pinged about), with the first line.
     created_id(&f, "orphan01", "# For your information\nx", json!({})).await;
-    let listing = inbox(&f, "open").await;
+    let listing = layout_two(&f, "").await;
     assert_eq!(
         keys(&listing),
         vec!["agent:orphan01".to_owned(), "agent:eng00001".to_owned()]
     );
     let finished = row(&listing, "agent:eng00001");
-    assert_eq!(finished["group"], "finished");
+    assert_eq!(finished["unread"], true);
     assert_eq!(
         finished["preview"],
         "**1855 done and closed:** 68 views built"
@@ -1953,8 +1926,8 @@ async fn task_complete_puts_the_summary_written_after_it_in_finished() {
     assert!(entry["facts"]["finished"].is_null(), "{entry}");
     assert_ne!(entry["attention"]["section"], "finished");
     assert_eq!(
-        row(&inbox(&f, "open").await, "agent:eng00001")["group"],
-        "finished"
+        row(&layout_two(&f, "").await, "agent:eng00001")["unread"],
+        true
     );
 
     // Done reads it: the thread leaves Open and the row is read.
@@ -1966,7 +1939,10 @@ async fn task_complete_puts_the_summary_written_after_it_in_finished() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(row(&inbox(&f, "open").await, "agent:eng00001"), Value::Null);
+    assert_eq!(
+        row(&layout_two(&f, "").await, "agent:eng00001")["done"],
+        true
+    );
     let rows = sm_server::turn_messages::TurnMessageStore::new(f.dir.join("message_queue.db"))
         .finished()
         .unwrap();
@@ -2015,8 +1991,8 @@ async fn an_unread_finished_thread_stays_open_past_the_open_window() {
             "Done long ago",
         )
         .unwrap();
-    let listing = inbox(&f, "open").await;
-    assert_eq!(row(&listing, "agent:eng00001")["group"], "finished");
+    let listing = layout_two(&f, "").await;
+    assert_eq!(row(&listing, "agent:eng00001")["unread"], true);
 }
 
 // ---- An agent's answer to an Inbox send (sm#1844) --------------------------
@@ -2046,9 +2022,9 @@ async fn the_agents_answer_to_an_inbox_send_appears_in_its_thread() {
     assert_eq!(status, StatusCode::OK);
     stop_hook(&f, "eng00001", "**Healthy.** 99 of 123 chunks uploaded.").await;
 
-    let listing = inbox(&f, "open").await;
+    let listing = layout_two(&f, "").await;
     let thread_row = row(&listing, "agent:eng00001");
-    assert_eq!(thread_row["group"], "new", "{listing}");
+    assert_eq!(thread_row["unread"], true, "{listing}");
     assert_eq!(thread_row["cause"], "reply", "{listing}");
     assert_eq!(
         thread_row["preview"],
@@ -2078,8 +2054,8 @@ async fn the_agents_answer_to_an_inbox_send_appears_in_its_thread() {
 
     // Reading the thread makes it earlier; a later turn adds nothing.
     assert_eq!(
-        row(&inbox(&f, "open").await, "agent:eng00001")["group"],
-        "earlier"
+        row(&layout_two(&f, "").await, "agent:eng00001")["unread"],
+        false
     );
     stop_hook(&f, "eng00001", "Unprompted progress note").await;
     let (_, thread) = request(
@@ -2117,8 +2093,10 @@ async fn check_clears_a_review_request_and_a_finished_summary_from_the_agents_pa
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["kind"], "doc_review");
     assert!(body["facts"]["you"].is_null(), "{body}");
-    let docs = inbox(&f, "docs").await;
-    assert_ne!(row(&docs, &format!("doc:{doc}"))["group"], "needs_you");
+    let docs = layout_two(&f, "&kind=doc").await;
+    let reviewed = row(&docs, "pr:acme/widgets#12");
+    assert_eq!(reviewed["doc_id"], doc);
+    assert!(reviewed["waiting_tone"].is_null());
 
     // Finished: ✓ marks it read, as Inbox Done does.
     stop_hook(&f, "eng00001", "Working").await;
@@ -2132,8 +2110,8 @@ async fn check_clears_a_review_request_and_a_finished_summary_from_the_agents_pa
     assert_eq!(status, StatusCode::OK);
     stop_hook(&f, "eng00001", "All done").await;
     assert_eq!(
-        row(&inbox(&f, "open").await, "agent:eng00001")["group"],
-        "finished"
+        row(&layout_two(&f, "").await, "agent:eng00001")["unread"],
+        true
     );
     let (status, body) = request(
         &f.app,
@@ -2147,8 +2125,8 @@ async fn check_clears_a_review_request_and_a_finished_summary_from_the_agents_pa
     // The summary stays on the card as read context (sm#1932).
     assert_eq!(body["facts"]["finished"]["read"], true, "{body}");
     assert_ne!(
-        row(&inbox(&f, "open").await, "agent:eng00001")["group"],
-        "finished"
+        row(&layout_two(&f, "").await, "agent:eng00001")["unread"],
+        true
     );
 
     let (status, _) = request(
@@ -2535,9 +2513,9 @@ async fn sm_blocked_files_a_blocked_on_you_thread_above_needs_you() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
-    let listing = inbox(&f, "open").await;
-    assert_eq!(keys(&listing)[0], "agent:eng00001", "{listing}");
-    assert_eq!(row(&listing, "agent:eng00001")["group"], "blocked");
+    let listing = layout_two(&f, "").await;
+    assert_eq!(listing["waiting"][0]["thread_key"], "agent:eng00001");
+    assert_eq!(listing["waiting"][0]["kind"], "blocked");
     assert_eq!(
         listing["needs_you_count"], 1,
         "the ended agent's ask no longer needs you"
@@ -2567,12 +2545,9 @@ async fn sm_blocked_files_a_blocked_on_you_thread_above_needs_you() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(done["cleared"], 1);
-    let listing = inbox(&f, "open").await;
-    assert_ne!(
-        row(&listing, "agent:eng00001")["group"],
-        "blocked",
-        "{listing}"
-    );
+    let listing = layout_two(&f, "").await;
+    assert_eq!(listing["blocked_count"], 0);
+    assert_eq!(listing["waiting"], json!([]));
 }
 
 #[tokio::test]

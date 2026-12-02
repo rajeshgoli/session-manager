@@ -2019,6 +2019,7 @@
         "you": {
           "dismissible": true,
           "kind": "message",
+          "message_id": "message-poll",
           "message_ids": [
             "message-poll"
           ],

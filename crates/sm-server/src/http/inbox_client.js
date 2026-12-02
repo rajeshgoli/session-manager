@@ -1,6 +1,6 @@
 (function (CONFIG) {
   'use strict';
-  // sm Inbox pages (sm#1647): Done on the list, and quote, send and Done on
+  // sm Inbox pages (sm#1647): quote, send and Done on
   // an agent thread. The pages are painted on the server; this only posts.
   function api(path, body) {
     var headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
@@ -23,32 +23,6 @@
     return s;
   }
   function collapse(text) { return (text || '').replace(/\s+/g, ' ').trim(); }
-
-  if (CONFIG.page === 'list') {
-    Array.prototype.forEach.call(document.querySelectorAll('button.done'), function (b) {
-      b.addEventListener('click', function () {
-        b.disabled = true;
-        api('/inbox/done', { thread_key: b.getAttribute('data-key') }).then(function () {
-          location.reload();
-        }, function (err) { b.disabled = false; b.textContent = err.message; });
-      });
-    });
-    Array.prototype.forEach.call(document.querySelectorAll('button.archive,button.unarchive'), function (b) {
-      b.addEventListener('click', function () {
-        b.disabled = true;
-        var method = b.classList.contains('unarchive') ? 'unarchive' : 'archive';
-        api('/inbox/' + method, { thread_key: b.getAttribute('data-key') }).then(function () {
-          location.reload();
-        }, function (err) { b.disabled = false; b.textContent = err.message; });
-      });
-    });
-    var fold = document.getElementById('folded');
-    if (fold) {
-      fold.open = localStorage.getItem('sm-inbox-folded-open') === 'true';
-      fold.addEventListener('toggle', function () { localStorage.setItem('sm-inbox-folded-open', String(fold.open)); });
-    }
-    return;
-  }
 
   var msg = document.getElementById('msg');
   var box = document.getElementById('box');

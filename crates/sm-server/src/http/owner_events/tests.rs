@@ -248,7 +248,7 @@ async fn records_owner_requests_by_surface_and_never_agents_or_strangers() {
     .await;
     f.send(request(
         Method::GET,
-        "/inbox?format=json",
+        "/inbox?format=json&layout=2",
         "sm.example.com",
         &[("cf-access-jwt-assertion", &owner)],
         "",
