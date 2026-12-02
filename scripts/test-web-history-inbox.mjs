@@ -38,7 +38,7 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
               work:{tickets:[{repo:'owner/repo',number:1768,title:'Memo',state:'closed'}],prs:[],docs:[]}}]};
           if (url.searchParams.has('transcript')) {
             const older = url.searchParams.get('before') === 'older-cursor';
-            data = {agents:older ? [{...data.agents[0], transcript_match:'Earlier conversation'}] : [],
+            data = {agents:older ? [{...data.agents[0], restorable:true, transcript_match:'Earlier conversation'}] : [],
               scanned:1, next_before:older ? null : 'older-cursor'};
           }
         } else if (url.pathname === '/watch/state') {
@@ -96,6 +96,8 @@ test('History links and Inbox scrolling at desktop and mobile sizes', async () =
       await page.getByRole('button', {name:'Search saved transcripts'}).click();
       await agent.getByText(/Earlier conversation/).waitFor();
       await page.getByText(/2 agents checked/).waitFor();
+      await agent.getByRole('button', {name:'Restore'}).click();
+      await agent.waitFor({state:'detached'});
       await page.getByRole('button', {name:'Back to Find'}).click();
       await agent.getByText(/Earlier conversation/).waitFor({state:'detached'});
       await page.getByRole('radio', {name:'Tickets'}).click();

@@ -71,19 +71,18 @@ function HistoryList({ agents }) {
     async function search() {
       let cursor = '';
       let scanned = 0;
-      let agents = [];
       try {
         do {
           const params = new URLSearchParams({format:'json', q:transcript, transcript:'true', before:cursor});
           const page = await api(`/history/agents?${params}`);
           if (!active) return;
-          agents = agents.concat(page.agents);
           scanned += page.scanned;
           cursor = page.next_before;
-          setResults({agents, scanned, done:!cursor});
+          const progress = {scanned, done:!cursor};
+          setResults(previous => ({...progress, agents:[...(previous?.agents || []), ...page.agents]}));
         } while (cursor);
       } catch (error) {
-        if (active) setResults({agents, scanned, done:true, error});
+        if (active) setResults(previous => ({...previous, scanned, done:true, error}));
       }
     }
     search();
@@ -101,7 +100,13 @@ function HistoryList({ agents }) {
   const restore = async agent => {
     if (busy) return;
     setBusy(agent.id);
-    try { await api(`/sessions/${encodeURIComponent(agent.id)}/restore`, {method:'POST',body:{}}); toast(`Restored ${agent.name}`, () => openPanel(`agent:${agent.id}`)); reload(); }
+    try {
+      await api(`/sessions/${encodeURIComponent(agent.id)}/restore`, {method:'POST',body:{}});
+      setResults(previous => previous?.agents
+        ? {...previous, agents:previous.agents.filter(row => row.id !== agent.id)} : previous);
+      toast(`Restored ${agent.name}`, () => openPanel(`agent:${agent.id}`));
+      reload();
+    }
     catch (e) { toast(e.message); }
     finally { setBusy(null); }
   };

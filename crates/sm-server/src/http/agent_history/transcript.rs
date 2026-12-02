@@ -28,7 +28,7 @@ pub(super) fn search(
                 search_lines(
                     BufReader::new(file),
                     pattern,
-                    record.codex_thread_id.as_deref(),
+                    record.provider_resume_id.as_deref(),
                 )
             });
         if let Some(snippet) = snippet {
