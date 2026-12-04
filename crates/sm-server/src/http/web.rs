@@ -295,7 +295,9 @@ mod tests {
         // The top-right badge of what waits on you (#2699) adds ~6 KiB.
         // main at 417b985 totals 546.3 KiB. Direct badge navigation and its
         // per-notification read state (#2717) add under 2 KiB.
-        const BUDGET: usize = 549 * 1024;
+        // main at f327ed9 had reached 551.6 KiB unbudgeted; the restart
+        // banner's tmux headline (#2735) adds under 0.1 KiB.
+        const BUDGET: usize = 552 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",
