@@ -507,8 +507,10 @@ impl AppState {
             };
             let was_lost = lost.is_some();
             if let Some((seen, at)) = lost {
-                watch.seen.remove(&socket);
+                // Forget the lost server only once it is handled, so a failed
+                // pass (tmux cannot start yet) is retried by the next one.
                 tmux_server_lost(self, &socket, &seen, at)?;
+                watch.seen.remove(&socket);
             }
             // The loss handler brings a server back; record whichever answers now.
             let current = if was_lost {
