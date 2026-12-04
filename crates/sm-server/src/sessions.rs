@@ -189,6 +189,9 @@ fn shared_session_state(path: &Path) -> Arc<SharedSessionState> {
 #[path = "session_reads_tests.rs"]
 mod session_reads_tests;
 
+/// Seat, provider, provider session, artifact path.
+type SeatSessionAppendKey = (String, String, String, Option<String>);
+
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     shared: Arc<SharedSessionState>,
@@ -227,7 +230,10 @@ pub struct SessionStore {
     /// complete server generation is ready, including stores cloned by it.
     codex_fork_event_monitors_enabled: Arc<AtomicBool>,
     credential_rotation_workers: Arc<Mutex<BTreeSet<String>>>,
-    seat_session_appends: Arc<Mutex<BTreeSet<(String, String, String)>>>,
+    /// Appends already written, keyed by seat, provider, provider session and
+    /// artifact path. The path is part of the key so an append that first
+    /// learns a binding's transcript is written even after a pathless one.
+    seat_session_appends: Arc<Mutex<BTreeSet<SeatSessionAppendKey>>>,
     clear_operation_locks: Arc<Mutex<BTreeMap<String, Weak<SessionClearLock>>>>,
     pub(crate) seat_session_store: SeatSessionStore,
     usage_identity_store: Option<UsageIdentityStore>,
@@ -855,6 +861,7 @@ impl SessionStore {
             seat_id.to_owned(),
             provider.to_owned(),
             provider_session_id.to_owned(),
+            artifact_path.map(ToOwned::to_owned),
         );
         {
             let Ok(mut appends) = self.seat_session_appends.lock() else {
@@ -21622,6 +21629,59 @@ sleep 30
 
         assert_eq!(session.status, "idle");
         assert_eq!(projected_activity_state(&session, &session.status), "idle");
+    }
+
+    #[test]
+    fn first_claude_stop_hook_binds_the_transcript_of_a_pre_assigned_session_id() {
+        // sm launches Claude with `--session-id`, so the seat knows its
+        // conversation id before any hook names the transcript. The first Stop
+        // records that id without a path, then with one; the ledger must keep
+        // the path or the usage scanner never credits the seat (#2734).
+        let conversation = "5a05bfe7-135b-41ae-a056-31072a72259a";
+        let state_file = unique_temp_path("preassigned");
+        fs::write(
+            &state_file,
+            json!({
+                "sessions": [
+                    {
+                        "id": "preassigned",
+                        "name": "claude-preassigned",
+                        "working_dir": "/private/tmp/pilot/seat",
+                        "tmux_session": "claude-preassigned",
+                        "log_file": "/tmp/preassigned.log",
+                        "provider": "claude",
+                        "provider_resume_id": conversation,
+                        "status": "running",
+                        "created_at": "2026-06-01T00:00:00",
+                        "last_activity": "2026-06-01T00:01:00"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = SessionStore::new_with_legacy_fallback(state_file.clone(), state_file);
+        let transcript = format!("/tmp/-private-tmp-pilot-seat/{conversation}.jsonl");
+
+        store
+            .apply_claude_stop_hook(
+                "preassigned",
+                None,
+                None,
+                None,
+                Some(&transcript),
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .seat_session_store
+                .transcript_paths("preassigned")
+                .unwrap(),
+            vec![transcript]
+        );
     }
 
     #[test]
