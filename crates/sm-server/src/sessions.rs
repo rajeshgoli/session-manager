@@ -1136,7 +1136,10 @@ impl SessionStore {
         )
     }
 
-    /// The tmux sockets live agents run on, the configured one first.
+    /// The tmux sockets to watch: the configured one, and every socket a
+    /// live local agent runs on. `""` is tmux's default socket, listed only
+    /// while an agent runs there, so sm never anchors a personal tmux it
+    /// has no agents on.
     pub fn live_tmux_sockets(&self) -> Result<Vec<String>> {
         let mut sockets = self
             .delivery_runtime
@@ -1145,17 +1148,22 @@ impl SessionStore {
             .into_iter()
             .collect::<Vec<_>>();
         for record in self.sessions_read_set()?.iter() {
-            let socket = record.tmux_socket_name.as_deref().map(str::trim);
-            if let Some(socket) = socket.filter(|socket| !socket.is_empty()) {
-                if !record.is_stopped() && !sockets.iter().any(|known| known == socket) {
-                    sockets.push(socket.to_owned());
-                }
+            if record.is_stopped()
+                || !is_primary_node(&record.node)
+                || record.tmux_session.trim().is_empty()
+            {
+                continue;
+            }
+            let socket = record.tmux_socket_name.as_deref().unwrap_or("").trim();
+            if !sockets.iter().any(|known| known == socket) {
+                sockets.push(socket.to_owned());
             }
         }
         Ok(sockets)
     }
 
-    /// The tmux server on `socket`, or `None` without a runtime.
+    /// The tmux server on `socket` (`""`: the default socket), or `None`
+    /// without a runtime.
     pub fn tmux_server_state(&self, socket: &str) -> Option<crate::runtime::TmuxServerState> {
         self.delivery_runtime
             .as_ref()
@@ -1224,7 +1232,9 @@ impl SessionStore {
                 continue;
             }
             let session_runtime = runtime.for_socket_name(record.tmux_socket_name.as_deref());
-            if only_socket.is_some_and(|socket| session_runtime.socket_name() != Some(socket)) {
+            if only_socket
+                .is_some_and(|socket| session_runtime.socket_name().unwrap_or("") != socket)
+            {
                 continue;
             }
             // A reboot proves that the saved process is gone even when tmux's
@@ -19085,6 +19095,9 @@ esac
             session("live", "shared"),
             session("launching", "shared"),
             session("elsewhere", "other"),
+            json!({"id": "plain", "name": "plain", "provider": "claude", "working_dir": "/repo",
+                "tmux_session": "plain", "provider_resume_id": "saved",
+                "status": "idle", "created_at": now_rfc3339(), "last_activity": now_rfc3339()}),
         ];
         let launch = json!({"id": "launch1", "operation_kind": "create",
             "session_id": "launching", "tmux_session": "launching", "tmux_socket_name": "shared",
@@ -19107,7 +19120,8 @@ esac
         );
         let mut sockets = store.live_tmux_sockets().unwrap();
         sockets.sort();
-        assert_eq!(sockets, ["other", "shared"]);
+        // "" is tmux's default socket, which `plain` runs on.
+        assert_eq!(sockets, ["", "other", "shared"]);
 
         let stopped = store
             .reconcile_lost_tmux_server("shared", "tmux stopped")
@@ -19120,6 +19134,18 @@ esac
         assert_eq!(state["sessions"][0]["status"], "stopped");
         assert_eq!(state["sessions"][0]["error_message"], "tmux stopped");
         assert_eq!(state["sessions"][0]["provider_resume_id"], "saved");
+        for index in 1..5 {
+            assert_eq!(state["sessions"][index], records[index]);
+        }
+        let stopped = store
+            .reconcile_lost_tmux_server("", "default tmux stopped")
+            .unwrap();
+        assert_eq!(
+            stopped.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["plain"]
+        );
+        let state = store.load_raw_json_value().unwrap();
+        assert_eq!(state["sessions"][4]["status"], "stopped");
         for index in 1..4 {
             assert_eq!(state["sessions"][index], records[index]);
         }

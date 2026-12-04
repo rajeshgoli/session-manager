@@ -363,7 +363,7 @@ const TMUX_AUTO_RESTORE_SPACING_SECONDS: i64 = 30 * 60;
 /// The tmux server last seen on each socket, by the watcher in `main`.
 #[derive(Default)]
 pub struct TmuxServerWatch {
-    /// Socket -> (`<pid> <start_time>`, when last seen up).
+    /// Socket (`""`: the default one) -> (`<pid> <start_time>`, when last seen up).
     seen: std::collections::HashMap<String, (String, OffsetDateTime)>,
 }
 
@@ -385,7 +385,12 @@ fn tmux_server_lost(
         .session_store
         .reconcile_lost_tmux_server(socket, &message)?;
     eprintln!(
-        "tmux server {lost} on {socket} is gone; {} agents stopped",
+        "tmux server {lost} on {} is gone; {} agents stopped",
+        if socket.is_empty() {
+            "the default socket"
+        } else {
+            socket
+        },
         stopped.len()
     );
     if stopped.is_empty() {

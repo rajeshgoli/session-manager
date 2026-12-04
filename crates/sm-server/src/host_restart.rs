@@ -423,7 +423,14 @@ impl HostRestartStore {
         now: OffsetDateTime,
     ) -> Result<HostRestart> {
         let conn = self.open()?;
+        let socket = if socket.is_empty() { "default" } else { socket };
         let key = format!("tmux:{socket}:{lost_identity}");
+        // Two sockets lost in the same second still get distinct ids.
+        let label: String = socket
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .take(32)
+            .collect();
         let stamp = now.unix_timestamp();
         conn.execute(
             r#"
@@ -432,7 +439,7 @@ impl HostRestartStore {
             VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6)
             "#,
             params![
-                format!("tmux-{stamp}"),
+                format!("tmux-{stamp}-{label}"),
                 key,
                 rfc3339(now),
                 lost_identity,
@@ -1536,6 +1543,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(store.previous_tmux_loss(&later.id).unwrap(), Some(found));
+        // Two sockets lost in the same second are two cohorts.
+        let other = store
+            .record_tmux_loss(
+                "",
+                "6161 1764812990",
+                found,
+                found + time::Duration::minutes(5),
+            )
+            .unwrap();
+        assert_ne!(other.id, later.id);
+        assert!(other.id.ends_with("-default"), "{}", other.id);
 
         store
             .add_members(
