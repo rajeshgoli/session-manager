@@ -138,6 +138,16 @@ pub(crate) enum RestoreTmuxLivenessOutcome {
     Inconclusive { reason: String },
 }
 
+/// The tmux server on one socket, as `list-sessions` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TmuxServerState {
+    /// `<pid> <start_time>`: a different value is a different server.
+    Up(String),
+    /// Nothing listens on the socket.
+    Down,
+    Unknown(String),
+}
+
 #[derive(Clone)]
 pub struct TmuxSessionSpec {
     pub session_id: String,
@@ -1115,6 +1125,31 @@ impl TmuxRuntime {
             RestoreTmuxLivenessOutcome::Inconclusive {
                 reason: format!("tmux has-session failed: {}", stderr.trim()),
             }
+        }
+    }
+
+    /// Which tmux server answers on this socket (sm#2735): its pid and start
+    /// time, so a server that crashed and came back reads as a new one.
+    pub fn tmux_server_state(&self) -> TmuxServerState {
+        let output = match self
+            .tmux_command(["list-sessions", "-F", "#{pid} #{start_time}"])
+            .and_then(|mut command| Ok(command.stderr(Stdio::piped()).output()?))
+        {
+            Ok(output) => output,
+            Err(error) => return TmuxServerState::Unknown(format!("{error:#}")),
+        };
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return match stdout.lines().map(str::trim).find(|line| !line.is_empty()) {
+                Some(identity) => TmuxServerState::Up(identity.to_owned()),
+                None => TmuxServerState::Unknown("tmux listed no sessions".to_owned()),
+            };
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("no server running") || stderr.contains("error connecting to") {
+            TmuxServerState::Down
+        } else {
+            TmuxServerState::Unknown(stderr.trim().to_owned())
         }
     }
 

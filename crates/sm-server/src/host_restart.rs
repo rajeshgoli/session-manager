@@ -28,6 +28,8 @@ const LIKELY_JOB_HOST_SHARE: f64 = 0.25;
 /// Without a host total, a job this large is the likely cause.
 const LIKELY_JOB_FALLBACK_BYTES: i64 = 32 * 1024 * 1024 * 1024;
 const JETSAM_TOP_PROCESSES: usize = 3;
+/// macOS can write a crash report a little after the process died.
+const TMUX_REPORT_GRACE_MINUTES: i64 = 10;
 
 pub const DECISION_PENDING: &str = "pending";
 pub const DECISION_RESTORED: &str = "restored";
@@ -146,11 +148,19 @@ pub struct RestartCause {
     pub jetsam_top: Vec<JetsamProcess>,
     pub jetsam_report: Option<String>,
     pub likely_job: Option<LikelyJob>,
+    /// For a tmux server loss: the crash's exception, as macOS reported it.
+    #[serde(default)]
+    pub tmux_crash: Option<String>,
+    #[serde(default)]
+    pub tmux_crash_report: Option<String>,
 }
 
 impl RestartCause {
     pub fn is_unknown(&self) -> bool {
-        self.panic_reason.is_none() && self.jetsam_top.is_empty() && self.likely_job.is_none()
+        self.panic_reason.is_none()
+            && self.jetsam_top.is_empty()
+            && self.likely_job.is_none()
+            && self.tmux_crash.is_none()
     }
 
     /// One line for a notice, the CLI, or the app.
@@ -218,9 +228,19 @@ pub struct KilledJob {
     pub session_id: Option<String>,
 }
 
+/// What interrupted a cohort: the Mac restarting, or the shared tmux
+/// server dying while sm kept running (sm#2735).
+pub const KIND_HOST: &str = "host";
+pub const KIND_TMUX: &str = "tmux";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostRestart {
     pub id: String,
+    /// [`KIND_HOST`] or [`KIND_TMUX`]. For a tmux loss, `booted_at` is when
+    /// sm found the server gone, `previous_booted_at` when it last saw it up,
+    /// and `previous_boot_id` the lost server's `<pid> <start_time>`.
+    #[serde(default = "default_kind")]
+    pub kind: String,
     pub boot_id: String,
     pub booted_at: String,
     pub previous_boot_id: String,
@@ -230,9 +250,38 @@ pub struct HostRestart {
     pub cause_scanned: bool,
 }
 
+fn default_kind() -> String {
+    KIND_HOST.to_owned()
+}
+
 impl HostRestart {
     pub fn booted_at_time(&self) -> Option<OffsetDateTime> {
         parse_rfc3339(&self.booted_at)
+    }
+
+    pub fn is_tmux_loss(&self) -> bool {
+        self.kind == KIND_TMUX
+    }
+
+    /// One line on why, for a notice, the CLI, or the app.
+    pub fn cause_summary(&self) -> String {
+        if !self.is_tmux_loss() {
+            return self.cause.summary();
+        }
+        match &self.cause.tmux_crash {
+            Some(crash) => format!("tmux crashed: {crash}."),
+            None => "Cause unknown: macOS left no tmux crash report.".to_owned(),
+        }
+    }
+
+    /// "The Mac restarted at 11:49 am", for the app and CLI.
+    pub fn headline(&self) -> String {
+        let at = restart_time_text(self);
+        if self.is_tmux_loss() {
+            format!("The tmux server holding the agents' terminals stopped at {at}")
+        } else {
+            format!("The Mac restarted at {at}")
+        }
     }
 }
 
@@ -352,7 +401,70 @@ impl HostRestartStore {
             );
             "#,
         )?;
+        let has_kind = conn
+            .prepare("SELECT 1 FROM pragma_table_info('host_restarts') WHERE name = 'kind'")?
+            .exists([])?;
+        if !has_kind {
+            conn.execute_batch(
+                "ALTER TABLE host_restarts ADD COLUMN kind TEXT NOT NULL DEFAULT 'host'",
+            )?;
+        }
         Ok(conn)
+    }
+
+    /// Record that the tmux server `lost_identity` on `socket` died: last
+    /// seen up at `last_seen_up`, found gone at `now`. Recording the same
+    /// lost server twice returns the first record.
+    pub fn record_tmux_loss(
+        &self,
+        socket: &str,
+        lost_identity: &str,
+        last_seen_up: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<HostRestart> {
+        let conn = self.open()?;
+        let key = format!("tmux:{socket}:{lost_identity}");
+        let stamp = now.unix_timestamp();
+        conn.execute(
+            r#"
+            INSERT OR IGNORE INTO host_restarts
+                (id, boot_id, booted_at, previous_boot_id, previous_booted_at, detected_at, kind)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?3, ?6)
+            "#,
+            params![
+                format!("tmux-{stamp}"),
+                key,
+                rfc3339(now),
+                lost_identity,
+                rfc3339(last_seen_up),
+                KIND_TMUX
+            ],
+        )?;
+        let id: String = conn.query_row(
+            "SELECT id FROM host_restarts WHERE boot_id = ?1",
+            params![key],
+            |row| row.get(0),
+        )?;
+        self.get_with(&conn, &id)?
+            .map(|(restart, _)| restart)
+            .context("recorded tmux loss vanished")
+    }
+
+    /// When sm last recorded a tmux server loss before `restart_id`, if ever.
+    pub fn previous_tmux_loss(&self, restart_id: &str) -> Result<Option<OffsetDateTime>> {
+        let at: Option<String> = self
+            .open()?
+            .query_row(
+                r#"
+                SELECT booted_at FROM host_restarts
+                WHERE kind = ?1 AND id != ?2
+                ORDER BY booted_at DESC LIMIT 1
+                "#,
+                params![KIND_TMUX, restart_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(at.as_deref().and_then(parse_rfc3339))
     }
 
     /// Compare `current` with the boot sm last ran on. On a new boot, record a
@@ -383,6 +495,7 @@ impl HostRestartStore {
             Some((previous_id, previous_booted_at)) if previous_id != current.id => {
                 let restart = HostRestart {
                     id: restart_id(&current.id),
+                    kind: KIND_HOST.to_owned(),
                     boot_id: current.id.clone(),
                     booted_at,
                     previous_boot_id: previous_id,
@@ -504,7 +617,7 @@ impl HostRestartStore {
             .query_row(
                 r#"
                 SELECT id, boot_id, booted_at, previous_boot_id, previous_booted_at,
-                       detected_at, cause_json
+                       detected_at, cause_json, kind
                 FROM host_restarts WHERE id = ?1
                 "#,
                 params![restart_id],
@@ -512,6 +625,7 @@ impl HostRestartStore {
                     let cause_json: Option<String> = row.get(6)?;
                     Ok(HostRestart {
                         id: row.get(0)?,
+                        kind: row.get(7)?,
                         boot_id: row.get(1)?,
                         booted_at: row.get(2)?,
                         previous_boot_id: row.get(3)?,
@@ -651,6 +765,9 @@ fn restart_id(boot_id: &str) -> String {
 /// Inputs for explaining a restart.
 pub struct CauseSources<'a> {
     pub reports_dir: &'a Path,
+    /// The user's own crash reports (`~/Library/Logs/DiagnosticReports`),
+    /// where a tmux crash lands.
+    pub user_reports_dir: Option<&'a Path>,
     pub utilization_db: Option<&'a Path>,
     pub queue_db: Option<&'a Path>,
     /// Session id → display name, for naming a likely job's owner.
@@ -660,6 +777,9 @@ pub struct CauseSources<'a> {
 /// Read what macOS and sm recorded about the boot that ended at
 /// `restart.booted_at`.
 pub fn scan_cause(restart: &HostRestart, sources: &CauseSources<'_>) -> RestartCause {
+    if restart.is_tmux_loss() {
+        return scan_tmux_crash(restart, sources.user_reports_dir);
+    }
     let previous_boot = parse_rfc3339(&restart.previous_booted_at);
     let boot = parse_rfc3339(&restart.booted_at);
     let mut cause = RestartCause::default();
@@ -695,6 +815,45 @@ pub fn scan_cause(restart: &HostRestart, sources: &CauseSources<'_>) -> RestartC
             job
         });
     cause
+}
+
+/// The tmux crash report macOS wrote between the server's last sighting and
+/// a few minutes after sm found it gone.
+fn scan_tmux_crash(restart: &HostRestart, reports_dir: Option<&Path>) -> RestartCause {
+    let mut cause = RestartCause::default();
+    let Some(reports_dir) = reports_dir else {
+        return cause;
+    };
+    let after =
+        parse_rfc3339(&restart.previous_booted_at).map(|at| at - time::Duration::minutes(1));
+    let before = restart
+        .booted_at_time()
+        .map(|at| at + time::Duration::minutes(TMUX_REPORT_GRACE_MINUTES));
+    if let Some((path, text)) = newest_report(reports_dir, "tmux-", ".ips", after, before) {
+        cause.tmux_crash =
+            Some(crash_exception(&text).unwrap_or_else(|| "see the report".to_owned()));
+        cause.tmux_crash_report = Some(path.display().to_string());
+    }
+    cause
+}
+
+/// "EXC_BAD_ACCESS (SIGSEGV) in tty_keys_next" from a crash report.
+pub fn crash_exception(text: &str) -> Option<String> {
+    let body = report_body(text)?;
+    let exception = &body["exception"];
+    let kind = exception["type"].as_str()?;
+    let mut line = match exception["signal"].as_str() {
+        Some(signal) => format!("{kind} ({signal})"),
+        None => kind.to_owned(),
+    };
+    let faulting = body["faultingThread"].as_u64().unwrap_or(0) as usize;
+    let symbol = body["threads"][faulting]["frames"]
+        .as_array()
+        .and_then(|frames| frames.iter().find_map(|frame| frame["symbol"].as_str()));
+    if let Some(symbol) = symbol {
+        line.push_str(&format!(" in {symbol}"));
+    }
+    Some(line)
 }
 
 fn file_name(path: &Path) -> String {
@@ -790,6 +949,10 @@ fn open_read_only(path: &Path) -> Result<Option<Connection>> {
 /// Queue jobs that were running when the host went down: sm finishes them
 /// as `host_restart` at startup.
 pub fn killed_jobs(queue_db: &Path, restart: &HostRestart) -> Result<Vec<KilledJob>> {
+    // Queue jobs run outside tmux: a tmux loss leaves them running.
+    if restart.is_tmux_loss() {
+        return Ok(Vec::new());
+    }
     let Some(conn) = open_read_only(queue_db)? else {
         return Ok(Vec::new());
     };
@@ -889,10 +1052,16 @@ pub fn notice_text(restart: &HostRestart, member: &CohortMember, killed: &[Kille
         .booted_at_time()
         .map(|boot| format!(" at {}", clock_text(boot)))
         .unwrap_or_default();
-    let mut lines = vec![format!(
-        "[sm] The Mac restarted{when} and interrupted you; sm restored you in the same conversation."
-    )];
-    lines.push(format!("Cause: {}", restart.cause.summary()));
+    let mut lines = vec![if restart.is_tmux_loss() {
+        format!(
+            "[sm] The tmux server holding every agent's terminal stopped{when} and took yours with it; sm restored you in the same conversation."
+        )
+    } else {
+        format!(
+            "[sm] The Mac restarted{when} and interrupted you; sm restored you in the same conversation."
+        )
+    }];
+    lines.push(format!("Cause: {}", restart.cause_summary()));
     lines.push(match member.prior_status.as_str() {
         "running" => "You were mid-turn when it went down, so that turn was cut off: check what it finished before you continue.",
         "idle" => "You were idle when it went down.",
@@ -902,7 +1071,9 @@ pub fn notice_text(restart: &HostRestart, member: &CohortMember, killed: &[Kille
         .iter()
         .filter(|job| job.session_id.as_deref() == Some(member.session_id.as_str()))
         .collect();
-    if mine.is_empty() {
+    if restart.is_tmux_loss() {
+        lines.push("Your sm queue jobs run outside tmux and kept running.".to_owned());
+    } else if mine.is_empty() {
         lines.push("None of your queue jobs were running.".to_owned());
     } else {
         lines.push(format!(
@@ -958,6 +1129,7 @@ fn set_mtime(path: &Path, at: OffsetDateTime) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use time::macros::datetime;
 
     fn temp_dir() -> PathBuf {
@@ -1113,6 +1285,7 @@ mod tests {
     fn restart_fixture() -> HostRestart {
         HostRestart {
             id: "restart-bbbb".into(),
+            kind: KIND_HOST.into(),
             boot_id: "B".into(),
             booted_at: "2026-10-07T18:49:48Z".into(),
             previous_boot_id: "A".into(),
@@ -1202,6 +1375,7 @@ mod tests {
             &restart,
             &CauseSources {
                 reports_dir: &reports,
+                user_reports_dir: None,
                 utilization_db: Some(&utilization),
                 queue_db: Some(&queue),
                 session_name: &name,
@@ -1238,6 +1412,7 @@ mod tests {
             &restart_fixture(),
             &CauseSources {
                 reports_dir: dir.as_path(),
+                user_reports_dir: None,
                 utilization_db: None,
                 queue_db: None,
                 session_name: &name,
@@ -1306,5 +1481,168 @@ mod tests {
             text.contains("Likely cause: queue job `1978-summaries`"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn tmux_loss_is_its_own_kind_and_migrates_an_old_database() {
+        let dir = temp_dir();
+        let path = dir.join("host_restarts.db");
+        // A database from before sm#2735 has no kind column.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                r#"
+                CREATE TABLE host_restarts (
+                    id TEXT PRIMARY KEY, boot_id TEXT NOT NULL UNIQUE,
+                    booted_at TEXT NOT NULL, previous_boot_id TEXT NOT NULL,
+                    previous_booted_at TEXT NOT NULL, detected_at TEXT NOT NULL,
+                    cause_json TEXT);
+                INSERT INTO host_restarts VALUES ('restart-old', 'B', '2026-10-07T18:49:48Z',
+                    'A', '2026-09-12T00:00:00Z', '2026-10-07T19:10:10Z', NULL);
+                "#,
+            )
+            .unwrap();
+        let store = HostRestartStore::new(path);
+        let (old, _) = store.get("restart-old").unwrap().unwrap();
+        assert_eq!(old.kind, KIND_HOST);
+        assert!(!old.is_tmux_loss());
+
+        let seen = datetime!(2026-12-04 01:49:30 UTC);
+        let found = datetime!(2026-12-04 01:49:42 UTC);
+        let loss = store
+            .record_tmux_loss("session-manager", "4242 1759900000", seen, found)
+            .unwrap();
+        assert_eq!(loss.kind, KIND_TMUX);
+        assert_eq!(loss.previous_boot_id, "4242 1759900000");
+        assert_eq!(loss.booted_at, "2026-12-04T01:49:42Z");
+        assert_eq!(loss.previous_booted_at, "2026-12-04T01:49:30Z");
+        // The same lost server recorded again is the same cohort.
+        let again = store
+            .record_tmux_loss(
+                "session-manager",
+                "4242 1759900000",
+                seen,
+                found + time::Duration::seconds(10),
+            )
+            .unwrap();
+        assert_eq!(again.id, loss.id);
+        assert_eq!(store.previous_tmux_loss(&loss.id).unwrap(), None);
+        let later = store
+            .record_tmux_loss(
+                "session-manager",
+                "5151 1764812990",
+                found,
+                found + time::Duration::minutes(5),
+            )
+            .unwrap();
+        assert_eq!(store.previous_tmux_loss(&later.id).unwrap(), Some(found));
+
+        store
+            .add_members(
+                &loss.id,
+                &[CohortMember::new(
+                    "a1",
+                    "a1",
+                    "claude",
+                    "idle",
+                    None,
+                    "/repo",
+                    vec![],
+                )],
+            )
+            .unwrap();
+        let (latest, members) = store.latest().unwrap().unwrap();
+        assert_eq!(latest.id, loss.id);
+        assert_eq!(members.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tmux_loss_text_names_tmux_and_spares_queue_jobs() {
+        let restart = HostRestart {
+            kind: KIND_TMUX.into(),
+            previous_booted_at: "2026-12-04T01:49:30Z".into(),
+            booted_at: "2026-12-04T01:49:42Z".into(),
+            ..restart_fixture()
+        };
+        assert!(restart
+            .headline()
+            .starts_with("The tmux server holding the agents' terminals stopped at "));
+        assert_eq!(
+            restart.cause_summary(),
+            "Cause unknown: macOS left no tmux crash report."
+        );
+        let dir = temp_dir();
+        assert!(killed_jobs(&queue_db(&dir), &restart).unwrap().is_empty());
+        let member = CohortMember::new("a1", "a1", "claude", "running", None, "/repo", vec![]);
+        let text = notice_text(&restart, &member, &[]);
+        assert!(
+            text.starts_with("[sm] The tmux server holding every agent's terminal stopped"),
+            "{text}"
+        );
+        assert!(
+            text.contains("queue jobs run outside tmux and kept running"),
+            "{text}"
+        );
+        assert!(!text.contains("Mac restarted"), "{text}");
+        let host = restart_fixture();
+        assert!(host.headline().starts_with("The Mac restarted at "));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tmux_crash_report_in_the_window_names_the_fault() {
+        let dir = temp_dir();
+        let report = |name: &str, at: OffsetDateTime| {
+            let path = dir.join(name);
+            let body = json!({
+                "exception": {"type": "EXC_BAD_ACCESS", "signal": "SIGSEGV"},
+                "faultingThread": 0,
+                "threads": [{"frames": [{"imageOffset": 1}, {"symbol": "tty_keys_next"}]}]
+            });
+            fs::write(&path, format!("{{\"app_name\":\"tmux\"}}\n{body}")).unwrap();
+            set_mtime(&path, at);
+        };
+        report(
+            "tmux-2026-11-01-100000.ips",
+            datetime!(2026-11-01 10:00:00 UTC),
+        );
+        report(
+            "tmux-2026-12-03-174942.ips",
+            datetime!(2026-12-04 01:49:43 UTC),
+        );
+        let restart = HostRestart {
+            kind: KIND_TMUX.into(),
+            previous_booted_at: "2026-12-04T01:49:30Z".into(),
+            booted_at: "2026-12-04T01:49:42Z".into(),
+            ..restart_fixture()
+        };
+        let name = |_: &str| None;
+        let cause = scan_cause(
+            &restart,
+            &CauseSources {
+                reports_dir: dir.as_path(),
+                user_reports_dir: Some(dir.as_path()),
+                utilization_db: None,
+                queue_db: None,
+                session_name: &name,
+            },
+        );
+        assert_eq!(
+            cause.tmux_crash.as_deref(),
+            Some("EXC_BAD_ACCESS (SIGSEGV) in tty_keys_next")
+        );
+        assert!(cause
+            .tmux_crash_report
+            .as_deref()
+            .unwrap()
+            .ends_with("tmux-2026-12-03-174942.ips"));
+        assert!(!cause.is_unknown());
+        let restart = HostRestart { cause, ..restart };
+        assert_eq!(
+            restart.cause_summary(),
+            "tmux crashed: EXC_BAD_ACCESS (SIGSEGV) in tty_keys_next."
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

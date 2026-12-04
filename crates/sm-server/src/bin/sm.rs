@@ -5372,11 +5372,16 @@ fn recover(client: &ApiClient, args: RecoverArgs) -> Result<()> {
 
 fn print_recover_cohort(restart: &Value) {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-    println!(
-        "The Mac restarted at {} ({}).",
-        text(&restart["restarted_at_text"]),
-        text(&restart["id"])
-    );
+    let headline = restart["headline"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "The Mac restarted at {}",
+                text(&restart["restarted_at_text"])
+            )
+        });
+    println!("{headline} ({}).", text(&restart["id"]));
     println!("{}", text(&restart["cause_summary"]));
     let members = restart["members"].as_array().cloned().unwrap_or_default();
     let open = restart["open_count"].as_u64().unwrap_or(0);

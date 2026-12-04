@@ -35,6 +35,7 @@ fn run_background_pass(name: &str, pass: impl FnOnce()) {
 /// How often the Studio SSH reconcile loop repairs toward the desired state.
 const STUDIO_SSH_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const QUEUE_COMPLETION_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const TMUX_SERVER_WATCH_INTERVAL: Duration = Duration::from_secs(10);
 const REPARENT_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 /// Owner follows deliver every 5s and sweep for finished targets every
 /// third pass (sm#1569).
@@ -754,6 +755,24 @@ async fn main() -> Result<()> {
                         Ok(Ok(_)) => {}
                         result => eprintln!("Claude conversation copies: {result:?}"),
                     }
+                }
+            });
+        }
+
+        // A tmux server that dies while sm runs takes every agent on it down
+        // (sm#2735). The first pass only learns which server is up.
+        if state.config().rust_core.runtime_enabled {
+            let tmux_state = state.clone();
+            let tmux_shutdown = shutdown.clone();
+            thread::spawn(move || {
+                let mut watch = sm_server::http::TmuxServerWatch::default();
+                while !tmux_shutdown.is_stopped() {
+                    run_background_pass("tmux server watch", || {
+                        if let Err(error) = tmux_state.watch_tmux_servers(&mut watch) {
+                            eprintln!("tmux server watch failed: {error:#}");
+                        }
+                    });
+                    thread::sleep(TMUX_SERVER_WATCH_INTERVAL);
                 }
             });
         }

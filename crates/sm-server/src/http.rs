@@ -406,6 +406,7 @@ pub use docs::{
     DocFetchError, DocPullRequest, DocReviewComment, DocReviewOnGitHub, DocReviewReply,
     OwnerDocSource, ReviewRetryPolicy, SubmittedDocReview,
 };
+pub use host_restart::TmuxServerWatch;
 
 pub trait GitHubReviewPoster: Send + Sync {
     fn post_initial_review_request(

@@ -49,6 +49,8 @@ data class HostRestartNotice(
     val restartedAt: String,
     val cause: String,
     val waiting: List<InterruptedAgent>,
+    /** "The Mac restarted at 11:49 am", or the tmux server stopping (sm#2735). */
+    val headline: String? = null,
 )
 
 private fun JsonObject.text(key: String): String? =
@@ -73,6 +75,7 @@ fun parseHostRestart(response: JsonObject): HostRestartNotice? {
     return HostRestartNotice(
         id = restart.text("id") ?: return null,
         restartedAt = restart.text("restarted_at_text").orEmpty(),
+        headline = restart.text("headline"),
         cause = restart.text("cause_summary").orEmpty(),
         waiting = waiting,
     )
@@ -119,7 +122,7 @@ fun HostRestartBanner(refreshKey: Any?, onChanged: () -> Unit) {
     Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                "The Mac restarted at ${current.restartedAt} — $count agent${if (count == 1) " was" else "s were"} interrupted.",
+                "${current.headline ?: "The Mac restarted at ${current.restartedAt}"} — $count agent${if (count == 1) " was" else "s were"} interrupted.",
                 style = MaterialTheme.typography.titleSmall,
             )
             Text(current.cause, style = MaterialTheme.typography.bodySmall)

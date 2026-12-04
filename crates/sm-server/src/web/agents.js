@@ -347,8 +347,8 @@ export function HostRestartBanner() {
   };
   const base = `/host-restarts/${encodeURIComponent(restart.id)}`;
   return html`<div class="review-banner restart-banner" role="status">
-    <span class="chip amber">Restart</span>
-    <span><b>The Mac restarted at ${restart.restarted_at_text}</b> — ${open.length} agent${open.length === 1 ? ' was' : 's were'} interrupted.
+    <span class="chip amber">${restart.kind === 'tmux' ? 'tmux' : 'Restart'}</span>
+    <span><b>${restart.headline || `The Mac restarted at ${restart.restarted_at_text}`}</b> — ${open.length} agent${open.length === 1 ? ' was' : 's were'} interrupted.
       <span class="muted"> ${restart.cause_summary}</span></span>
     <button type="button" class="btn pri" disabled=${busy}
       onClick=${() => act(`${base}/restore`, {}, `Restored ${open.length} agents`)}>Restore all</button>
