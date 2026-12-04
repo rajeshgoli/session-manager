@@ -106,31 +106,6 @@ impl SeatSessionStore {
                     session.provider_session_id, session.seat_id
                 )
             })?;
-            if session.artifact_path.is_some() {
-                transaction
-                    .execute(
-                        r#"
-                        UPDATE seat_sessions
-                        SET artifact_path = ?4
-                        WHERE seat_id = ?1
-                          AND provider = ?2
-                          AND provider_session_id = ?3
-                          AND artifact_path IS NULL
-                        "#,
-                        params![
-                            session.seat_id,
-                            session.provider,
-                            session.provider_session_id,
-                            session.artifact_path
-                        ],
-                    )
-                    .with_context(|| {
-                        format!(
-                            "failed to repair artifact path for provider session {} on seat {}",
-                            session.provider_session_id, session.seat_id
-                        )
-                    })?;
-            }
         }
         transaction
             .commit()
@@ -277,6 +252,23 @@ fn append_identity(
             observed_at
         ],
     )?;
+    // A binding first recorded before its transcript was known (a Claude seat
+    // launched with a pre-assigned session id) gains the path from the first
+    // append that carries one. Without it the usage scanner never reads the
+    // transcript and the seat is credited nothing.
+    if artifact_path.is_some() {
+        transaction.execute(
+            r#"
+            UPDATE seat_sessions
+            SET artifact_path = ?4
+            WHERE seat_id = ?1
+              AND provider = ?2
+              AND provider_session_id = ?3
+              AND artifact_path IS NULL
+            "#,
+            params![seat_id, provider, provider_session_id, artifact_path],
+        )?;
+    }
     Ok(())
 }
 
@@ -362,6 +354,31 @@ mod tests {
                 ("provider-b".to_owned(), "/tmp/b.jsonl".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn append_fills_a_path_the_first_append_did_not_know() {
+        let state_file = test_path("append-fills-path");
+        let db_path = state_file.with_extension("usage.db");
+        let store = SeatSessionStore::for_state_file(&state_file);
+
+        store.append("seat-1", "claude", "session-a", None).unwrap();
+        store
+            .append("seat-1", "claude", "session-a", Some("/tmp/a.jsonl"))
+            .unwrap();
+        store
+            .append("seat-1", "claude", "session-a", Some("/tmp/later.jsonl"))
+            .unwrap();
+
+        let connection = Connection::open(&db_path).unwrap();
+        let path: String = connection
+            .query_row(
+                "SELECT artifact_path FROM seat_sessions WHERE provider_session_id = 'session-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(path, "/tmp/a.jsonl");
     }
 
     #[test]
