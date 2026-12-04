@@ -723,17 +723,22 @@ impl SessionStore {
     fn repair_current_claude_usage_artifacts(&self, records: &[SessionRecord]) -> Result<()> {
         let missing = self
             .seat_session_store
-            .provider_sessions_missing_artifacts("claude")?;
+            .bindings_missing_artifacts("claude")?;
         if missing.is_empty() {
             return Ok(());
         }
         let mut transcripts_by_root = BTreeMap::new();
-        let repairs = records
-            .iter()
-            .filter(|record| record.provider == "claude")
-            .filter_map(|record| {
-                let provider_session_id =
-                    provider_resume_id_for_restore(record).filter(|id| missing.contains(id))?;
+        let repairs = missing
+            .into_iter()
+            .filter_map(|(seat_id, provider_session_id)| {
+                // The binding keeps its owner: a conversation reconciliation
+                // marked `unassigned` (several seats claim it) stays unassigned.
+                let record = records.iter().find(|record| {
+                    record.provider == "claude"
+                        && (seat_id == "unassigned" || record.id == seat_id)
+                        && provider_resume_id_for_restore(record).as_deref()
+                            == Some(provider_session_id.as_str())
+                })?;
                 let file_name = format!("{provider_session_id}.jsonl");
                 let path = record
                     .transcript_path
@@ -761,7 +766,7 @@ impl SessionStore {
                         })
                     })?;
                 Some(SeatSessionIdentity {
-                    seat_id: record.id.clone(),
+                    seat_id,
                     provider: "claude".to_owned(),
                     provider_session_id,
                     artifact_path: Some(path.display().to_string()),
@@ -21701,13 +21706,17 @@ sleep 30
         let projects_root = unique_temp_path("unbound-projects");
         let first = "7a6ab435-a4a5-4c47-8d3a-082d265aa490";
         let moved = "920c5a98-012c-4e7c-b39b-e8b646895ed5";
+        let shared = "b2ad05c1-bfac-425a-bd62-59e0e3f6e061";
         let expected = projects_root
             .join(claude_project_dir_name(working_dir.to_str().unwrap()))
             .join(format!("{first}.jsonl"));
         let elsewhere = projects_root
             .join("-some-worktree")
             .join(format!("{moved}.jsonl"));
-        for path in [&expected, &elsewhere] {
+        let shared_path = projects_root
+            .join(claude_project_dir_name(working_dir.to_str().unwrap()))
+            .join(format!("{shared}.jsonl"));
+        for path in [&expected, &elsewhere, &shared_path] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "{}\n").unwrap();
         }
@@ -21728,12 +21737,23 @@ sleep 30
         let state_file = unique_temp_path("unbound");
         fs::write(
             &state_file,
-            json!({"sessions": [seat("unbound1", first), seat("unbound2", moved)]}).to_string(),
+            json!({"sessions": [
+                seat("unbound1", first),
+                seat("unbound2", moved),
+                seat("shared1", shared),
+                seat("shared2", shared),
+            ]})
+            .to_string(),
         )
         .unwrap();
         let store = SessionStore::new_with_legacy_fallback(state_file.clone(), state_file)
             .with_claude_projects_root(projects_root);
-        for (seat_id, conversation) in [("unbound1", first), ("unbound2", moved)] {
+        // Two seats claim `shared`, so reconciliation records it unassigned.
+        for (seat_id, conversation) in [
+            ("unbound1", first),
+            ("unbound2", moved),
+            ("unassigned", shared),
+        ] {
             store
                 .seat_session_store
                 .append(seat_id, "claude", conversation, None)
@@ -21745,11 +21765,22 @@ sleep 30
             .repair_current_claude_usage_artifacts(&records)
             .unwrap();
 
-        for (seat_id, path) in [("unbound1", &expected), ("unbound2", &elsewhere)] {
+        for (seat_id, path) in [
+            ("unbound1", &expected),
+            ("unbound2", &elsewhere),
+            ("unassigned", &shared_path),
+        ] {
             assert_eq!(
                 store.seat_session_store.transcript_paths(seat_id).unwrap(),
                 vec![path.display().to_string()]
             );
+        }
+        for seat_id in ["shared1", "shared2"] {
+            assert!(store
+                .seat_session_store
+                .transcript_paths(seat_id)
+                .unwrap()
+                .is_empty());
         }
     }
 

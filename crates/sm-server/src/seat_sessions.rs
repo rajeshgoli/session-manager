@@ -146,6 +146,29 @@ impl SeatSessionStore {
         Ok(sessions)
     }
 
+    /// `(seat_id, provider_session_id)` of every binding for `provider` that
+    /// has no artifact path, `unassigned` owners included.
+    pub fn bindings_missing_artifacts(&self, provider: &str) -> Result<Vec<(String, String)>> {
+        let connection = self.open()?;
+        let mut statement = connection
+            .prepare(
+                r#"
+                SELECT seat_id, provider_session_id
+                FROM seat_sessions
+                WHERE provider = ?1
+                  AND (artifact_path IS NULL OR TRIM(artifact_path) = '')
+                ORDER BY seat_id, provider_session_id
+                "#,
+            )
+            .context("failed to prepare missing usage artifact binding query")?;
+        let bindings = statement
+            .query_map([provider], |row| Ok((row.get(0)?, row.get(1)?)))
+            .context("failed to query missing usage artifact bindings")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to read missing usage artifact bindings")?;
+        Ok(bindings)
+    }
+
     pub(crate) fn transcript_paths(&self, seat: &str) -> Result<Vec<String>> {
         if !self.db_path.exists() {
             return Ok(Vec::new());
