@@ -1875,7 +1875,7 @@ pub(crate) fn claude_main_transcript(
     (main != path).then_some(main)
 }
 
-fn claude_transcripts_by_session(projects_root: &Path) -> BTreeMap<String, PathBuf> {
+pub(crate) fn claude_transcripts_by_session(projects_root: &Path) -> BTreeMap<String, PathBuf> {
     let Ok(projects) = fs::read_dir(projects_root) else {
         return BTreeMap::new();
     };

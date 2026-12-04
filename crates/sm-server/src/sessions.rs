@@ -40,7 +40,9 @@ use crate::{
     seat_sessions::{SeatSessionIdentity, SeatSessionStore},
     usage_burn::UsageBurnStore,
     usage_identity::{Provider as UsageProvider, UsageIdentityStore},
-    usage_ledger::{ScanSummary, UsageLedgerStore, UsageSeatMetadata},
+    usage_ledger::{
+        claude_transcripts_by_session, ScanSummary, UsageLedgerStore, UsageSeatMetadata,
+    },
     usage_report::{UsageReport, UsageReportOptions, UsageReportStore, UsageReportTarget},
 };
 
@@ -627,6 +629,7 @@ impl SessionStore {
         }
         self.record_session_account_keys(&account_updates, observed_at)?;
         self.repair_current_codex_usage_artifacts(records)?;
+        self.repair_current_claude_usage_artifacts(records)?;
         let by_id = records
             .iter()
             .map(|record| (record.id.as_str(), record))
@@ -706,6 +709,63 @@ impl SessionStore {
                         provider_session_id,
                         artifact_path: Some(resolve_path_lossy(path.clone())),
                     })
+            })
+            .collect::<Vec<_>>();
+        self.seat_session_store.append_batch(&repairs)
+    }
+
+    /// Binds a transcript to Claude seats the ledger holds without one. sm
+    /// launches Claude with a pre-assigned conversation id, so a seat stopped
+    /// before its first turn ended never had a Stop hook name its transcript,
+    /// and the usage scanner would credit it nothing (#2734). Claude files the
+    /// transcript as `<id>.jsonl` under its project folder; the ledger's scan
+    /// finds it there, or anywhere under the projects root after a worktree move.
+    fn repair_current_claude_usage_artifacts(&self, records: &[SessionRecord]) -> Result<()> {
+        let missing = self
+            .seat_session_store
+            .provider_sessions_missing_artifacts("claude")?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut transcripts_by_root = BTreeMap::new();
+        let repairs = records
+            .iter()
+            .filter(|record| record.provider == "claude")
+            .filter_map(|record| {
+                let provider_session_id =
+                    provider_resume_id_for_restore(record).filter(|id| missing.contains(id))?;
+                let file_name = format!("{provider_session_id}.jsonl");
+                let path = record
+                    .transcript_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .filter(|path| {
+                        path.file_name().and_then(|name| name.to_str()) == Some(&file_name)
+                    })
+                    .filter(|path| path.is_file())
+                    .or_else(|| {
+                        self.claude_projects_roots.iter().find_map(|root| {
+                            let expected = root
+                                .join(claude_project_dir_name(&record.working_dir))
+                                .join(&file_name);
+                            expected.is_file().then_some(expected)
+                        })
+                    })
+                    .or_else(|| {
+                        self.claude_projects_roots.iter().find_map(|root| {
+                            transcripts_by_root
+                                .entry(root.clone())
+                                .or_insert_with_key(|root| claude_transcripts_by_session(root))
+                                .get(&provider_session_id)
+                                .cloned()
+                        })
+                    })?;
+                Some(SeatSessionIdentity {
+                    seat_id: record.id.clone(),
+                    provider: "claude".to_owned(),
+                    provider_session_id,
+                    artifact_path: Some(path.display().to_string()),
+                })
             })
             .collect::<Vec<_>>();
         self.seat_session_store.append_batch(&repairs)
@@ -21629,6 +21689,68 @@ sleep 30
 
         assert_eq!(session.status, "idle");
         assert_eq!(projected_activity_state(&session, &session.status), "idle");
+    }
+
+    #[test]
+    fn usage_scan_binds_transcripts_of_claude_seats_stopped_before_any_stop_hook() {
+        // A seat stopped mid first turn never reports its transcript. The
+        // usage scan finds it by conversation id: under the seat's project
+        // folder, or anywhere under the projects root after a worktree move.
+        let working_dir = unique_temp_path("unbound-wd");
+        fs::create_dir_all(&working_dir).unwrap();
+        let projects_root = unique_temp_path("unbound-projects");
+        let first = "7a6ab435-a4a5-4c47-8d3a-082d265aa490";
+        let moved = "920c5a98-012c-4e7c-b39b-e8b646895ed5";
+        let expected = projects_root
+            .join(claude_project_dir_name(working_dir.to_str().unwrap()))
+            .join(format!("{first}.jsonl"));
+        let elsewhere = projects_root
+            .join("-some-worktree")
+            .join(format!("{moved}.jsonl"));
+        for path in [&expected, &elsewhere] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}\n").unwrap();
+        }
+        let seat = |id: &str, conversation: &str| {
+            json!({
+                "id": id,
+                "name": format!("claude-{id}"),
+                "working_dir": working_dir,
+                "tmux_session": format!("claude-{id}"),
+                "log_file": format!("/tmp/{id}.log"),
+                "provider": "claude",
+                "provider_resume_id": conversation,
+                "status": "stopped",
+                "created_at": "2026-06-01T00:00:00",
+                "last_activity": "2026-06-01T00:01:00"
+            })
+        };
+        let state_file = unique_temp_path("unbound");
+        fs::write(
+            &state_file,
+            json!({"sessions": [seat("unbound1", first), seat("unbound2", moved)]}).to_string(),
+        )
+        .unwrap();
+        let store = SessionStore::new_with_legacy_fallback(state_file.clone(), state_file)
+            .with_claude_projects_root(projects_root);
+        for (seat_id, conversation) in [("unbound1", first), ("unbound2", moved)] {
+            store
+                .seat_session_store
+                .append(seat_id, "claude", conversation, None)
+                .unwrap();
+        }
+
+        let records = store.list_sessions(true).unwrap();
+        store
+            .repair_current_claude_usage_artifacts(&records)
+            .unwrap();
+
+        for (seat_id, path) in [("unbound1", &expected), ("unbound2", &elsewhere)] {
+            assert_eq!(
+                store.seat_session_store.transcript_paths(seat_id).unwrap(),
+                vec![path.display().to_string()]
+            );
+        }
     }
 
     #[test]
