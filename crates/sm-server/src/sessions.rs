@@ -1208,10 +1208,71 @@ impl SessionStore {
         )
     }
 
+    /// The tmux sockets to watch: the configured one, and every socket a
+    /// live local agent runs on. `""` is tmux's default socket, listed only
+    /// while an agent runs there, so sm never anchors a personal tmux it
+    /// has no agents on.
+    pub fn live_tmux_sockets(&self) -> Result<Vec<String>> {
+        let mut sockets = self
+            .delivery_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.socket_name().map(ToOwned::to_owned))
+            .into_iter()
+            .collect::<Vec<_>>();
+        for record in self.sessions_read_set()?.iter() {
+            if record.is_stopped()
+                || !is_primary_node(&record.node)
+                || record.tmux_session.trim().is_empty()
+            {
+                continue;
+            }
+            let socket = record.tmux_socket_name.as_deref().unwrap_or("").trim();
+            if !sockets.iter().any(|known| known == socket) {
+                sockets.push(socket.to_owned());
+            }
+        }
+        Ok(sockets)
+    }
+
+    /// The tmux server on `socket` (`""`: the default socket), or `None`
+    /// without a runtime.
+    pub fn tmux_server_state(&self, socket: &str) -> Option<crate::runtime::TmuxServerState> {
+        self.delivery_runtime
+            .as_ref()
+            .map(|runtime| runtime.for_socket_name(Some(socket)).tmux_server_state())
+    }
+
+    /// The tmux server on `socket` died while sm ran (sm#2735): bring a
+    /// server back under the neutral anchor, then stop every agent on the
+    /// socket whose terminal is gone, as startup does after a reboot. Agents
+    /// sm is launching right now are skipped; their launch settles them.
+    pub fn reconcile_lost_tmux_server(
+        &self,
+        socket: &str,
+        stopped_message: &str,
+    ) -> Result<Vec<SessionRecord>> {
+        let Some(runtime) = self.delivery_runtime.as_ref() else {
+            return Ok(Vec::new());
+        };
+        runtime
+            .for_socket_name(Some(socket))
+            .ensure_recovery_server_anchor()?;
+        self.reconcile_missing_session_runtimes_scoped(None, Some(stopped_message), Some(socket))
+    }
+
     fn reconcile_missing_session_runtimes_at_boot(
         &self,
         boot_time: Option<OffsetDateTime>,
         stopped_message: Option<&str>,
+    ) -> Result<Vec<SessionRecord>> {
+        self.reconcile_missing_session_runtimes_scoped(boot_time, stopped_message, None)
+    }
+
+    fn reconcile_missing_session_runtimes_scoped(
+        &self,
+        boot_time: Option<OffsetDateTime>,
+        stopped_message: Option<&str>,
+        only_socket: Option<&str>,
     ) -> Result<Vec<SessionRecord>> {
         let mut stopped = Vec::new();
         let Some(runtime) = self.delivery_runtime.as_ref() else {
@@ -1220,6 +1281,15 @@ impl SessionStore {
         let _guard = self.write_guard()?;
         let mut state = self.load_raw_json_value()?;
         let snapshot = snapshot_from_raw_value(&state)?;
+        let launching = if only_socket.is_some() {
+            session_runtime_launch_records(&state)?
+                .into_iter()
+                .filter(|launch| matches!(launch.status.as_str(), "prepared" | "launching"))
+                .map(|launch| launch.session_id)
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
         let mut changed = false;
         for record in snapshot.sessions {
             if record.is_stopped()
@@ -1229,10 +1299,16 @@ impl SessionStore {
                     "claude" | "codex" | "codex-fork" | "opencode"
                 )
                 || record.tmux_session.trim().is_empty()
+                || launching.contains(&record.id)
             {
                 continue;
             }
             let session_runtime = runtime.for_socket_name(record.tmux_socket_name.as_deref());
+            if only_socket
+                .is_some_and(|socket| session_runtime.socket_name().unwrap_or("") != socket)
+            {
+                continue;
+            }
             // A reboot proves that the saved process is gone even when tmux's
             // socket is missing. Recreate only the neutral server anchor so
             // subsequent restore can obtain authoritative absence checks.
@@ -19063,6 +19139,129 @@ esac
             }
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lost_tmux_server_stops_only_its_own_settled_agents() {
+        let root = unique_temp_path("lost-tmux").with_extension("dir");
+        fs::create_dir_all(&root).unwrap();
+        let tmux = root.join("tmux");
+        let calls = root.join("calls");
+        fs::write(
+            &tmux,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *new-session*) exit 0 ;;\n  *__sm_server_anchor*|*live*) exit 0 ;;\n  *list-sessions*) echo '222 1700000000'; exit 0 ;;\n  *) echo \"can't find session\" >&2; exit 1 ;;\nesac\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+        let session = |id: &str, socket: &str| {
+            json!({"id": id, "name": id, "provider": "claude", "working_dir": "/repo",
+                "tmux_session": id, "tmux_socket_name": socket, "provider_resume_id": "saved",
+                "status": "idle", "created_at": now_rfc3339(), "last_activity": now_rfc3339()})
+        };
+        let records = vec![
+            session("dead", "shared"),
+            session("live", "shared"),
+            session("launching", "shared"),
+            session("elsewhere", "other"),
+            json!({"id": "plain", "name": "plain", "provider": "claude", "working_dir": "/repo",
+                "tmux_session": "plain", "provider_resume_id": "saved",
+                "status": "idle", "created_at": now_rfc3339(), "last_activity": now_rfc3339()}),
+        ];
+        let launch = json!({"id": "launch1", "operation_kind": "create",
+            "session_id": "launching", "tmux_session": "launching", "tmux_socket_name": "shared",
+            "working_dir": "/repo", "log_file": "/tmp/log", "provider": "claude",
+            "credential_sha256": "x", "status": "launching",
+            "created_at": now_rfc3339(), "updated_at": now_rfc3339()});
+        let path = root.join("state.json");
+        fs::write(
+            &path,
+            json!({"sessions": records, "session_runtime_launches": [launch]}).to_string(),
+        )
+        .unwrap();
+        let runtime = TmuxRuntime::from_config(&crate::config::RustCoreConfig::default())
+            .with_tmux_binary_for_test(tmux.display().to_string());
+        let store = SessionStore::new(path).with_delivery_runtime(Some(runtime));
+
+        assert_eq!(
+            store.tmux_server_state("shared"),
+            Some(crate::runtime::TmuxServerState::Up("222 1700000000".into()))
+        );
+        let mut sockets = store.live_tmux_sockets().unwrap();
+        sockets.sort();
+        // "" is tmux's default socket, which `plain` runs on.
+        assert_eq!(sockets, ["", "other", "shared"]);
+
+        let stopped = store
+            .reconcile_lost_tmux_server("shared", "tmux stopped")
+            .unwrap();
+        assert_eq!(
+            stopped.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["dead"]
+        );
+        let state = store.load_raw_json_value().unwrap();
+        assert_eq!(state["sessions"][0]["status"], "stopped");
+        assert_eq!(state["sessions"][0]["error_message"], "tmux stopped");
+        assert_eq!(state["sessions"][0]["provider_resume_id"], "saved");
+        for index in 1..5 {
+            assert_eq!(state["sessions"][index], records[index]);
+        }
+        let stopped = store
+            .reconcile_lost_tmux_server("", "default tmux stopped")
+            .unwrap();
+        assert_eq!(
+            stopped.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["plain"]
+        );
+        let state = store.load_raw_json_value().unwrap();
+        assert_eq!(state["sessions"][4]["status"], "stopped");
+        for index in 1..4 {
+            assert_eq!(state["sessions"][index], records[index]);
+        }
+        // The anchor is brought back on the lost socket before any probe.
+        let calls = fs::read_to_string(&calls).unwrap();
+        let anchor = calls
+            .find("-L shared has-session -t =__sm_server_anchor")
+            .unwrap();
+        let probe = calls.find("has-session -t =dead").unwrap();
+        assert!(anchor < probe, "{calls}");
+        assert!(!calls.contains("=elsewhere"), "{calls}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tmux_server_state_reads_down_and_unknown() {
+        let root = unique_temp_path("tmux-state").with_extension("dir");
+        fs::create_dir_all(&root).unwrap();
+        for (stderr, expected) in [
+            (
+                "error connecting to /tmp/tmux-501/shared (Connection refused)",
+                crate::runtime::TmuxServerState::Down,
+            ),
+            (
+                "no server running on /tmp/tmux-501/shared",
+                crate::runtime::TmuxServerState::Down,
+            ),
+            (
+                "permission denied",
+                crate::runtime::TmuxServerState::Unknown("permission denied".into()),
+            ),
+        ] {
+            let tmux = root.join("tmux");
+            fs::write(&tmux, format!("#!/bin/sh\necho '{stderr}' >&2\nexit 1\n")).unwrap();
+            fs::set_permissions(&tmux, fs::Permissions::from_mode(0o700)).unwrap();
+            let runtime = TmuxRuntime::from_config(&crate::config::RustCoreConfig::default())
+                .with_tmux_binary_for_test(tmux.display().to_string());
+            assert_eq!(
+                runtime.for_socket_name(Some("shared")).tmux_server_state(),
+                expected
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

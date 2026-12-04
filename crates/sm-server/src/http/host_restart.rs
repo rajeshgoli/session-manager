@@ -148,6 +148,7 @@ fn scan_and_store_cause(
 ) -> crate::host_restart::RestartCause {
     let utilization = expand_home(&config.utilization.db_path);
     let queue = queue_db_path(config);
+    let user_reports = expand_home("~/Library/Logs/DiagnosticReports");
     let name = |id: &str| {
         sessions
             .get_session(id)
@@ -159,6 +160,7 @@ fn scan_and_store_cause(
         restart,
         &CauseSources {
             reports_dir: std::path::Path::new(restarts::DIAGNOSTIC_REPORTS_DIR),
+            user_reports_dir: Some(&user_reports),
             utilization_db: Some(&utilization),
             queue_db: Some(&queue),
             session_name: &name,
@@ -215,12 +217,14 @@ fn view(state: &AppState, restart: &HostRestart, members: &[CohortMember]) -> Va
         .count();
     json!({
         "id": restart.id,
+        "kind": restart.kind,
+        "headline": restart.headline(),
         "booted_at": restart.booted_at,
         "restarted_at_text": restarts::restart_time_text(restart),
         "previous_booted_at": restart.previous_booted_at,
         "detected_at": restart.detected_at,
         "cause": restart.cause,
-        "cause_summary": restart.cause.summary(),
+        "cause_summary": restart.cause_summary(),
         "open_count": open,
         "members": members,
     })
@@ -352,7 +356,175 @@ pub(super) fn restore_cohort(
     Ok(outcomes)
 }
 
+/// A second tmux loss this soon after the last one is left to the owner:
+/// restoring into a crashing tmux server again would loop.
+const TMUX_AUTO_RESTORE_SPACING_SECONDS: i64 = 30 * 60;
+
+/// The tmux server last seen on each socket, by the watcher in `main`.
+#[derive(Default)]
+pub struct TmuxServerWatch {
+    /// Socket (`""`: the default one) -> (`<pid> <start_time>`, when last seen up).
+    seen: std::collections::HashMap<String, (String, OffsetDateTime)>,
+}
+
+/// The tmux server `lost` on `socket` died while sm ran (sm#2735): stop the
+/// agents it took down, record them as a cohort `sm recover` restores, tell
+/// the owner, and restore them when the owner's setting says so.
+fn tmux_server_lost(
+    state: &AppState,
+    socket: &str,
+    lost: &str,
+    last_seen_up: OffsetDateTime,
+) -> anyhow::Result<()> {
+    let now = OffsetDateTime::now_utc();
+    let message = format!(
+        "Interrupted when the tmux server holding the agents' terminals stopped at {}; `sm recover` restores it",
+        restarts::clock_text(now)
+    );
+    let stopped = state
+        .session_store
+        .reconcile_lost_tmux_server(socket, &message)?;
+    eprintln!(
+        "tmux server {lost} on {} is gone; {} agents stopped",
+        if socket.is_empty() {
+            "the default socket"
+        } else {
+            socket
+        },
+        stopped.len()
+    );
+    if stopped.is_empty() {
+        return Ok(());
+    }
+    let store = store_for(&state.config);
+    let restart = store.record_tmux_loss(socket, lost, last_seen_up, now)?;
+    let claims = WorkClaimStore::new(expand_home(&state.config.sm_send.db_path));
+    let members = stopped
+        .iter()
+        .map(|session| cohort_member(session, &claims))
+        .collect::<Vec<_>>();
+    store.add_members(&restart.id, &members)?;
+    let cause = scan_and_store_cause(&state.config, &state.session_store, &store, &restart);
+    let restart = HostRestart { cause, ..restart };
+    notify_owner_of_tmux_loss(state, &restart, &members);
+    let enabled = state
+        .session_store
+        .owner_settings()
+        .map(|settings| crate::owner_settings::restore_after_host_restart(&settings))
+        .unwrap_or(true);
+    let looping = store
+        .previous_tmux_loss(&restart.id)?
+        .is_some_and(|at| (now - at).whole_seconds() < TMUX_AUTO_RESTORE_SPACING_SECONDS);
+    if !enabled || looping {
+        eprintln!(
+            "tmux loss {}: auto-restore {}; waiting for sm recover",
+            restart.id,
+            if looping {
+                "skipped after a recent loss"
+            } else {
+                "is off"
+            }
+        );
+        return Ok(());
+    }
+    match restore_cohort(state, &restart.id, None) {
+        Ok(outcomes) => eprintln!(
+            "tmux loss {}: auto-restore {}",
+            restart.id,
+            serde_json::to_string(&outcomes).unwrap_or_default()
+        ),
+        Err(error) => eprintln!(
+            "tmux loss {}: auto-restore failed: {}",
+            restart.id,
+            api_error_text(&error)
+        ),
+    }
+    Ok(())
+}
+
+fn notify_owner_of_tmux_loss(state: &AppState, restart: &HostRestart, members: &[CohortMember]) {
+    let names = members
+        .iter()
+        .map(|member| format!("- {} (`{}`)", member.name, member.session_id))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = format!(
+        "{}. It took down {} agent{}; sm marked them stopped.\n\n{}\n\nCause: {}\n\n`sm recover` lists them and `sm recover --all` restores them in their conversations. Their sm queue jobs run outside tmux and kept running.",
+        restart.headline(),
+        members.len(),
+        if members.len() == 1 { "" } else { "s" },
+        names,
+        restart.cause_summary(),
+    );
+    let created = super::messages::owner_message_store(state).create_once(
+        crate::owner_messages::NewOwnerMessage {
+            human: state.config.owner_name.clone(),
+            sender_session_id: "sm-recover".into(),
+            sender_session_name: "sm recover".into(),
+            title: format!(
+                "tmux stopped: {} agent{} interrupted",
+                members.len(),
+                if members.len() == 1 { "" } else { "s" }
+            ),
+            body_markdown: body,
+            blocking: false,
+            blocked: false,
+        },
+        Some(&format!("tmux-loss:{}", restart.id)),
+    );
+    match created {
+        Ok(crate::owner_messages::CreateOwnerMessage::Created(message)) => {
+            super::follows::notice_new_message(state, &message);
+        }
+        Ok(crate::owner_messages::CreateOwnerMessage::UnreadCapReached) => {
+            eprintln!("tmux loss {}: owner message unread cap reached", restart.id);
+        }
+        Err(error) => eprintln!("tmux loss {}: owner message failed: {error:#}", restart.id),
+    }
+}
+
 impl AppState {
+    /// One watcher pass (sm#2735): compare each live tmux socket's server
+    /// with the one last seen. A server that vanished, or came back as a
+    /// different process, took its agents down with it.
+    pub fn watch_tmux_servers(&self, watch: &mut TmuxServerWatch) -> anyhow::Result<()> {
+        use crate::runtime::TmuxServerState;
+        if !self.config.rust_core.runtime_enabled {
+            return Ok(());
+        }
+        for socket in self.session_store.live_tmux_sockets()? {
+            let Some(observed) = self.session_store.tmux_server_state(&socket) else {
+                continue;
+            };
+            let now = OffsetDateTime::now_utc();
+            let previous = watch.seen.get(&socket).cloned();
+            let lost = match (&observed, previous) {
+                (TmuxServerState::Up(identity), Some((seen, _))) if *identity == seen => None,
+                (TmuxServerState::Up(_) | TmuxServerState::Down, Some((seen, at))) => {
+                    Some((seen, at))
+                }
+                _ => None,
+            };
+            let was_lost = lost.is_some();
+            if let Some((seen, at)) = lost {
+                // Forget the lost server only once it is handled, so a failed
+                // pass (tmux cannot start yet) is retried by the next one.
+                tmux_server_lost(self, &socket, &seen, at)?;
+                watch.seen.remove(&socket);
+            }
+            // The loss handler brings a server back; record whichever answers now.
+            let current = if was_lost {
+                self.session_store.tmux_server_state(&socket)
+            } else {
+                Some(observed)
+            };
+            if let Some(TmuxServerState::Up(identity)) = current {
+                watch.seen.insert(socket, (identity, now));
+            }
+        }
+        Ok(())
+    }
+
     /// The restart this server's start detected, if any.
     pub fn detected_host_restart(&self) -> Option<&str> {
         self.detected_host_restart.as_deref()
