@@ -105,7 +105,9 @@ fn follow_merges(
             })
             .collect();
         let tip = step["tip"].as_str();
-        let stop = if open {
+        // The default branch is where a doc ends up: a PR whose head is the
+        // default branch syncs it into another branch and moves nothing.
+        let stop = if open || step["default"] == true {
             true
         } else if merged.is_empty() {
             if tip.is_none() {
@@ -199,11 +201,13 @@ pub(super) fn branch_state(repo: &str, branch: &str) -> Result<Value, String> {
     let mut rows = Vec::new();
     let mut cursor = Value::Null;
     let mut tip = Value::Null;
+    let mut default = false;
     loop {
-        let data=gh_graphql("query($o:String!,$n:String!,$b:String!,$ref:String!,$after:String){repository(owner:$o,name:$n){pullRequests(headRefName:$b,first:100,states:[MERGED,OPEN],after:$after){nodes{number state baseRefName headRefOid mergedAt} pageInfo{hasNextPage endCursor}} ref(qualifiedName:$ref){target{oid}}}}",json!({"o":owner,"n":name,"b":branch,"ref":format!("refs/heads/{branch}"),"after":cursor}),true)?;
+        let data=gh_graphql("query($o:String!,$n:String!,$b:String!,$ref:String!,$after:String){repository(owner:$o,name:$n){pullRequests(headRefName:$b,first:100,states:[MERGED,OPEN],after:$after){nodes{number state baseRefName headRefOid mergedAt} pageInfo{hasNextPage endCursor}} ref(qualifiedName:$ref){target{oid}} defaultBranchRef{name}}}",json!({"o":owner,"n":name,"b":branch,"ref":format!("refs/heads/{branch}"),"after":cursor}),true)?;
         let repo = &data["repository"];
         if tip.is_null() {
             tip = repo["ref"]["target"]["oid"].clone();
+            default = repo["defaultBranchRef"]["name"] == branch;
         }
         rows.extend(
             repo["pullRequests"]["nodes"]
@@ -217,7 +221,7 @@ pub(super) fn branch_state(repo: &str, branch: &str) -> Result<Value, String> {
         }
         cursor = repo["pullRequests"]["pageInfo"]["endCursor"].clone();
     }
-    Ok(json!({"tip":tip,"prs":rows}))
+    Ok(json!({"tip":tip,"prs":rows,"default":default}))
 }
 /// The default branch and the open PRs whose diff changes `path` without
 /// deleting it, reading each PR's first 100 files.
@@ -490,10 +494,13 @@ mod tests {
             Ok(self.info.clone())
         }
         fn doc_branch_state(&self, _: &str, b: &str) -> Result<Value, String> {
-            self.branches
+            let mut step = self
+                .branches
                 .get(b)
                 .cloned()
-                .ok_or(format!("unexpected branch {b}"))
+                .ok_or(format!("unexpected branch {b}"))?;
+            step["default"] = json!(b == "main");
+            Ok(step)
         }
         fn fetch_doc(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, DocFetchError> {
             if self.missing {
@@ -563,6 +570,23 @@ mod tests {
         assert!(resolve_target(&s, &no_pr, "blob")
             .unwrap_err()
             .starts_with("Open PRs #7, #9 all change memo.html."));
+    }
+    #[test]
+    fn default_branch_is_terminal_even_after_syncing_into_other_branches() {
+        // sm#2739: PRs whose head is main sync it into epics; the doc stays on main.
+        let main = json!({"tip":"main-tip","prs":[merged("epic-a","2026-03-01"),merged("epic-b","2026-04-01")]});
+        let want = json!({"kind":"new_pr","base":"main","tip_sha":"main-tip","doc_changed":false});
+        let mut s = source(json!({"main":main}));
+        let no_pr = OwnerDoc {
+            pr_number: None,
+            ..doc()
+        };
+        assert_eq!(resolve_target(&s, &no_pr, "blob").unwrap(), want);
+        s.branches.insert(
+            "epic".into(),
+            json!({"tip":null,"prs":[merged("main","2026-02-01")]}),
+        );
+        assert_eq!(resolve_target(&s, &doc(), "blob").unwrap(), want);
     }
     #[test]
     fn follows_deleted_or_unchanged_merged_branch_but_stops_at_open_or_new_commits() {
