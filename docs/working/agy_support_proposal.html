@@ -1,0 +1,1016 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proposal — Antigravity CLI (agy) support in Session Manager</title>
+<!--
+  House format for owner-facing design documents (from docs/memo_template.html on main @ 08feae87).
+  Memo: 6-9 printed pages holding the owner's entire decision surface.
+  Appendices: exhaustive implementation contract for implementing agents.
+-->
+<style>
+:root {
+    --ink:        #0b0b0b;
+    --ink-2:      #52514e;
+    --ink-3:      #8a8880;
+    --surface:    #fcfcfb;
+    --surface-2:  #f4f3f0;
+    --rule:       #e2e1dc;
+    --blue:       #2a78d6;
+    --orange:     #eb6834;
+    --red:        #e34948;
+    --green:      #008300;
+    --violet:     #4a3aa7;
+  }
+  html { background: var(--surface); }
+  body {
+    margin: 0 auto; padding: 2.5rem 1.25rem 6rem;
+    max-width: 50rem;
+    color: var(--ink); background: var(--surface);
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: 1.02rem; line-height: 1.55;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  h1, h2, h3, h4, .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  h1 { font-size: 1.55rem; line-height: 1.25; margin: 0 0 .25rem; }
+  h2 { font-size: 1.22rem; margin: 2.4rem 0 .6rem; border-bottom: 2px solid var(--ink); padding-bottom: .25rem; }
+  h3 { font-size: 1.02rem; margin: 1.6rem 0 .4rem; }
+  h4 { font-size: .95rem; margin: 1.2rem 0 .3rem; }
+  p { margin: .55rem 0; }
+  .meta { color: var(--ink-2); font-size: .88rem; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; margin-bottom: 1.6rem; }
+  .meta b { color: var(--ink); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; background: var(--surface-2); padding: .05em .3em; border-radius: 3px; }
+  pre { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .7rem .9rem; overflow-x: auto; font-size: .82rem; line-height: 1.45; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: .8rem 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .86rem; }
+  th { text-align: left; border-bottom: 2px solid var(--ink); padding: .3rem .5rem; vertical-align: bottom; }
+  td { border-bottom: 1px solid var(--rule); padding: .3rem .5rem; vertical-align: top; }
+  tr:last-child td { border-bottom: 1px solid var(--ink-3); }
+  figure { margin: 1.4rem 0; }
+  figcaption { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .84rem; color: var(--ink-2); margin-top: .45rem; line-height: 1.45; }
+  svg, img { max-width: 100%; height: auto; display: block; }
+  .vocab { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem 1rem; font-size: .92rem; }
+  .vocab dt { font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; margin-top: .5rem; }
+  .vocab dd { margin: .1rem 0 0 0; }
+  .callout { border-left: 4px solid var(--blue); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .ruling { border-left: 4px solid var(--green); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .appendix-divider { margin: 3.5rem 0 2rem; border: none; border-top: 4px double var(--ink); }
+  .toc { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; column-count: 2; column-gap: 2rem; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .9rem 1.2rem; }
+  .toc a { color: var(--blue); text-decoration: none; }
+  .toc div { break-inside: avoid; margin: .18rem 0; }
+  a { color: var(--blue); }
+  .pill { display: inline-block; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .74rem; font-weight: 700; letter-spacing: .03em; padding: .12em .45em; border-radius: 4px; border: 1px solid var(--rule); }
+  .pill.agy { color: var(--green); border-color: var(--green); }
+  @media print {
+    :root:not([data-print="all"]) .appendix-divider,
+    :root:not([data-print="all"]) .appendix-divider ~ * { display: none !important; }
+    body { font-size: 10.5pt; max-width: none; padding: 0; }
+    h2, h3, h4 { break-after: avoid; }
+    table { break-inside: auto; }
+    thead { display: table-header-group; }
+    p, li, dd, td, th, pre, .callout, .ruling, .vocab { orphans: 2; widows: 2; }
+    figure { break-inside: avoid; }
+    .toc { column-count: 2; }
+    a { color: var(--ink); text-decoration: none; }
+  }
+</style>
+
+<h1>Antigravity CLI (<code>agy</code>) support in Session Manager</h1>
+<p class="sans"><small>Author: Antigravity (Gemini 4 Neon) <code>11dfc883</code> · Proposal · Anchored to <code>main @ 08feae87</code> + bootstrap PR #2741 · Verified against <code>agy 1.5.25</code></small></p>
+
+<h2>Memo</h2>
+
+<p><b>Conclusion:</b> Add Google Antigravity CLI (<code>agy</code>) as a first-class Session Manager provider (<code>provider = "agy"</code>) using the same interactive architecture as Claude Code: run the interactive <code>agy</code> terminal UI (TUI) inside an <code>sm</code>-owned tmux session, capture lifecycle events through <code>agy</code>’s native <code>hooks.json</code>, capture live context usage through a per-session <code>--settings</code> status line, and read token usage, turn history, and tool spans directly from <code>agy</code>’s JSONL transcripts. Skip headless protocol wrappers (Agent Client Protocol and <code>stream-json</code>) for interactive seats; reserve headless <code>agy -p --json-schema</code> strictly for opt-in automated PR reviews.</p>
+
+<p><b>What is already built vs. what remains:</b> Bootstrap PR #2741 (<code>feat/agy-bootstrap</code>) already implements the interactive runtime, lifecycle and context hooks, mountain-peak seat naming, CLI commands (<code>sm agy</code>, <code>sm spawn agy</code>), memory-guard exemption, handoff thresholds, and Web Start, Settings, and Board UI. Four scoped follow-up tickets complete full parity: (1) usage ledger, <code>agy usage --json</code> quota meters, activity ledger, handoff notes, and History search; (2) runtime hardening, Android app, and <code>sm watch</code>; (3) opt-in automated and paired PR reviews; and (4) live end-to-end acceptance. Zero existing Claude, Codex, or local-agent behavior changes.</p>
+
+<h3>Terms</h3>
+<dl class="vocab">
+  <dt><code>agy</code></dt><dd>The Google Antigravity command-line agent installed at <code>~/.local/bin/agy</code> (verified on version 1.5.25). Runs interactive terminal sessions with an in-process Go language server, and headless one-shot runs via <code>agy -p</code>.</dd>
+  <dt><code>hooks.json</code></dt><dd><code>agy</code>’s lifecycle hook configuration file (global at <code>~/.gemini/config/hooks.json</code>, or per-workspace at <code>.agents/hooks.json</code>). Fires shell commands on <code>SessionStart</code>, <code>PreInvocation</code>, <code>PreToolUse</code>, <code>PostToolUse</code>, and <code>Stop</code> with camelCase JSON on stdin and JSON on stdout.</dd>
+  <dt><code>--settings</code> and <code>statusLine</code></dt><dd><code>agy --settings &lt;file&gt;</code> applies session-only overrides without mutating global <code>~/.gemini/antigravity-cli/settings.json</code>. Its <code>statusLine</code> command hook receives live JSON containing <code>model.id</code> and <code>context_window.used_percentage</code>.</dd>
+  <dt><code>transcript.jsonl</code></dt><dd><code>agy</code>’s append-only conversation log at <code>~/.gemini/antigravity-cli/brain/&lt;conversationId&gt;/.system_generated/logs/transcript.jsonl</code>. Each completed model step records exact <code>model</code>, <code>input_tokens</code>, <code>cache_read_tokens</code>, <code>output_tokens</code>, assistant <code>content</code>, and <code>tool_calls</code>.</dd>
+  <dt><code>provider_resume_id</code></dt><dd>Session Manager’s durable column holding the provider-native conversation identifier. For <code>agy</code>, this is the root <code>conversationId</code> UUID passed to <code>agy --conversation &lt;id&gt;</code> on <code>sm restore</code>.</dd>
+  <dt><code>fullyIdle</code></dt><dd>A boolean in <code>agy</code>’s <code>Stop</code> hook payload. <code>false</code> means the model turn ended while background tasks or subagents are still running; <code>true</code> means all background work has finished.</dd>
+  <dt><code>seat_sessions</code></dt><dd>Session Manager’s append-only SQLite table linking every provider conversation ID and transcript path a seat has used (including built-in subagents) so usage and activity attribution follow the seat across clears, restores, and subagent delegation.</dd>
+  <dt><code>agent_memory_guard</code></dt><dd>Session Manager’s 2-second watchdog that limits any shell command an agent starts to 1 GB resident memory (RSS), adopting it into the queue or stopping it while exempting agent harness executables listed in <code>HARNESS_COMMANDS</code>.</dd>
+  <dt><code>PEAK_NAMES</code></dt><dd>Session Manager’s generated-name pool for <code>agy</code> seats: 145 world mountain peaks (parallel to <code>POEM_NAMES</code> for Claude and <code>STAR_NAMES</code> for Codex and Local).</dd>
+</dl>
+
+<h3>Why interactive tmux + hooks beats headless Agent Client Protocol or <code>stream-json</code></h3>
+
+<p><code>agy</code> exposes three programmatic interfaces: its interactive TUI (with hooks and <code>--settings</code>), headless newline-delimited JSON (<code>agy -p --input-format stream-json --output-format stream-json</code>), and the Agent Client Protocol stdio server (<code>agy acp</code>). Interactive tmux + hooks is the right choice for managed seats for three reasons:</p>
+
+<ul>
+  <li><b>Zero custom terminal frontend.</b> You already retired headless <code>codex-app</code> for interactive work in favor of <code>codex-fork</code> in tmux because watching, scrolling, approving, and typing directly into the real TUI on desktop and phone matters. Running <code>agy</code> in tmux gives <code>sm attach</code>, xterm.js on web, and the Android terminal immediately.</li>
+  <li><b>Rich native telemetry without binary forks.</b> Unlike stock Codex, <code>agy</code> already ships first-class lifecycle hooks (<code>SessionStart</code>, <code>PreInvocation</code>, <code>PostToolUse</code>, <code>Stop</code>), a Claude-compatible <code>statusLine</code> context feed, per-session <code>--settings</code>, structured JSONL transcripts with per-step token counts, and machine-readable quota output (<code>agy usage --json</code>).</li>
+  <li><b>Headless mode still does what it is best at.</b> <code>agy -p --output-format json --json-schema &lt;file&gt;</code> matches <code>claude -p</code> almost flag-for-flag, so automated PR reviews in <code>sm request-review</code> use headless mode cleanly without forcing interactive seats through it.</li>
+</ul>
+
+<table>
+  <thead>
+    <tr><th style="width:18%">Capability</th><th>Claude Code (<code>claude</code>)</th><th>Codex Fork (<code>codex-fork</code>)</th><th>Local (<code>opencode</code>)</th><th>Antigravity (<code>agy</code>)</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><b>Runtime</b></td><td>Interactive TUI in tmux</td><td>Interactive TUI in tmux + event stream + control socket</td><td><code>opencode serve</code> HTTP + <code>attach</code> TUI in wall</td><td>Interactive TUI in tmux + per-session <code>--settings</code></td></tr>
+    <tr><td><b>Activity &amp; idle</b></td><td>Hooks (<code>UserPromptSubmit</code>, <code>Stop</code>) + pane fallback</td><td><code>.codex-fork.events.jsonl</code> + pane title spinner</td><td>Live SSE event reader</td><td>Hooks (<code>SessionStart</code>, <code>PreInvocation</code>, <code>Stop</code> w/ <code>fullyIdle</code>) + pane fallback</td></tr>
+    <tr><td><b>Context gauge</b></td><td>Global <code>statusLine</code> hook</td><td>Event stream token usage</td><td>SSE <code>step-finish</code> tokens</td><td>Per-session <code>--settings</code> <code>statusLine</code> (no global edit)</td></tr>
+    <tr><td><b>Initial brief</b></td><td>Bracketed paste, verified in transcript</td><td>Bracketed paste, verified in event stream</td><td>HTTP <code>prompt_async</code> + confirm</td><td>Bracketed paste, verified in <code>transcript.jsonl</code></td></tr>
+    <tr><td><b><code>sm send</code></b></td><td>tmux paste (<code>urgent</code>: <code>Ctrl+B</code>, <code>Esc</code>)</td><td>Control socket / tmux fallback</td><td>HTTP outbox</td><td>tmux paste (<code>urgent</code>: <code>Esc</code> only, no <code>Ctrl+B</code>)</td></tr>
+    <tr><td><b>Restore / clear</b></td><td><code>--resume &lt;uuid&gt;</code> / <code>/clear</code></td><td><code>resume &lt;thread&gt;</code> / <code>/new</code></td><td>HTTP reuse / new <code>ses_</code></td><td><code>--conversation &lt;uuid&gt;</code> / <code>/clear</code></td></tr>
+    <tr><td><b>Subagents</b></td><td>Separate hooks + <code>subagents/</code> logs</td><td>Multiplexed in event stream; root-filtered</td><td>Denied in config</td><td>Own <code>conversationId</code>; filtered by root ID, booked to <code>seat_sessions</code></td></tr>
+    <tr><td><b>Usage &amp; quota</b></td><td>Transcript JSONL + statusLine rate limits</td><td>Event stream deltas + rate limits</td><td>Local journal (0% hosted weight)</td><td><code>transcript.jsonl</code> steps + <code>agy usage --json</code> (5-min poll)</td></tr>
+    <tr><td><b>PR reviews</b></td><td><code>claude -p --json-schema</code></td><td><code>codex exec review</code></td><td>Not supported</td><td><code>agy -p --json-schema</code> + read-only worktree hook (separate opt-in ticket)</td></tr>
+  </tbody>
+</table>
+
+<h3>How <code>sm</code> drives an <code>agy</code> seat</h3>
+
+<figure>
+<svg viewBox="0 0 760 320" role="img" aria-label="Architecture diagram showing how Session Manager drives an agy seat" style="font-family:-apple-system,Helvetica,Arial,sans-serif;font-size:12px">
+  <!-- sm-server box -->
+  <rect x="12" y="16" width="214" height="288" rx="6" fill="none" stroke="var(--ink-2)" stroke-width="1.4"/>
+  <text x="26" y="38" fill="var(--ink)" font-weight="700">sm-server</text>
+  <text x="26" y="60" fill="var(--ink-2)">POST /hooks/agy</text>
+  <text x="26" y="76" fill="var(--ink-3)" font-size="11">root vs subagent filter, idle/waiting</text>
+  <text x="26" y="102" fill="var(--ink-2)">POST /hooks/tool-use</text>
+  <text x="26" y="118" fill="var(--ink-3)" font-size="11">PostToolUse audit + last tool</text>
+  <text x="26" y="144" fill="var(--ink-2)">POST /hooks/context-usage</text>
+  <text x="26" y="160" fill="var(--ink-3)" font-size="11">context %, handoff trigger</text>
+  <text x="26" y="188" fill="var(--ink-2)">message_queue &amp; tmux runtime</text>
+  <text x="26" y="204" fill="var(--ink-3)" font-size="11">bracketed paste, Esc urgent, /clear</text>
+  <text x="26" y="232" fill="var(--ink-2)">usage_ledger &amp; activity_ledger</text>
+  <text x="26" y="248" fill="var(--ink-3)" font-size="11">transcript.jsonl scanner + seat_sessions</text>
+  <text x="26" y="276" fill="var(--green)" font-weight="600">agent_memory_guard</text>
+  <text x="26" y="292" fill="var(--ink-3)" font-size="11">"agy" in HARNESS_COMMANDS</text>
+
+  <!-- tmux session box -->
+  <rect x="282" y="16" width="228" height="196" rx="6" fill="none" stroke="var(--green)" stroke-width="1.5"/>
+  <text x="296" y="38" fill="var(--green)" font-weight="700">tmux: sm-rust-agy-&lt;id&gt;</text>
+  <text x="296" y="56" fill="var(--ink-2)" font-size="11">env: CLAUDE_SESSION_MANAGER_ID</text>
+  <rect x="296" y="68" width="200" height="46" rx="5" fill="none" stroke="var(--ink-2)"/>
+  <text x="308" y="87" fill="var(--ink)" font-weight="600">agy TUI (in-process server)</text>
+  <text x="308" y="103" fill="var(--ink-2)" font-size="11">--settings sm-agy.json [--model ...]</text>
+  <rect x="296" y="124" width="200" height="36" rx="5" fill="none" stroke="var(--blue)" stroke-dasharray="4 3"/>
+  <text x="308" y="146" fill="var(--blue)">hooks.json ("session-manager")</text>
+  <rect x="296" y="168" width="200" height="34" rx="5" fill="none" stroke="var(--violet)" stroke-dasharray="4 3"/>
+  <text x="308" y="189" fill="var(--violet)">statusLine: agy_context_monitor.sh</text>
+
+  <!-- Local disk & CLI box -->
+  <rect x="556" y="16" width="192" height="196" rx="6" fill="none" stroke="var(--ink-2)"/>
+  <text x="570" y="38" fill="var(--ink)" font-weight="700">~/.gemini/antigravity-cli/</text>
+  <rect x="570" y="54" width="164" height="58" rx="5" fill="none" stroke="var(--ink-3)"/>
+  <text x="580" y="73" fill="var(--ink)">brain/&lt;conv-id&gt;/</text>
+  <text x="580" y="89" fill="var(--ink-2)" font-size="11">.system_generated/logs/</text>
+  <text x="580" y="104" fill="var(--ink-2)" font-size="11">transcript.jsonl</text>
+  <rect x="570" y="126" width="164" height="34" rx="5" fill="none" stroke="var(--ink-3)"/>
+  <text x="580" y="147" fill="var(--ink-2)" font-size="11">cache/last_conversations.json</text>
+  <rect x="570" y="168" width="164" height="34" rx="5" fill="none" stroke="var(--orange)"/>
+  <text x="580" y="189" fill="var(--orange)" font-size="11">agy usage --json (5m poll)</text>
+
+  <!-- Child commands box -->
+  <rect x="282" y="236" width="228" height="68" rx="6" fill="none" stroke="var(--ink-3)" stroke-dasharray="4 3"/>
+  <text x="296" y="257" fill="var(--ink)" font-weight="600">Agent shell commands (zsh)</text>
+  <text x="296" y="274" fill="var(--ink-2)" font-size="11">Guarded by 1 GB memory guard</text>
+  <text x="296" y="290" fill="var(--ink-2)" font-size="11">Uses sm send / sm queue run</text>
+
+  <!-- Operator surfaces box -->
+  <rect x="556" y="236" width="192" height="68" rx="6" fill="none" stroke="var(--ink-2)"/>
+  <text x="570" y="257" fill="var(--ink)" font-weight="600">Operator surfaces</text>
+  <text x="570" y="274" fill="var(--ink-2)" font-size="11">sm attach / Web xterm.js</text>
+  <text x="570" y="290" fill="var(--ink-2)" font-size="11">Android Watch / Board / Meters</text>
+
+  <!-- Arrows -->
+  <!-- hooks -> sm-server -->
+  <line x1="296" y1="142" x2="228" y2="90" stroke="var(--blue)" stroke-width="1.4"/>
+  <polygon points="228,90 236,88 234,96" fill="var(--blue)"/>
+  <!-- statusLine -> sm-server -->
+  <line x1="296" y1="185" x2="228" y2="152" stroke="var(--violet)" stroke-width="1.4"/>
+  <polygon points="228,152 237,151 234,159" fill="var(--violet)"/>
+  <!-- sm-server -> tmux input -->
+  <line x1="226" y1="196" x2="280" y2="110" stroke="var(--ink-2)" stroke-width="1.3"/>
+  <polygon points="280,110 272,113 278,119" fill="var(--ink-2)"/>
+  <!-- agy -> transcript -->
+  <line x1="496" y1="86" x2="568" y2="86" stroke="var(--ink-2)" stroke-width="1.3"/>
+  <polygon points="568,86 560,82 560,90" fill="var(--ink-2)"/>
+  <!-- transcript/usage -> sm-server -->
+  <path d="M 652 202 L 652 224 L 226 244" fill="none" stroke="var(--orange)" stroke-width="1.3" stroke-dasharray="4 2"/>
+  <polygon points="226,244 234,240 234,248" fill="var(--orange)"/>
+  <!-- agy -> child commands -->
+  <line x1="396" y1="212" x2="396" y2="234" stroke="var(--ink-3)" stroke-width="1.3"/>
+  <polygon points="396,234 392,226 400,226" fill="var(--ink-3)"/>
+  <!-- memory guard -> child commands -->
+  <line x1="226" y1="280" x2="280" y2="274" stroke="var(--green)" stroke-width="1.3"/>
+  <polygon points="280,274 272,271 273,279" fill="var(--green)"/>
+</svg>
+<figcaption><b>Figure 1. Architecture of an <code>agy</code> seat.</b> Session Manager launches the interactive <code>agy</code> TUI in tmux with a per-session <code>--settings</code> file for <code>statusLine</code>, receives lifecycle and tool events from global <code>hooks.json</code> (no-op outside <code>sm</code>), scans <code>transcript.jsonl</code> for tokens and activity, and exempts <code>agy</code> itself in <code>agent_memory_guard</code> while still guarding shell commands the agent spawns.</figcaption>
+</figure>
+
+<h3>Two subtle <code>agy</code> behaviors the design handles explicitly</h3>
+
+<p>Building against live <code>agy 1.5.25</code> surfaced two invariants that would break a naive Claude-style hook copy:</p>
+
+<ol>
+  <li><b>Subagents share <code>CLAUDE_SESSION_MANAGER_ID</code> but get their own <code>conversationId</code>.</b> When an <code>agy</code> agent calls <code>invoke_subagent</code> or <code>run_workflow</code>, the subagent runs inside the same language server process and fires its own <code>SessionStart</code>, <code>PreInvocation</code>, <code>PostToolUse</code>, and <code>Stop</code> hooks. If <code>sm</code> accepted those hooks blindly, a finishing subagent would mark the parent seat idle, overwrite <code>provider_resume_id</code> with the subagent’s ID, and inject queued <code>sm send</code> messages mid-turn. Figure 2 shows the exact filter: <code>POST /hooks/agy</code> binds the root <code>conversationId</code> on initial <code>SessionStart</code>, treats any different <code>conversationId</code> arriving while running (or carrying <code>parentConversationId</code> or a <code>SYSTEM</code> first transcript line) as a subagent, records its transcript in <code>seat_sessions</code> for token attribution, updates <code>session.subagents</code>, and never mutates root activity or <code>provider_resume_id</code>.</li>
+  <li><b><code>PreToolUse</code> hooks gate permissions; <code>PostToolUse</code> does not.</b> <code>agy</code> requires every <code>PreToolUse</code> hook to return a permission <code>decision</code> (<code>allow</code>, <code>deny</code>, <code>ask</code>, or <code>force_ask</code>). Emitting <code>allow</code> from a logging hook would silently override permission prompts when <code>--dangerously-skip-permissions</code> is disabled, and omitting <code>decision</code> logs a fail-open warning on every tool call. Managed seats therefore skip <code>PreToolUse</code> and audit tools through <code>PostToolUse</code> (returning <code>{}</code>). Automated PR reviews use a worktree-local <code>PreToolUse</code> hook intentionally to hard-deny edits and non-read-only commands.</li>
+</ol>
+
+<figure>
+<svg viewBox="0 0 760 250" role="img" aria-label="Timeline showing root conversation hooks, subagent isolation, fullyIdle waiting, and queued message delivery" style="font-family:-apple-system,Helvetica,Arial,sans-serif;font-size:11.5px">
+  <!-- Lane labels -->
+  <text x="12" y="34" fill="var(--ink)" font-weight="700">agy root</text>
+  <text x="12" y="48" fill="var(--ink-3)" font-size="10.5">conv: root-1</text>
+  <text x="12" y="108" fill="var(--violet)" font-weight="700">agy subagent</text>
+  <text x="12" y="122" fill="var(--ink-3)" font-size="10.5">conv: sub-9</text>
+  <text x="12" y="186" fill="var(--blue)" font-weight="700">sm seat state</text>
+  <text x="12" y="200" fill="var(--ink-3)" font-size="10.5">activity_state</text>
+
+  <!-- Timelines -->
+  <line x1="112" y1="38" x2="740" y2="38" stroke="var(--rule)" stroke-width="2"/>
+  <line x1="112" y1="112" x2="740" y2="112" stroke="var(--rule)" stroke-width="2"/>
+  <line x1="112" y1="190" x2="740" y2="190" stroke="var(--rule)" stroke-width="2"/>
+
+  <!-- State bars on sm lane -->
+  <rect x="124" y="178" width="54" height="24" rx="4" fill="none" stroke="var(--ink-3)"/>
+  <text x="139" y="194" fill="var(--ink-2)">idle</text>
+
+  <rect x="184" y="178" width="290" height="24" rx="4" fill="none" stroke="var(--blue)" stroke-width="1.5"/>
+  <text x="275" y="194" fill="var(--blue)" font-weight="600">working (root-1 only)</text>
+
+  <rect x="480" y="178" width="118" height="24" rx="4" fill="none" stroke="var(--orange)" stroke-width="1.5"/>
+  <text x="494" y="194" fill="var(--orange)" font-weight="600">waiting (bg task)</text>
+
+  <rect x="604" y="178" width="130" height="24" rx="4" fill="none" stroke="var(--green)" stroke-width="1.5"/>
+  <text x="615" y="194" fill="var(--green)" font-weight="600">idle → drain send</text>
+
+  <!-- Root events -->
+  <circle cx="132" cy="38" r="5" fill="var(--ink)"/>
+  <text x="116" y="24" fill="var(--ink)">SessionStart</text>
+  <text x="112" y="60" fill="var(--ink-3)" font-size="10.5">bind resume_id</text>
+
+  <circle cx="188" cy="38" r="5" fill="var(--blue)"/>
+  <text x="164" y="24" fill="var(--blue)">PreInvocation</text>
+
+  <circle cx="484" cy="38" r="5" fill="var(--orange)"/>
+  <text x="438" y="24" fill="var(--orange)">Stop (fullyIdle=false)</text>
+
+  <circle cx="608" cy="38" r="5" fill="var(--green)"/>
+  <text x="572" y="24" fill="var(--green)">Stop (fullyIdle=true)</text>
+
+  <!-- Subagent events -->
+  <circle cx="272" cy="112" r="5" fill="var(--violet)"/>
+  <text x="226" y="98" fill="var(--violet)">SessionStart (sub-9)</text>
+  <text x="226" y="134" fill="var(--ink-3)" font-size="10.5">+seat_sessions, +subagents[]</text>
+
+  <circle cx="408" cy="112" r="5" fill="var(--violet)"/>
+  <text x="380" y="98" fill="var(--violet)">Stop (sub-9)</text>
+  <text x="348" y="134" fill="var(--ink-3)" font-size="10.5">ignored for root; closes subagents[]</text>
+
+  <!-- Vertical connectors -->
+  <line x1="132" y1="43" x2="132" y2="178" stroke="var(--ink-3)" stroke-dasharray="3 3"/>
+  <line x1="188" y1="43" x2="188" y2="178" stroke="var(--blue)" stroke-dasharray="3 3"/>
+  <line x1="484" y1="43" x2="484" y2="178" stroke="var(--orange)" stroke-dasharray="3 3"/>
+  <line x1="608" y1="43" x2="608" y2="178" stroke="var(--green)" stroke-dasharray="3 3"/>
+
+  <!-- Queued message arrival note -->
+  <text x="502" y="232" fill="var(--ink-2)" font-size="11">Queued sequential sm send waits until fullyIdle=true + composer ready</text>
+</svg>
+<figcaption><b>Figure 2. Root-conversation isolation and <code>fullyIdle</code> gating.</b> Subagent hooks book their transcripts to <code>seat_sessions</code> and update the seat’s subagent list, but never flip root state or overwrite <code>provider_resume_id</code>. A root <code>Stop</code> with <code>fullyIdle=false</code> maps to <code>waiting</code> so queued work does not collide with running background tasks.</figcaption>
+</figure>
+
+<h3>What an <code>agy</code> seat looks like from your side</h3>
+
+<table>
+  <thead>
+    <tr><th style="width:20%">Surface</th><th>Behavior with <code>agy</code></th><th style="width:16%">Status</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><b>CLI &amp; naming</b></td><td><code>sm agy</code> starts and attaches an interactive seat; <code>sm spawn agy [--model M] [--effort E] [prompt]</code> spawns a child (alias <code>antigravity</code>). Auto-generated names draw from 145 world mountain peaks (<code>PEAK_NAMES</code>). <code>sm send</code>, <code>sm clear</code>, <code>sm restore</code>, <code>sm retire</code>, and <code>sm handoff</code> match Claude.</td><td><b>In PR #2741</b></td></tr>
+    <tr><td><b>Web Start, Settings &amp; Board</b></td><td>Emerald <span class="pill agy">AGY</span> badge on agent cards, History, and Board; selectable in New Agent, Board Start / Auto-Start, Settings (Default agent, Agent Types, Handoff). Model dropdown populates live from <code>agy models</code> (with <code>~/.local/bin/agy</code> fallback under launchd); effort picker offers <code>low | medium | high | xhigh | max</code>.</td><td><b>In PR #2741</b></td></tr>
+    <tr><td><b>Hooks, context &amp; guard</b></td><td><code>POST /hooks/agy</code> tracks <code>working</code> / <code>waiting</code> (<code>fullyIdle=false</code>) / <code>idle</code> and isolates built-in subagents; <code>PostToolUse</code> logs to tool audit; per-session <code>--settings</code> feeds the live context gauge; <code>"agy"</code> is exempt in <code>agent_memory_guard</code> while agent-run shell commands stay guarded.</td><td><b>In PR #2741</b></td></tr>
+    <tr><td><b>Meters, Usage &amp; Activity</b></td><td>Exact token and turn counts from <code>transcript.jsonl</code> (including subagents), Activity Time spans for <code>sm tail</code>, and an <code>Agy</code> tab in Spend and Meters fed by <code>agy usage --json</code> (Gemini and third-party Claude/GPT 5-hour &amp; weekly buckets). Runs inside <code>agy</code> stay under Antigravity’s account even when using a Claude model — never double-counted against Claude Code.</td><td>Follow-up 1</td></tr>
+    <tr><td><b>History &amp; Handoff</b></td><td>Handoff defaults (65% / 80% / 50% of 1M window) and <code>SessionStart</code> re-injection are in PR #2741. Owner-message extraction (stripping <code>&lt;USER_REQUEST&gt;</code>) and full History transcript search land with usage ingestion.</td><td>PR #2741 + Follow-up 1</td></tr>
+    <tr><td><b>Android &amp; <code>sm watch</code></b></td><td>Emerald <span class="pill agy">AGY</span> badge, Start sheet (models + efforts + clone), Handoff &amp; Spend chips on Android, plus <code>sm watch</code> <code>+</code> inline launch and runtime hardening (transcript-backed brief ack, draft-text guard, restore fallback).</td><td>Follow-up 2</td></tr>
+    <tr><td><b>PR Reviews</b></td><td>Opt-in <code>kind: "agy"</code> (and paired <code>provider: "agy"</code>) on any repo, lane, ticket, or agent. Runs <code>agy -p --json-schema</code> inside an isolated worktree guarded by a read-only <code>PreToolUse</code> deny hook.</td><td>Follow-up 3</td></tr>
+    <tr><td><b>Explicitly out of v1</b></td><td><code>sm what</code> returns <code>400 unsupported</code> (already in PR #2741; no native <code>/btw</code> modal in <code>agy</code>). Quota Pacer and Auto-PM stay Claude/Codex-only until real burn data calibrates <code>agy</code> weekly weights. <code>agy --remote-control</code> stays off by default because <code>sm</code> already serves web and phone terminals directly.</td><td>Out of scope</td></tr>
+  </tbody>
+</table>
+
+<h3>Decision surface</h3>
+<p>Every open product or operational choice is below. Answer each row to approve or override; everything else is specified in the appendices.</p>
+
+<table>
+  <thead>
+    <tr><th style="width:20%">Question</th><th>Recommendation</th><th style="width:30%">Why, in one line</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1. Runtime transport for interactive seats</td><td><b>Interactive <code>agy</code> TUI in tmux + <code>hooks.json</code> + per-session <code>--settings</code> <code>statusLine</code></b> (not Agent Client Protocol or <code>stream-json</code>). <i>Implemented in PR #2741.</i></td><td>Preserves <code>sm attach</code>, web xterm.js, and Android terminal with zero custom TUI frontend to maintain.</td></tr>
+    <tr><td>2. Default autonomy &amp; sandbox flags</td><td><b><code>args: ["--dangerously-skip-permissions"]</code> (no <code>--sandbox</code>)</b> in operator-owned <code>config.yaml</code>. <i>Implemented in PR #2741.</i></td><td><code>agy --sandbox</code> blocks <code>localhost:8420</code> (<code>sm</code> CLI) and cross-worktree git; matches <code>codex.args</code>.</td></tr>
+    <tr><td>3. Hook scope &amp; <code>PreToolUse</code> policy</td><td><b>Register <code>SessionStart</code>, <code>PreInvocation</code>, <code>PostToolUse</code>, and <code>Stop</code></b> under <code>"session-manager"</code> in <code>~/.gemini/config/hooks.json</code>; skip <code>PreToolUse</code>. Inject <code>statusLine</code> via per-session <code>--settings</code>. <i>Implemented in PR #2741.</i></td><td><code>PreToolUse</code> gates tool permissions; <code>PostToolUse</code> audits cleanly with zero permission side effects, and <code>--settings</code> never edits global CLI config.</td></tr>
+    <tr><td>4. Seat naming pool</td><td><b>World mountain peaks (<code>PEAK_NAMES</code>, 145 peaks)</b> for <code>agy</code> seats. <i>Implemented in PR #2741.</i></td><td>Distinct at a glance from Claude poems and Codex/Local stars across Watch, Web, and Android.</td></tr>
+    <tr><td>5. Context handoff defaults</td><td><b>Enabled by default at 65% warn / 80% remind / 50% review floor</b>, 1,000,000-token fallback window (editable in Settings). <i>Defaults in PR #2741; owner-note extraction in Follow-up 1.</i></td><td>Matches Claude’s 1M-window profile and uses <code>agy</code>’s measured <code>context_window.used_percentage</code>.</td></tr>
+    <tr><td>6. Usage, quota meters, Pacer &amp; Auto-PM</td><td><b>Ingest <code>transcript.jsonl</code> + poll <code>agy usage --json</code> every 5 min (active seats only)</b> for Meters and Spend (both Gemini and third-party 5h/weekly buckets). <b>Exclude from Quota Pacer and Auto-PM</b> for now.</td><td>Gives immediate token, time, and quota visibility without aggressive polling; Pacer/Auto-PM need 2+ weeks of calibrated burn history.</td></tr>
+    <tr><td>7. Automated PR reviews (<code>sm request-review</code>)</td><td><b>Ship as a separate opt-in ticket (<code>kind: "agy"</code> and paired); do not add to default fallback chains yet.</b></td><td>Lets you trial <code>agy</code> reviews on chosen lanes or repos without changing default review routing.</td></tr>
+    <tr><td>8. Follow-up ticket split</td><td><b>Merge bootstrap PR #2741, then execute four scoped follow-up tickets</b> (table below). Follow-ups 1, 2, and 3 touch non-overlapping files and can run in parallel.</td><td>Each ticket fits one agent without compaction and lands independently once PR #2741 merges.</td></tr>
+  </tbody>
+</table>
+
+<h3>The plan</h3>
+
+<table>
+  <thead>
+    <tr><th style="width:23%">Work item</th><th>What it does</th><th style="width:13%">Tier</th><th style="width:18%">Status / order</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><b>Bootstrap PR #2741</b> (<code>feat/agy-bootstrap</code>)</td><td><code>AgyLaunchConfig</code>, <code>~/.local/bin/agy</code> launchd fallback, interactive tmux runtime, per-session <code>--settings</code>, cached <code>agy models</code> with spinner stripping, <code>POST /hooks/agy</code> + subagent isolation + <code>fullyIdle</code>, <code>PostToolUse</code>, <code>HARNESS_COMMANDS</code>, <code>PEAK_NAMES</code>, <code>sm agy</code> / <code>sm spawn agy</code>, <code>sm what</code> 400, handoff defaults, Web Start/Settings/Board UI &amp; emerald <code>AGY</code> badges.</td><td>Top (fable / astra)</td><td><b>Open PR #2741</b> (review &amp; merge first)</td></tr>
+    <tr><td><b>Follow-up 1: Usage, meters, activity &amp; History</b></td><td><code>Provider::Agy</code> in <code>usage_identity</code> (<code>installation_id</code>), <code>usage_ledger</code> (<code>parse_agy_line</code>), <code>usage_burn</code> (<code>agy usage --json</code> 5m poll), <code>usage_meters</code>, <code>analytics_spend</code>, <code>activity_ledger</code> (<code>sm tail</code> &amp; Activity Time), History transcript search, handoff owner-message extraction, Web Meters &amp; Spend UI. (Appendices G–H, J)</td><td>Mid (opus / terra)</td><td>Starts after PR #2741</td></tr>
+    <tr><td><b>Follow-up 2: Runtime hardening, Android &amp; Watch</b></td><td>Transcript-verified brief confirmation, composer draft-text &amp; approval detection, <code>last_conversations.json</code> restore fallback, pane-fallback activity when hooks are absent, HTTP 400 effort validation, Android app (<code>CreateSessionSheet</code>, <code>WatchScreen</code>, <code>HandoffControls</code>, <code>SpendSection</code>), and <code>sm watch</code> <code>+</code> / handoff. (Appendices C–F, J)</td><td>Mid (opus / terra)</td><td>Starts after PR #2741</td></tr>
+    <tr><td><b>Follow-up 3: Opt-in <code>agy</code> PR reviews</b></td><td><code>kind: "agy"</code> and paired <code>provider: "agy"</code> in <code>review/mod.rs</code>, <code>review/policy.rs</code>, <code>http/review_runs.rs</code> (<code>agy -p --json-schema</code> + generated read-only worktree <code>PreToolUse</code> hook), Web &amp; Android review pickers. (Appendix I)</td><td>Mid (opus / terra)</td><td>Starts after PR #2741</td></tr>
+    <tr><td><b>Follow-up 4: Live acceptance &amp; <code>AGENTS.md</code> tier row</b></td><td>Run the full Appendix L live checklist on the primary host (restore, subagent isolation, memory guard, Web/Android terminals, usage/meters, review read-only guard); optionally add an <code>agy</code> column to <code>AGENTS.md</code>. (Appendix L)</td><td>Low (sonnet / luna)</td><td>Starts after Follow-ups 1–3</td></tr>
+  </tbody>
+</table>
+
+<h3>Risks and verified constraints</h3>
+<ul>
+  <li><b>Live probes already verified on <code>agy 1.5.25</code>.</b> Live inspection confirmed the exact <code>agy models</code> format (20 tab-separated slugs with <code>\r</code> spinner on stderr), the exact <code>agy usage --json</code> schema (four buckets across Gemini and Claude/GPT with <code>1970-01-01T00:00:00Z</code> epoch sentinels on untouched buckets), the single-process tree (embedded language server runs in-process; <code>run_command</code> spawns direct <code>zsh</code> children, so <code>"agy"</code> in <code>HARNESS_COMMANDS</code> suffices with no extra helper exemptions), and the live tmux composer layout (the <code>&gt;</code> box stays rendered while working above braille spinners, so spinner checks must always precede prompt checks).</li>
+  <li><b>Permission-modal capture still pending.</b> Live seats run with <code>--dangerously-skip-permissions</code>; Follow-up 2 captures a single non-skip approval prompt frame to lock <code>agy_pane_awaits_approval</code> before enabling permission-waiting detection.</li>
+  <li><b>Hook and transcript schema evolution.</b> <code>agy</code> releases frequently (1.5.25 today). All parsers treat unknown fields permissively and fail safely; <code>agy.command</code> is operator-configured in <code>config.yaml</code>, and fixture tests pin the verified <code>1.5.25</code> JSONL, models, usage, and hook shapes.</li>
+  <li><b><code>agy models</code> latency &amp; launchd <code>PATH</code>.</b> Running <code>agy models</code> boots a short-lived language server (~0.5–1s), and launchd omits <code>~/.local/bin</code> from <code>PATH</code>. PR #2741 caches model lists for 60 seconds, falls back to <code>agy.fallback_models</code>, and resolves <code>~/.local/bin/agy</code> automatically when <code>agy</code> is absent from <code>PATH</code>.</li>
+  <li><b>Third-party models inside <code>agy</code>.</b> Because <code>agy</code> can select both Gemini and Claude models under Antigravity’s quota (exposed as separate <code>gemini-*</code> and <code>3p-*</code> buckets in <code>agy usage --json</code>), accounting keys strictly on harness provider (<code>Provider::Agy</code>) + exact model slug, preventing double-counting against your standalone Claude Code account.</li>
+</ul>
+
+<h3>FAQ — what changed since the last revision</h3>
+<ul>
+  <li><b>Revision 2 (rebased on bootstrap PR #2741 + live <code>agy 1.5.25</code> probes):</b>
+    <ul>
+      <li>Separated what is already implemented in open bootstrap PR #2741 (<code>feat/agy-bootstrap</code>: runtime, hooks, CLI, <code>PEAK_NAMES</code> mountain-peak naming, memory guard, handoff defaults, Web Start/Settings/Board UI) from the four remaining follow-up tickets (usage/meters/activity/History, runtime hardening + Android + <code>sm watch</code>, opt-in PR reviews, and live acceptance).</li>
+      <li>Added Decision 4 confirming the 145-peak <code>PEAK_NAMES</code> naming pool (replacing elements) and documented the <code>~/.local/bin/agy</code> launchd <code>PATH</code> fallback and <code>\r</code>/ANSI spinner stripping in <code>agy models</code>.</li>
+      <li>Replaced pre-implementation placeholders in Appendices C, D, G, and L with live-verified outputs from <code>agy 1.5.25</code>: exact <code>agy models</code> output, exact <code>agy usage --json</code> schema (including <code>1970-01-01T00:00:00Z</code> epoch sentinel handling), verified single-process <code>ps</code> tree, and live tmux composer/working frames.</li>
+    </ul>
+  </li>
+</ul>
+
+<!-- memo-print-scope keys on this divider: everything after it is hidden when printing "memo only". -->
+<hr class="appendix-divider">
+<h2>Appendices</h2>
+
+<div class="toc">
+  <div><a href="#a">A. Conventions &amp; base commit</a></div>
+  <div><a href="#b">B. Provider sites &amp; persisted shapes</a></div>
+  <div><a href="#c">C. Launch, config, hooks &amp; memory guard</a></div>
+  <div><a href="#d">D. Input delivery &amp; composer readiness</a></div>
+  <div><a href="#e">E. Hook endpoint, activity &amp; subagent filter</a></div>
+  <div><a href="#f">F. Restore, retire, clear, rename, what, tail</a></div>
+  <div><a href="#g">G. Transcripts, usage ledger, meters &amp; activity</a></div>
+  <div><a href="#h">H. Handoff &amp; History search</a></div>
+  <div><a href="#i">I. Automated &amp; paired PR reviews</a></div>
+  <div><a href="#j">J. User interface (Web, Android, Watch, Board)</a></div>
+  <div><a href="#k">K. Requirement trace</a></div>
+  <div><a href="#l">L. Live probes &amp; end-to-end acceptance checklist</a></div>
+  <div><a href="#z">Z. FAQ</a></div>
+</div>
+
+<h3 id="a">A. Conventions &amp; base commit</h3>
+<p>Unless prefixed with <code>docs/</code>, <code>hooks/</code>, <code>scripts/</code>, <code>web/</code>, or <code>android-app/</code>, all Rust paths are relative to <code>crates/sm-server/src/</code>. Base line numbers refer to <code>origin/main</code> commit <code>08feae87</code> (“Stop doc review routing at the default branch (#2740)”), and bootstrap status reflects open PR #2741 (<code>feat/agy-bootstrap @ 387c2028</code>). All unit and integration tests run through <code>sm queue run --type tests --label &lt;label&gt; --cwd &lt;worktree&gt; -- scripts/test-rust-isolated.sh -p sm-server</code>; no test may read or write real files under <code>~/.gemini/</code>, <code>~/.claude/</code>, or <code>~/.local/share/claude-sessions/</code> (respect <code>test_isolation_root_from_environment()</code>).</p>
+
+<p><b>Terminology invariant</b> (<code>docs/product/lessons.md</code>): All new user-facing commands, HTTP responses, error text, and newly persisted completion metadata use <code>retire</code> / <code>retired</code>; accept <code>killed</code> only as a read-compatibility boundary. Non-blocking read APIs (<code>/sessions</code>, <code>/client/sessions</code>, <code>/sessions/{id}</code>, <code>/sessions/{id}/children</code>, <code>sm all</code>, <code>sm me</code>, <code>sm children</code>) must never perform live tmux probes, live transcript reads, or live <code>agy</code> subprocess calls synchronously.</p>
+
+<h3 id="b">B. Provider sites &amp; persisted shapes</h3>
+
+<p>Every provider-branching site on <code>main @ 08feae87</code>, its required behavior for <code>provider = "agy"</code>, and whether it is already in PR #2741 or scheduled in a follow-up ticket:</p>
+
+<table>
+  <thead>
+    <tr><th style="width:26%">Code site</th><th>Required behavior for <code>"agy"</code></th><th style="width:14%">Status</th><th style="width:8%">Ref</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>http.rs:16950</code> <code>ensure_core_runtime_provider_supported</code></td><td>Accept <code>"agy"</code> alongside <code>"claude" | "codex" | "codex-fork" | "opencode"</code>.</td><td><b>PR #2741</b></td><td>C.2</td></tr>
+    <tr><td><code>bin/sm.rs:4441</code> <code>launch_provider_for_alias</code> &amp; <code>Command</code></td><td>Top-level <code>sm agy</code> (<code>ProviderLaunchArgs</code>) and <code>"agy" | "antigravity" =&gt; "agy"</code>.</td><td><b>PR #2741</b></td><td>C.2</td></tr>
+    <tr><td><code>config.rs:29,1337</code> <code>AppConfig</code> / <code>AgyLaunchConfig</code></td><td><code>agy: AgyLaunchConfig</code> section parsed from <code>config.yaml</code>.</td><td><b>PR #2741</b></td><td>C.1</td></tr>
+    <tr><td><code>runtime.rs:1760</code> <code>launch_command</code></td><td>Build <code>agy</code> CLI invocation with <code>~/.local/bin/agy</code> fallback, <code>--settings</code>, <code>--model</code>, <code>--effort</code>, <code>--prompt-interactive</code>, and operator <code>args</code>.</td><td><b>PR #2741</b></td><td>C.3</td></tr>
+    <tr><td><code>runtime.rs:515</code> <code>session_models</code> &amp; <code>http.rs:3557</code> <code>client_session_models</code></td><td>Accept <code>"agy"</code>; cached <code>agy models</code> with <code>\r</code>/ANSI spinner stripping, launchd path fallback, and <code>fallback_models</code>.</td><td><b>PR #2741</b></td><td>C.6</td></tr>
+    <tr><td><code>runtime.rs:1890</code> <code>deliver_verified_initial_brief</code></td><td>Wait for <code>agy_composer_is_ready</code>, bracketed-paste brief, confirm delivery (pane-change ack in PR #2741; tighten to <code>transcript.jsonl</code> / <code>PreInvocation</code> ack in Follow-up 2).</td><td>PR #2741 + F2</td><td>D.1</td></tr>
+    <tr><td><code>runtime.rs:951</code> <code>send_urgent_input</code> &amp; <code>runtime.rs:1586</code> <code>session_input_ready</code></td><td>Urgent sends <code>Escape</code> only (no <code>Ctrl+B</code>, already active); readiness checks <code>agy_composer_is_ready</code> (add draft-text &amp; approval rejection in Follow-up 2).</td><td>PR #2741 + F2</td><td>D.2–D.3</td></tr>
+    <tr><td><code>http.rs:2015</code> hook routes &amp; <code>http.rs:14188</code> <code>provider_live_activity_state</code></td><td><code>POST /hooks/agy</code> and <code>provider_live_activity_state</code> with root/subagent filter and <code>fullyIdle</code> gating (add pane &amp; approval fallback in Follow-up 2).</td><td>PR #2741 + F2</td><td>E.1–E.3</td></tr>
+    <tr><td><code>http.rs:3283</code> <code>tool_use_hook</code></td><td>Accept normalized <code>agy</code> <code>PostToolUse</code> events from <code>agy_tool_use.sh</code> and filter root vs subagent <code>last_tool_*</code>.</td><td><b>PR #2741</b></td><td>E.1</td></tr>
+    <tr><td><code>http.rs:3154</code> <code>context_usage_hook</code></td><td>Accept <code>agy</code> statusLine payloads; guard <code>record_claude_statusline_burn</code> so <code>agy</code> never writes into Claude burn tables.</td><td><b>PR #2741</b></td><td>E.4</td></tr>
+    <tr><td><code>sessions.rs:15286</code> <code>generated_session_name</code></td><td>Assign <code>PEAK_NAMES</code> (145 world mountain peaks) as generated names for <code>"agy"</code> seats.</td><td><b>PR #2741</b></td><td>C.2</td></tr>
+    <tr><td><code>sessions.rs:18720</code> <code>provider_has_measured_context_gauge</code></td><td>Return <code>true</code> for <code>"agy"</code>.</td><td><b>PR #2741</b></td><td>E.4</td></tr>
+    <tr><td><code>sessions.rs:18094</code> <code>cached_display_name</code></td><td>Keep <code>friendly_name</code> precedence; <code>agy</code> has no slash <code>native_rename</code>.</td><td><b>PR #2741</b></td><td>F.4</td></tr>
+    <tr><td><code>sessions.rs:6605</code> restore, <code>runtime.rs:910</code>, <code>http/agent_history.rs</code>, <code>http/auto_retire.rs</code></td><td>Allow <code>"agy"</code>; launch with <code>--conversation &lt;provider_resume_id&gt;</code> (add <code>last_conversations.json</code> discovery fallback in Follow-up 2).</td><td>PR #2741 + F2</td><td>F.1</td></tr>
+    <tr><td><code>sessions.rs:6195</code> clear; <code>runtime.rs:1017</code> <code>clear_session</code></td><td>Set <code>agy_awaiting_clear_rebind</code>, send <code>Escape</code> + <code>/clear</code>, rebind new root <code>conversationId</code>, reset context latches.</td><td><b>PR #2741</b></td><td>F.3</td></tr>
+    <tr><td><code>sessions.rs:8481</code> retire path</td><td>Same tmux teardown &amp; <code>retired</code> provenance as Claude.</td><td><b>PR #2741</b></td><td>F.2</td></tr>
+    <tr><td><code>http.rs:11533</code> <code>create_btw_request</code></td><td>Return HTTP <code>400</code> <code>"provider agy does not support sm what"</code>.</td><td><b>PR #2741</b></td><td>F.5</td></tr>
+    <tr><td><code>agent_memory_guard.rs:58</code> <code>HARNESS_COMMANDS</code></td><td>Add <code>"agy"</code> to exempt <code>agy</code> and its in-process language server while guarding agent shell children.</td><td><b>PR #2741</b></td><td>C.5</td></tr>
+    <tr><td><code>usage_identity.rs:28</code>, <code>usage_ledger.rs:1090</code>, <code>usage_burn.rs</code>, <code>usage_meters.rs</code>, <code>usage_report.rs</code>, <code>quota_rates.rs</code>, <code>analytics_spend.rs</code></td><td>Add <code>Provider::Agy</code>, <code>installation_id</code> identity, <code>parse_agy_line</code>, <code>agy usage --json</code> burn poller, meters &amp; spend tab.</td><td>Follow-up 1</td><td>G.1–G.3</td></tr>
+    <tr><td><code>activity_ledger.rs:206</code></td><td>Add <code>Provider::Agy</code> transcript scanner &amp; tool-kind mapping for Activity Time and <code>sm tail</code>.</td><td>Follow-up 1</td><td>G.4</td></tr>
+    <tr><td><code>handoff/policy.rs:90,116</code>, <code>handoff/notes.rs:949</code>, <code>handoff/transcript_remote.py</code></td><td>Enable <code>"agy": true</code> (65/80/50, 1M window — in PR #2741); extract <code>USER_INPUT</code> owner messages stripping <code>&lt;USER_REQUEST&gt;</code> (Follow-up 1).</td><td>PR #2741 + F1</td><td>H.1–H.2</td></tr>
+    <tr><td><code>http/agent_history/transcript.rs:42</code> <code>search_lines</code></td><td>Parse <code>USER_INPUT</code> and <code>PLANNER_RESPONSE.content</code> lines for History transcript search.</td><td>Follow-up 1</td><td>H.3</td></tr>
+    <tr><td><code>review/mod.rs</code>, <code>review/policy.rs</code>, <code>http/review_runs.rs</code>, <code>http/review_paired.rs</code></td><td>Opt-in automated &amp; paired PR reviews: add <code>kind: "agy"</code> and paired <code>provider: "agy"</code>.</td><td>Follow-up 3</td><td>I</td></tr>
+    <tr><td><code>owner_settings.rs</code>, <code>board/launch.rs</code>, <code>http/board.rs</code>, <code>web/*.js</code></td><td>Web Start, Settings (Default + Agent Types + Handoff), Board Start, emerald <code>AGY</code> badges (PR #2741); Web Meters &amp; Spend UI (Follow-up 1); Web Review picker (Follow-up 3).</td><td>PR #2741 + F1/F3</td><td>J</td></tr>
+    <tr><td><code>android-app/**/*.kt</code>, <code>bin/watch/*.rs</code></td><td>Android Start/Watch/Badges/Handoff/Spend &amp; <code>sm watch</code> <code>+</code> / handoff (Follow-up 2); Android Review picker (Follow-up 3).</td><td>Follow-up 2/3</td><td>J</td></tr>
+  </tbody>
+</table>
+
+<h4>B.1 Persisted shapes</h4>
+
+<p><b>Session record</b> (<code>sessions.rs:17791</code>). Existing fields carry <code>agy</code> cleanly with one new optional transient boolean:</p>
+<pre>"provider": "agy",
+"provider_resume_id": "564f1c7b-3f41-4ea8-ae53-471bfadeed3b",   // root agy conversationId UUID
+"transcript_path": "/Users/rajesh/.gemini/antigravity-cli/brain/564f1c7b-.../.system_generated/logs/transcript.jsonl",
+"model": "gemini-4-neon-high",
+"reasoning_effort": "high",
+"tmux_session": "sm-rust-agy-9a4e12bc-...",
+"agy_awaiting_clear_rebind": false,                             // #[serde(default, skip_serializing_if = "is_false")]
+"agy_background_active": false                                  // #[serde(default, skip_serializing_if = "is_false")]</pre>
+<p><code>agy_awaiting_clear_rebind</code> distinguishes an intentional <code>sm clear</code> conversation transition from a concurrent subagent <code>SessionStart</code>. <code>agy_background_active</code> records <code>fullyIdle == false</code> on root <code>Stop</code> so <code>provider_live_activity_state</code> projects <code>"waiting"</code> without scraping tmux.</p>
+
+<p><b><code>seat_sessions</code> rows</b> (<code>seat_sessions.rs</code>): On initial root bind, on <code>/clear</code> rebind, and on every subagent <code>SessionStart</code>, call <code>SeatSessionStore::record(seat_id, "agy", conversation_id, Some(transcript_path))</code>. No schema change is required: <code>PRIMARY KEY (seat_id, provider_session_id)</code> naturally stores the root conversation plus every subagent conversation under the owning seat.</p>
+
+<p><b><code>config.yaml</code> block</b> (<code>config.rs</code> &amp; <code>config.yaml.example</code>):</p>
+<pre>agy:
+  # Command to spawn Antigravity CLI sessions (operator-owned, agents cannot override)
+  command: "agy"
+  # Extra CLI args passed to interactive agy sessions
+  args:
+    - "--dangerously-skip-permissions"
+  # Default model when --model is omitted (null uses agy's own default)
+  default_model: null
+  # Default effort when --effort is omitted (low | medium | high | xhigh | max)
+  default_effort: null
+  # Root containing brain/&lt;conversationId&gt;/.system_generated/logs/transcript.jsonl
+  app_data_dir: "~/.gemini/antigravity-cli"
+  # Path to installed sm agy hook scripts
+  hooks_dir: "~/.local/share/claude-sessions/agy-hooks"
+  # Model discovery cache TTL and fallback list if `agy models` fails
+  model_cache_ttl_seconds: 60
+  fallback_models: []
+  # Quota polling cadence (seconds) for `agy usage --json` when an agy seat was active recently
+  usage_poll_interval_seconds: 300</pre>
+
+<h3 id="c">C. Launch, configuration, hooks &amp; memory guard</h3>
+
+<h4>C.1 <code>AgyLaunchConfig</code> (<code>config.rs</code>)</h4>
+<p>Add <code>pub agy: AgyLaunchConfig</code> to <code>AppConfig</code> with defaults: <code>command = "agy"</code>, <code>args = vec!["--dangerously-skip-permissions".into()]</code>, <code>default_model = None</code>, <code>default_effort = None</code>, <code>app_data_dir = "~/.gemini/antigravity-cli"</code>, <code>hooks_dir = "~/.local/share/claude-sessions/agy-hooks"</code>, <code>model_cache_ttl_seconds = 60</code>, <code>fallback_models = vec![]</code>, <code>usage_poll_interval_seconds = 300</code>. When <code>test_isolation_root_from_environment()</code> is set, default <code>app_data_dir</code> and <code>hooks_dir</code> under the isolation root so tests never touch <code>~/.gemini</code>.</p>
+
+<h4>C.2 Entry points, CLI aliases &amp; seat naming</h4>
+<ul>
+  <li><code>bin/sm.rs</code> (PR #2741): Add <code>Command::Agy(ProviderLaunchArgs)</code> with <code>#[command(alias = "antigravity")]</code>. Update <code>launch_provider_for_alias</code>: <code>"agy" | "antigravity" =&gt; "agy"</code>.</li>
+  <li><code>sm spawn agy [--model M] [--effort E] [prompt]</code> forwards <code>provider: "agy"</code>, <code>model</code>, and <code>reasoning_effort</code> to <code>POST /sessions/spawn</code> (or <code>POST /sessions</code> when top-level).</li>
+  <li><b>Seat naming (PR #2741, <code>sessions.rs</code>):</b> Generated names for <code>provider == "agy"</code> draw from <code>PEAK_NAMES</code> (145 world mountain peaks across the Himalayas, Western Ghats, Alps, Andes, Japan, Africa, North America, and Oceania — e.g. <code>everest</code>, <code>annapurna</code>, <code>anamudi</code>, <code>matterhorn</code>, <code>ras-dashen</code>, <code>fuji</code>, <code>denali</code>, <code>fitz-roy</code>), matching <code>POEM_NAMES</code> for Claude and <code>STAR_NAMES</code> for Codex/Local.</li>
+  <li>Effort validation (Follow-up 2) on <code>POST /sessions</code> and <code>POST /sessions/spawn</code> when <code>provider == "agy"</code> and <code>reasoning_effort</code> is non-empty: allow only <code>"low" | "medium" | "high" | "xhigh" | "max"</code>; otherwise return HTTP <code>400</code> <code>"Invalid agy reasoning_effort '&lt;val&gt;': expected low, medium, high, xhigh, or max"</code>.</li>
+  <li><b>Binary resolution &amp; launchd <code>PATH</code> fallback (PR #2741, <code>runtime.rs</code>):</b> <code>resolve_agy_launch_command</code> resolves <code>config.agy.command</code> via <code>resolve_launch_command</code> and, when <code>command == "agy"</code> is absent from launchd’s minimal <code>PATH</code>, falls back automatically to <code>~/.local/bin/agy</code>. If still missing, fail with HTTP <code>400</code> without silently downgrading providers.</li>
+</ul>
+
+<h4>C.3 Launch command &amp; per-session <code>--settings</code> (<code>runtime.rs:1760</code>)</h4>
+<p>Before spawning tmux, <code>runtime.rs</code> writes (atomically via tmp+rename, mode <code>0600</code>) a shared settings file at <code>&lt;state_dir&gt;/agy-session-settings.json</code>:</p>
+<pre>{
+  "statusLine": {
+    "type": "command",
+    "command": "&lt;expanded hooks_dir&gt;/agy_context_monitor.sh",
+    "enabled": true
+  }
+}</pre>
+<p><code>launch_command</code> for <code>provider == "agy"</code> builds:</p>
+<pre>&lt;agy.command&gt; &lt;agy.args...&gt; --settings &lt;settings_file&gt; [--model &lt;model&gt;] [--effort &lt;effort&gt;] [--conversation &lt;resume_id&gt;] [--prompt-interactive &lt;prompt&gt; (only when prompt_mode == "argv" and unverified)]</pre>
+<p>Wrapped by <code>managed_session_command</code> (<code>runtime.rs:2978</code>), which exports <code>SESSION_MANAGER_ID</code>, <code>CLAUDE_SESSION_MANAGER_ID</code>, <code>SM_SESSION_CREDENTIAL</code>, and <code>PATH</code> (shim dir), and unsets <code>CLAUDECODE</code>. Also export <code>SM_AGY_APP_DATA_DIR=&lt;expanded agy.app_data_dir&gt;</code> when overridden in config so hook scripts locate transcripts consistently.</p>
+
+<p><b>Example:</b> <code>sm spawn agy --model gemini-4-neon-high --effort high "Fix #2741"</code> spawns tmux session <code>sm-rust-agy-9a4e12bc-...</code> executing <code>agy --dangerously-skip-permissions --settings ~/.local/share/claude-sessions/agy-session-settings.json --model gemini-4-neon-high --effort high</code>, then delivers <code>"Fix #2741"</code> via verified bracketed paste (Appendix D.1).</p>
+
+<p><b>Test:</b> Unit test in <code>runtime.rs</code> verifying <code>launch_command</code> argv ordering, shell escaping, presence of <code>--settings</code>, absence of <code>--sandbox</code> by default, and presence of <code>--conversation &lt;id&gt;</code> on restore.</p>
+
+<h4>C.4 Hook scripts &amp; installer (<code>hooks/</code> &amp; <code>scripts/install_agy_hooks.sh</code>)</h4>
+<p>Add three POSIX/bash hook scripts under <code>hooks/</code>, installed to <code>~/.local/share/claude-sessions/agy-hooks/</code> by <code>scripts/install_agy_hooks.sh</code> (also invoked by <code>scripts/restart-rust-server.sh</code> or documented alongside <code>scripts/install_notify_server_hook.sh</code>):</p>
+
+<ol>
+  <li><b><code>hooks/agy_notify_server.sh</code></b> (registered on <code>SessionStart</code>, <code>PreInvocation</code>, <code>Stop</code>):
+    <ul>
+      <li>Immediately reads stdin (<code>INPUT=$(cat)</code>). If <code>CLAUDE_SESSION_MANAGER_ID</code> is unset or empty, prints <code>{}</code> to stdout and exits <code>0</code> with zero network calls.</li>
+      <li>Stamps <code>sm_hook_emitted_at</code> (microsecond UTC, identical to <code>hooks/notify_server.sh</code>).</li>
+      <li>On <code>Stop</code>, if <code>SM_HOOK_BASE_URL</code> or <code>SM_HOOK_URL</code> is set (remote node) and <code>transcriptPath</code> exists, extracts the last <code>PLANNER_RESPONSE</code> with non-empty <code>content</code> into <code>sm_last_message</code>.</li>
+      <li>Injects <code>session_manager_id: $CLAUDE_SESSION_MANAGER_ID</code> and <code>sm_hook_emitted_at</code>, detaches background <code>curl -s --max-time 5 --connect-timeout 2 -X POST "${HOOK_BASE_URL%/}/hooks/agy"</code> (closing stdin/stdout/stderr so <code>agy</code> never waits on the curl!), and prints <code>{}</code> to stdout.</li>
+      <li><b>Exception — <code>SessionStart</code> handoff re-injection:</b> On <code>SessionStart</code>, performs a fast synchronous <code>curl --max-time 2</code> to <code>POST /hooks/agy</code>. If the server returns <code>{"inject_handoff_path": "/path/to/.sm/handoff.md"}</code> and the file exists, outputs:
+        <pre>{"injectSteps":[{"systemMessage":{"systemMessage":"&lt;file contents&gt;"}}]}</pre>
+        Otherwise outputs <code>{}</code>. Always exits <code>0</code> so a down server never blocks <code>agy</code>.</li>
+    </ul>
+  </li>
+  <li><b><code>hooks/agy_tool_use.sh</code></b> (registered on <code>PostToolUse</code>, <code>matcher: "*"</code>):
+    <ul>
+      <li>If <code>CLAUDE_SESSION_MANAGER_ID</code> is unset, prints <code>{}</code> and exits <code>0</code>.</li>
+      <li>Normalizes <code>agy</code>’s camelCase <code>PostToolUse</code> JSON into the <code>/hooks/tool-use</code> contract: maps <code>conversationId</code> → <code>claude_session_id</code> / <code>provider_conversation_id</code>, <code>toolCall.name</code> → <code>tool_name</code>, <code>toolCall.args</code> → <code>tool_input</code>, <code>toolCall.id</code> → <code>tool_use_id</code>, <code>error</code> → <code>tool_error</code>, <code>hookEventName: "PostToolUse"</code>, <code>provider: "agy"</code>, <code>session_manager_id: $CLAUDE_SESSION_MANAGER_ID</code>.</li>
+      <li>Detaches background <code>curl --max-time 1 --connect-timeout 0.5</code> to <code>POST /hooks/tool-use</code> (fallback append to <code>tool_usage_fallback.jsonl</code>), prints <code>{}</code> to stdout, exits <code>0</code>.</li>
+    </ul>
+  </li>
+  <li><b><code>hooks/agy_context_monitor.sh</code></b> (invoked via per-session <code>--settings</code> <code>statusLine</code>):
+    <ul>
+      <li>Reads stdin JSON; if <code>CLAUDE_SESSION_MANAGER_ID</code> is set and <code>SM_STATUSLINE_ACTIVE</code> is unset and <code>.context_window.used_percentage != null</code>, detaches <code>curl --max-time 2</code> to <code>POST /hooks/context-usage</code> with <code>{session_id, provider: "agy", used_percentage, total_input_tokens, context_window_tokens, model_id, sm_hook_emitted_at}</code>.</li>
+      <li>Renders the status line: inspects <code>~/.gemini/antigravity-cli/settings.json</code> for a user-configured <code>statusLine.command</code> (if present and not pointing to itself); delegates with <code>SM_STATUSLINE_ACTIVE=1</code>, else prints <code>&lt;model.display_name // model.id&gt; · &lt;used_percentage&gt;% ctx</code>.</li>
+    </ul>
+  </li>
+</ol>
+
+<p><b><code>scripts/install_agy_hooks.sh</code> merge contract:</b> Atomically merges a single top-level key <code>"session-manager"</code> into <code>~/.gemini/config/hooks.json</code> (creating the file if absent, preserving all other top-level keys untouched, mode <code>0600</code>):</p>
+<pre>{
+  "session-manager": {
+    "enabled": true,
+    "SessionStart": [{ "type": "command", "command": "/Users/rajesh/.local/share/claude-sessions/agy-hooks/agy_notify_server.sh", "timeout": 5 }],
+    "PreInvocation": [{ "type": "command", "command": "/Users/rajesh/.local/share/claude-sessions/agy-hooks/agy_notify_server.sh", "timeout": 5 }],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [{ "type": "command", "command": "/Users/rajesh/.local/share/claude-sessions/agy-hooks/agy_tool_use.sh", "timeout": 5 }]
+      }
+    ],
+    "Stop": [{ "type": "command", "command": "/Users/rajesh/.local/share/claude-sessions/agy-hooks/agy_notify_server.sh", "timeout": 5 }]
+  }
+}</pre>
+<p><b>Test:</b> Installer test verifies idempotent merge preserves pre-existing hooks in <code>hooks.json</code>, and hook script tests verify: (a) empty <code>CLAUDE_SESSION_MANAGER_ID</code> prints <code>{}</code> with zero HTTP calls; (b) <code>PostToolUse</code> emits <code>{}</code> and posts normalized payload; (c) <code>SessionStart</code> emits valid <code>injectSteps</code> when <code>inject_handoff_path</code> is returned.</p>
+
+<h4>C.5 <code>agent_memory_guard.rs</code> (PR #2741)</h4>
+<p>Update <code>HARNESS_COMMANDS</code> at <code>agent_memory_guard.rs:58</code>:</p>
+<pre>const HARNESS_COMMANDS: [&amp;str; 5] = ["claude", "codex", "codex-fork", "opencode", "agy"];</pre>
+<p><b>Verified live process tree (<code>agy 1.5.25</code>):</b> Inspecting <code>ps -eo pid,ppid,comm,args</code> on a live managed <code>agy</code> tmux pane confirms <code>agy</code> runs its language server in-process under a single PID (<code>/Users/rajesh/.local/bin/agy --dangerously-skip-permissions --settings ...</code>), and shell tool calls spawn direct <code>zsh -c ...</code> child processes under that PID. Adding <code>"agy"</code> to <code>HARNESS_COMMANDS</code> therefore exempts the harness while guarding every agent-spawned shell subtree (<code>zsh → cargo</code>, <code>python3</code>, etc.), with no extra <code>HELPER_COMMANDS</code> needed for standard sessions.</p>
+<p><b>Test:</b> Unit test in <code>agent_memory_guard/tests.rs</code> with a mock process tree <code>tmux → agy → zsh → cargo (2 GB)</code> asserting <code>agy</code> is exempt and <code>zsh → cargo</code> is selected as the sole <code>CommandRoot</code>.</p>
+
+<h4>C.6 Live model discovery (PR #2741, <code>runtime.rs:515</code>)</h4>
+<p><b>Verified live <code>agy models</code> output (<code>agy 1.5.25</code>):</b> Stderr emits <code>Fetching available models...</code> (with carriage-return braille spinner frames <code>\r⠋ Fetching available models...</code> when attached to a TTY); stdout emits tab-separated <code>&lt;slug&gt;\t&lt;Display Name&gt;</code> lines (20 selectable slugs as of 1.5.25):</p>
+<pre>gemini-4-neon-high	Gemini 4 Neon (High)
+gemini-4-neon-xhigh	Gemini 4 Neon (XHigh)
+gemini-4-neon-medium	Gemini 4 Neon (Medium)
+gemini-4-neon-low	Gemini 4 Neon (Low)
+gemini-4-carbon-medium	Gemini 4 Carbon (Medium)
+gemini-4-carbon-high	Gemini 4 Carbon (High)
+gemini-4-carbon-low	Gemini 4 Carbon (Low)
+gemini-4-hydrogen-high	Gemini 4 Hydrogen (High)
+gemini-4-hydrogen-xhigh	Gemini 4 Hydrogen (XHigh)
+gemini-4-hydrogen-medium	Gemini 4 Hydrogen (Medium)
+gemini-4-hydrogen-low	Gemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon	Orchestrator (Neon)
+gemini-pro-orchestrator	Orchestrator (Carbon)
+gemini-pro-orchestrator-argon	Orchestrator (Argon)
+claude-opus-5-5-low	Claude Opus 5.5 (Low)
+claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+claude-opus-5-5-high	Claude Opus 5.5 (High)
+claude-sonnet-5-5-low	Claude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium	Claude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high	Claude Sonnet 5.5 (High)</pre>
+<p>In <code>agy_session_models</code> for <code>provider == "agy"</code>:</p>
+<ol>
+  <li>Resolve the binary via <code>resolve_agy_launch_command</code> (falling back to <code>~/.local/bin/agy</code> under launchd).</li>
+  <li>Check an in-memory <code>Mutex&lt;HashMap&lt;String, (Instant, Vec&lt;String&gt;)&gt;&gt;</code> cache keyed by executable path with TTL <code>config.agy.model_cache_ttl_seconds</code> (default 60s).</li>
+  <li>On cache miss, run <code>&lt;executable&gt; models</code> with timeout <code>CODEX_MODEL_DISCOVERY_TIMEOUT</code>. Parse stdout with <code>parse_agy_models_output</code>: split each line on the last <code>\r</code>, strip ANSI CSI escapes, skip empty and <code>Fetching available models</code> lines, take the first whitespace-delimited token matching <code>[A-Za-z0-9._/-]{3,}</code> (with at least one ASCII letter), and deduplicate preserving order.</li>
+  <li>If <code>agy models</code> exits non-zero, times out, or returns empty and <code>config.agy.fallback_models</code> is non-empty, return <code>fallback_models</code>; otherwise return <code>Err(DiscoveryUnavailable(...))</code>.</li>
+</ol>
+<p><b>Test:</b> Unit test <code>parse_agy_models_strips_spinner_and_keeps_slugs</code> (already in PR #2741) verifies <code>\r</code> spinner stripping and deduplication; Follow-up 2 adds stub-command cache hit and timeout-fallback tests.</p>
+
+<h3 id="d">D. Input delivery &amp; composer readiness</h3>
+
+<h4>D.1 Verified initial brief (<code>runtime.rs:1890</code>)</h4>
+<p>When <code>sm spawn agy "&lt;brief&gt;"</code> (or Board Start) launches a new seat with an initial brief:</p>
+<ol>
+  <li>Refuse if any tmux client is already attached (same guard as Claude; implemented in PR #2741).</li>
+  <li>Run <code>wait_for_initial_brief_readiness</code> for <code>"agy"</code>: poll up to <code>30s</code> for <code>agy_composer_is_ready</code> (implemented in PR #2741).</li>
+  <li>Capture pre-submission state: current tmux pane (PR #2741) and, in Follow-up 2, <code>session.provider_resume_id</code> plus byte length of <code>transcript_path</code> if present.</li>
+  <li>Deliver the brief as a single bracketed paste: <code>\x1b[200~</code> + chunked <code>send-keys -H</code> + <code>\x1b[201~</code>, sleep <code>compute_settle_delay</code>, send <code>-H 0d</code> (CR) (implemented in PR #2741).</li>
+  <li>Poll up to <code>30s</code> (<code>initial_brief_ack_timeout</code>) for confirmation: PR #2741 checks pane change; Follow-up 2 tightens confirmation to require (a) <code>transcript.jsonl</code> (via <code>SessionStart</code> or <code>cache/last_conversations.json</code>) containing a <code>USER_INPUT</code> line matching the normalized brief prefix, OR (b) <code>PreInvocation</code> arriving after submission with matching <code>lastUserInput</code> prefix.</li>
+  <li><b>Never retry after submission.</b> If confirmation times out, return <code>SpawnAcceptanceUnknown</code> (same invariant as Claude and Codex-fork).</li>
+</ol>
+
+<h4>D.2 <code>sm send</code> delivery modes</h4>
+<ul>
+  <li><b><code>sequential</code>:</b> Enqueued in <code>message_queue</code>; drained on immediate send if idle + <code>session_input_ready("agy")</code>, and retried by the background drain loop (<code>main.rs:604</code>) once <code>Stop(fullyIdle=true)</code> marks the seat idle and <code>agy_composer_is_ready</code> returns true.</li>
+  <li><b><code>important</code>:</b> Enqueued and drained immediately without waiting for idle (same as Claude/Codex).</li>
+  <li><b><code>urgent</code>:</b> <code>send_urgent_input_while_locked</code> acquires <code>SESSION_INPUT_LOCKS</code>, sends <code>Escape</code> (<b>never</b> <code>Ctrl+B</code>, because <code>background_claude_task</code> is true only when <code>provider == "claude"</code>), waits up to <code>300ms</code>, then calls <code>send_text_then_enter</code>. Canceling a running <code>agy</code> turn causes <code>agy</code> to emit <code>Stop(terminationReason: "USER_CANCELED")</code>; the server’s timestamp ordering (<code>sm_hook_emitted_at</code>) ensures the cancel <code>Stop</code> never supersedes the new turn’s <code>PreInvocation</code>.</li>
+</ul>
+
+<h4>D.3 Verified live tmux pane frames, <code>agy_composer_is_ready</code> &amp; approval detection</h4>
+<p><b>Verified live <code>agy 1.5.25</code> tmux frame (captured via <code>tmux capture-pane -p -e</code>):</b></p>
+<pre>// Active turn (notice the composer box stays rendered below the spinner):
+⣷  2/5 steps · Running command...
+  ⎿  ✓ Read repo AGENTS.md and draft proposal
+     ● Inspect PR #2741 and run live probes
+────────────────────────────────────────────────────────────────────────────
+&gt;
+────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 6.905078887939453% ctx
+
+// ANSI structure of the composer chrome (bottom 4 lines):
+\x1b[90m──────...──────\x1b[39m          # SGR 90 horizontal rule (U+2500)
+\x1b[94m&gt;\x1b[39m                        # SGR 94 bright-blue prompt glyph
+\x1b[90m──────...──────\x1b[39m          # SGR 90 closing horizontal rule
+\x1b[39mGemini 4 Neon (High) · 6.9% ctx  # per-session statusLine output</pre>
+<p><b>Critical finding from live capture:</b> <code>agy</code> keeps the bordered <code>&gt;</code> composer visible even while actively working (with a braille spinner <code>U+2801..=U+28FF</code> and text such as <code>Working...</code> or <code>Running command...</code> immediately above the top rule). Therefore, in <code>runtime.rs:1586</code> <code>session_input_ready("agy")</code> → <code>agy_composer_is_ready</code>:</p>
+<ul>
+  <li>Inspect the bottom 12–20 non-blank lines of <code>capture-pane -p</code>.</li>
+  <li><b>Reject active/busy frames first</b> (already in PR #2741): return <code>false</code> if any tail line contains a braille spinner (<code>U+2801..=U+28FF</code>), <code>esc to cancel</code>, <code>esc to interrupt</code>, or <code>fetching available models</code>.</li>
+  <li><b>Reject draft text &amp; approval modals (Follow-up 2):</b> locate the composer line between the bottom pair of <code>─</code> rules; return <code>false</code> if non-whitespace, non-dim text appears after <code>&gt;</code> (user-typed draft) or if <code>agy_pane_awaits_approval</code> matches the captured non-skip permission modal.</li>
+  <li>Require two identical consecutive frames separated by <code>50ms</code> before returning <code>true</code> (already in PR #2741). Pin captured idle, working, draft-text, and permission frames as unit test fixtures in <code>runtime.rs</code>.</li>
+</ul>
+
+<h3 id="e">E. Hook endpoint (<code>POST /hooks/agy</code>), activity &amp; subagent filter</h3>
+
+<h4>E.1 Endpoint contract &amp; event mapping</h4>
+<p>Register <code>.route("/hooks/agy", post(agy_hook))</code> in <code>http.rs:2015</code> with the same <code>X-SM-Hook-Secret</code> authentication guard as <code>/hooks/claude</code>. Payload fields match <code>agy</code>’s protojson camelCase hook contract plus <code>session_manager_id</code> and <code>sm_hook_emitted_at</code> added by <code>agy_notify_server.sh</code>:</p>
+
+<table>
+  <thead>
+    <tr><th style="width:16%"><code>hookEventName</code></th><th style="width:26%">Key stdin fields used</th><th>Server action on root conversation</th><th>Server action on subagent conversation</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>SessionStart</code></td><td><code>conversationId</code>, <code>transcriptPath</code>, <code>modelName</code>, <code>parentConversationId?</code></td><td>Bind <code>provider_resume_id</code> &amp; <code>transcript_path</code>; clear <code>agy_awaiting_clear_rebind</code>; record in <code>seat_sessions</code>; return <code>inject_handoff_path</code> if handoff pending.</td><td>Record in <code>seat_sessions</code>; append/update running entry in <code>session.subagents</code>; return <code>{}</code>. Never mutate root fields.</td></tr>
+    <tr><td><code>PreInvocation</code></td><td><code>conversationId</code>, <code>invocationNum</code>, <code>lastUserInput</code>, <code>modelName</code>, <code>sm_hook_emitted_at</code></td><td>If not older than <code>activity_hook_emitted_at</code>: set <code>status="running"</code>, <code>agy_background_active=false</code>, update <code>activity_hook_at</code>, <code>activity_turn_start_hook_at</code>, <code>activity_hook_emitted_at</code>; clear <code>agent_task_completed_at</code>; record owner prompt in <code>owner_events</code> on <code>invocationNum == 1</code> if user-typed.</td><td>No-op on root state (touch subagent heartbeat only).</td></tr>
+    <tr><td><code>PostToolUse</code> (via <code>/hooks/tool-use</code>)</td><td><code>conversationId</code>, <code>toolCall.{id,name,args}</code>, <code>stepIdx</code>, <code>error?</code></td><td>Log row to <code>tool_usage.db</code>; update <code>last_tool_name</code>, <code>last_tool_call</code>, <code>activity_hook_at</code>.</td><td>Log row to <code>tool_usage.db</code> with <code>agent_id = conversationId</code>; do not overwrite root <code>last_tool_*</code>.</td></tr>
+    <tr><td><code>Stop</code></td><td><code>conversationId</code>, <code>transcriptPath</code>, <code>terminationReason</code>, <code>fullyIdle</code>, <code>continuationActive</code>, <code>sm_hook_emitted_at</code>, <code>sm_last_message?</code></td><td>Always update <code>transcript_path</code>, extract last <code>PLANNER_RESPONSE.content</code> into <code>turn_messages</code> &amp; <code>last_action_summary</code>, record <code>seat_sessions</code>. If <code>emitted_at</code> not superseded: increment <code>turns_completed</code>, set <code>agy_background_active = !fullyIdle</code>, set <code>status = "idle"</code>, clear <code>agent_status_text</code>, kick handoff if <code>fullyIdle == true</code>.</td><td>Mark matching <code>session.subagents</code> entry stopped/completed; record <code>seat_sessions</code>. Never touch root <code>status</code>, <code>turns_completed</code>, or <code>turn_messages</code>.</td></tr>
+  </tbody>
+</table>
+
+<h4>E.2 Root vs subagent disambiguation algorithm</h4>
+<p>Given an incoming hook with <code>conv_id = payload.conversationId</code> on session <code>s</code>:</p>
+<ol>
+  <li>If <code>payload.parentConversationId</code> is present and non-empty → <b>Subagent</b>.</li>
+  <li>Else if <code>s.provider_resume_id.is_none()</code> or <code>s.agy_awaiting_clear_rebind</code> → <b>Root</b> (bind <code>s.provider_resume_id = Some(conv_id)</code>, set <code>s.agy_awaiting_clear_rebind = false</code>).</li>
+  <li>Else if <code>s.provider_resume_id.as_deref() == Some(conv_id)</code> → <b>Root</b>.</li>
+  <li>Else (<code>conv_id</code> differs from stored root ID):
+    <ul>
+      <li>If <code>hookEventName != "SessionStart"</code> → <b>Subagent</b> (or stale thread; never rebinds root).</li>
+      <li>If <code>hookEventName == "SessionStart"</code>: check if <code>s.status == "running"</code> OR (on primary node, first line of <code>transcriptPath</code> parses with <code>"source": "SYSTEM"</code>). If true → <b>Subagent</b>.</li>
+      <li>Otherwise (seat was idle and step 0 is not <code>SYSTEM</code>): the operator ran interactive <code>/clear</code> or <code>/new</code> in the TUI → <b>Root rebind</b> (update <code>provider_resume_id</code>, <code>transcript_path</code>, append <code>seat_sessions</code>, and invoke <code>context_reset</code> to clear context-monitor latches).</li>
+    </ul>
+  </li>
+</ol>
+<p><b>Example:</b> Seat <code>9a4e12bc</code> starts with root <code>conv_A</code>. Mid-turn (<code>status == "running"</code>), <code>agy</code> invokes a research subagent <code>conv_B</code>. <code>SessionStart(conv_B)</code> hits branch 4a → classified as subagent, added to <code>seat_sessions</code> and <code>subagents[]</code>. When <code>Stop(conv_B, fullyIdle=true)</code> arrives 20s later, branch 3 fails and branch 4 returns Subagent → closes <code>conv_B</code> in <code>subagents[]</code> while root <code>9a4e12bc</code> remains <code>working</code>.</p>
+<p><b>Test:</b> Integration tests in <code>http.rs</code> covering: (a) initial root bind; (b) subagent <code>SessionStart</code> + <code>Stop</code> during active root turn leaves root <code>working</code> and <code>provider_resume_id</code> unchanged while populating <code>seat_sessions</code>; (c) root <code>Stop(fullyIdle=false)</code> projects <code>"waiting"</code> then <code>Stop(fullyIdle=true)</code> projects <code>"idle"</code>; (d) interactive <code>/clear</code> while idle rebinds root and resets context latches; (e) out-of-order <code>Stop</code> with older <code>sm_hook_emitted_at</code> does not clobber newer <code>PreInvocation</code>.</p>
+
+<h4>E.3 Live activity projection (<code>http.rs:14188</code>)</h4>
+<p>In <code>provider_live_activity_state</code>, add <code>"agy" =&gt; agy_live_activity_state(state, session)</code>:</p>
+<ol>
+  <li>If terminal (<code>completion_status</code> is <code>retired</code> / <code>killed</code>) or <code>status == "stopped"</code> → <code>Some("stopped")</code>.</li>
+  <li>On primary node, if <code>agy_pane_awaits_approval</code> is true → <code>Some("waiting_permission")</code>.</li>
+  <li>Evaluate hook gate (same freshness thresholds as Claude: <code>180s</code> primary, <code>900s</code> remote):
+    <ul>
+      <li><code>status == "running"</code> with fresh <code>activity_hook_at</code> → <code>Some("working")</code>.</li>
+      <li><code>status == "idle"</code> with fresh <code>activity_hook_at</code> and <code>activity_turn_start_hook_at.is_some()</code>: if <code>session.agy_background_active</code> or any <code>session.subagents</code> entry is running → <code>Some("waiting")</code>, else <code>Some("idle")</code>.</li>
+    </ul>
+  </li>
+  <li>If hook gate is stale/untracked (e.g. hooks not yet installed), fall back to <code>agy_live_activity_from_pane</code> (spinner/working check on bottom 25 non-blank lines; never scrape panes on <code>/sessions</code> list endpoints — serve cached state per <code>lessons.md</code>).</li>
+</ol>
+
+<h4>E.4 Context usage &amp; <code>statusLine</code> (<code>http.rs:3154</code>)</h4>
+<p><code>context_usage_hook</code> already updates <code>context_used_percentage</code>, <code>tokens_used</code>, <code>context_total_input_tokens</code>, <code>context_sampled_at</code>, and triggers handoff evaluation. Guard <code>record_claude_statusline_burn</code> so it runs only when <code>session.provider == "claude"</code> (avoiding writing null or <code>agy</code> samples into Claude’s burn tables). Set <code>provider_has_measured_context_gauge("agy") = true</code> in <code>sessions.rs:18720</code>.</p>
+
+<h3 id="f">F. Restore, retire, clear, rename, <code>sm what</code>, attach &amp; <code>sm tail</code></h3>
+
+<h4>F.1 Restore (<code>sessions.rs:6605</code>, <code>runtime.rs:910</code>)</h4>
+<ul>
+  <li>Add <code>"agy"</code> to <code>RESTORABLE_PROVIDERS</code> (<code>http/auto_retire.rs:16</code>), <code>http/agent_history.rs::unrestorable_reason</code>, and <code>restore_core_session_with_runtime</code>.</li>
+  <li>Resume ID resolution: use stored <code>record.provider_resume_id</code>. If absent (e.g. retired before <code>SessionStart</code> arrived), run <code>discover_agy_conversation_id</code> reading <code>&lt;agy.app_data_dir&gt;/cache/last_conversations.json</code> keyed by canonical <code>working_dir</code> (never scanning <code>~</code> recursively!), excluding IDs claimed by other sessions.</li>
+  <li><code>runtime.restore_session</code> launches <code>agy &lt;agy.args...&gt; --settings &lt;settings_file&gt; --conversation &lt;resume_id&gt; [--model &lt;model&gt;] [--effort &lt;effort&gt;]</code>. Only explicit <code>sm restore</code> clears terminal markers and <code>agent_task_completed_at</code>.</li>
+  <li><b>Test:</b> Restore unit &amp; HTTP tests verifying <code>--conversation &lt;id&gt;</code> propagation, preservation of <code>model</code> and <code>reasoning_effort</code>, refusal when <code>provider_resume_id</code> cannot be discovered, and clearing of <code>retired</code> marker.</li>
+</ul>
+
+<h4>F.2 Retire (<code>sessions.rs:8481</code>)</h4>
+<p>Identical to Claude: persist <code>retirement_intent</code>, run <code>runtime.kill_session(&amp;tmux_session)</code>, mark <code>status = "stopped"</code>, <code>completion_status = "retired"</code>, <code>terminal_provenance = ExplicitRetire</code>, preserve <code>provider_resume_id</code>, <code>model</code>, <code>reasoning_effort</code>, and <code>transcript_path</code> for future <code>sm restore</code>.</p>
+
+<h4>F.3 Clear (<code>sessions.rs:6195</code>, <code>runtime.rs:1017</code>)</h4>
+<p><code>clear_core_session_with_runtime</code> sets <code>agy_awaiting_clear_rebind = true</code> before calling <code>runtime.clear_session</code>. <code>runtime.clear_session</code> for <code>"agy"</code> sends <code>Escape</code>, waits up to <code>3s</code> for <code>agy_composer_is_ready</code>, sends <code>/clear</code> + <code>Enter</code>, waits up to <code>10s</code> for either a new <code>provider_resume_id</code> via <code>SessionStart</code> or composer ready, resets context-monitor latches and <code>agy_background_active</code>, clears <code>agy_awaiting_clear_rebind</code>, and delivers any optional follow-up prompt.</p>
+
+<h4>F.4 Rename &amp; display name</h4>
+<p><code>sm name</code> updates <code>friendly_name</code> in SM as usual. Skip enqueuing slash-command <code>native_rename</code> items for <code>provider == "agy"</code> (never type <code>/rename</code> into <code>agy</code>’s composer). In <code>sessions.rs:18094</code> <code>cached_display_name</code>, <code>friendly_name</code> / generated name applies as normal.</p>
+
+<h4>F.5 <code>sm what</code> (<code>http.rs:11533</code>)</h4>
+<p>In <code>POST /sessions/{id}/what</code> (same early check as <code>opencode</code>), if target <code>provider == "agy"</code> return HTTP <code>400</code> with detail <code>"provider agy does not support sm what"</code>. (Self-target <code>sm what</code> continues to answer locally per <code>#2696</code>.)</p>
+
+<h4>F.6 Attach &amp; <code>sm tail</code></h4>
+<ul>
+  <li><code>sm attach</code>, Web xterm.js, and Android terminal work unchanged over tmux.</li>
+  <li><code>sm tail &lt;id&gt; --raw</code> uses <code>capture_pane_tail</code> unchanged.</li>
+  <li><code>sm tail &lt;id&gt;</code> reads <code>activity.db</code> (populated by Appendix G.4’s <code>activity_ledger</code> scanner) when <code>config.usage.enabled</code> is true, falling back to <code>tool_usage.db</code> (populated by <code>PostToolUse</code>) when usage scanning is disabled.</li>
+</ul>
+
+<h3 id="g">G. Transcripts, usage ledger, quota meters &amp; activity ledger</h3>
+
+<h4>G.1 Verified <code>transcript.jsonl</code> schema (<code>agy 1.5.25</code>)</h4>
+<p>Verified directly from live <code>agy 1.5.25</code> session logs at <code>&lt;app_data_dir&gt;/brain/&lt;conversationId&gt;/.system_generated/logs/transcript.jsonl</code>:</p>
+<pre>// Root user turn (step 0):
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-06T19:18:12Z","content":"&lt;USER_REQUEST&gt;\n...\n&lt;/USER_REQUEST&gt;..."}
+
+// Subagent initial prompt (step 0):
+{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-06T19:19:32Z","content":"The following is a &lt;SYSTEM_MESSAGE&gt; ... sender=&lt;root_id&gt; ..."}
+
+// Model step with tool calls:
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-06T19:18:12Z","model":"gemini-4-neon-high","input_tokens":14680,"cache_read_tokens":0,"output_tokens":993,"thinking":"...","tool_calls":[{"name":"read_file","args":{"Path":"\"/...\""}}]}
+
+// Final assistant text turn (no tool_calls):
+{"step_index":42,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-06T19:20:07Z","model":"gemini-4-neon-high","input_tokens":2242,"cache_read_tokens":92668,"output_tokens":263,"thinking":"...","content":"I'm surveying ..."}</pre>
+<p><b>Important observation:</b> Each <code>PLANNER_RESPONSE</code> records <i>incremental per-step</i> token counts (not cumulative totals) and a strictly unique <code>step_index</code> per conversation.</p>
+
+<h4>G.2 Usage identity &amp; usage ledger (<code>usage_identity.rs</code>, <code>usage_ledger.rs</code>)</h4>
+<ul>
+  <li>Add <code>Provider::Agy</code> (<code>as_str() == "agy"</code>) to <code>usage_identity.rs:28</code>.</li>
+  <li><code>read_agy_identity</code>: verified live on <code>agy 1.5.25</code> that <code>agy usage --json</code> carries no account email and <code>&lt;app_data_dir&gt;/installation_id</code> holds a durable 36-byte UUID. Read and trim <code>&lt;app_data_dir&gt;/installation_id</code> to produce <code>account_key = "agy:&lt;uuid&gt;"</code> (fallback <code>"agy:default"</code>).</li>
+  <li>In <code>usage_ledger.rs:1090</code> <code>scan_artifact</code>, add branch <code>"agy" =&gt; parse_agy_line(&amp;line, &amp;artifact.path, &amp;artifact.provider_session_id)</code>:
+    <ul>
+      <li>Ignore lines where <code>type != "PLANNER_RESPONSE"</code> or <code>status != "DONE"</code>.</li>
+      <li>Require at least one of <code>input_tokens</code>, <code>output_tokens</code>, <code>cache_read_tokens</code> to be present and non-null.</li>
+      <li>Deduplication key: <code>format!("agy:{conversation_id}:{step_index}")</code> (exact, immune to partial re-scans).</li>
+      <li>Map <code>model</code> verbatim (e.g. <code>"gemini-4-neon-high"</code> or <code>"claude-sonnet-5-5-medium"</code>), <code>input_tokens</code>, <code>output_tokens</code>, <code>cache_read_input_tokens = cache_read_tokens</code>, <code>cache_creation_5m = 0</code>, <code>cache_creation_1h = 0</code>, <code>timestamp = created_at</code>, <code>is_sidechain = (conversation_id != seat_root_id)</code>.</li>
+      <li>Attribute strictly to <code>Provider::Agy</code> account so third-party models run inside <code>agy</code> never collide with Claude Code accounting.</li>
+    </ul>
+  </li>
+  <li><b>Test:</b> Fixture test in <code>usage_ledger.rs</code> feeding a multi-step <code>agy</code> JSONL transcript + subagent transcript, asserting exact token totals, idempotent rescan deduplication, and zero leakage into <code>claude</code> accounts even when <code>model</code> starts with <code>"claude-"</code>.</li>
+</ul>
+
+<h4>G.3 Verified <code>agy usage --json</code> schema, burn polling &amp; Spend (<code>usage_burn.rs</code>, <code>usage_meters.rs</code>, <code>quota_rates.rs</code>, <code>analytics_spend.rs</code>)</h4>
+<p><b>Verified live <code>agy usage --json</code> output (<code>agy 1.5.25</code>):</b></p>
+<pre>{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 0.9673093557357788,
+              "reset_time": "2026-12-13T19:18:12Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 0.885122537612915,
+              "reset_time": "2026-12-07T00:18:12Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly Limit Remaining",
+              "window": "weekly",
+              "remaining_fraction": 1,
+              "reset_time": "1970-01-01T00:00:00Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "Five Hour Limit Remaining",
+              "window": "5h",
+              "remaining_fraction": 1,
+              "reset_time": "1970-01-01T00:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}</pre>
+<ul>
+  <li>In <code>IdentityPoller::poll_once</code>, resolve <code>agy</code> via <code>resolve_agy_launch_command</code> (handling launchd’s <code>PATH</code>) and run <code>&lt;executable&gt; usage --json</code> with a <code>10s</code> timeout <b>at most once every <code>agy.usage_poll_interval_seconds</code> (default 300s) and only when an <code>agy</code> seat was active within the past 3600s</b> (or once on explicit refresh). Never invoke <code>agy -p /usage</code>.</li>
+  <li>Verify <code>.status == "SUCCESS"</code> and <code>.command.name == "usage"</code>, then iterate <code>.command.data.groups[].buckets[]</code>:
+    <ul>
+      <li>Compute <code>used_percent = ((1.0 - bucket.remaining_fraction).clamp(0.0, 1.0)) * 100.0</code>.</li>
+      <li>Map <code>window_kind = format!("agy_{}", bucket.id.replace('-', "_"))</code> → <code>agy_gemini_weekly</code>, <code>agy_gemini_5h</code>, <code>agy_3p_weekly</code>, <code>agy_3p_5h</code> (preserving group label for display).</li>
+      <li><b>Epoch sentinel handling:</b> When <code>reset_time</code> parses to Unix timestamp <code>&lt;= 0</code> (e.g. <code>"1970-01-01T00:00:00Z"</code> on untouched 100%-remaining <code>3p-*</code> buckets), store <code>reset_at = None</code> rather than a 1970 reset time.</li>
+    </ul>
+  </li>
+  <li>Extend <code>usage_meters.rs</code>, <code>usage_report.rs</code> (<code>WHERE accounts.provider IN ('claude', 'codex', 'agy')</code>), and <code>analytics_spend.rs::parse_provider</code> to include <code>"agy"</code>.</li>
+  <li>In <code>quota_rates.rs</code>, add an <code>"agy"</code> token-weight formula (default <code>input + 8.0 * output + 0.10 * cache_read</code>, rate <code>None</code> / uncalibrated until real burn data arrives) so Spend displays exact tokens, turns, model breakdown, and live meter percentages without fabricating uncalibrated weekly-point estimates.</li>
+  <li>Leave <code>quota_pacer.rs</code> and <code>autopm/budget.rs</code> unchanged (Claude/Codex only).</li>
+  <li><b>Test:</b> Fixture test in <code>usage_burn.rs</code> feeding the exact JSON envelope above, asserting all four buckets parse to expected <code>used_percent</code> values and <code>"1970-01-01T00:00:00Z"</code> maps to <code>reset_at == None</code>.</li>
+</ul>
+
+<h4>G.4 Activity ledger (<code>activity_ledger.rs</code>)</h4>
+<ul>
+  <li>Add <code>Provider::Agy</code> (<code>"agy"</code>) to <code>activity_ledger.rs:206</code>.</li>
+  <li>In <code>agy_line(&amp;mut self, value: &amp;Value)</code>:
+    <ul>
+      <li><code>type == "USER_INPUT"</code> → close any prior open turn, open a new turn at <code>created_at</code>.</li>
+      <li><code>type == "PLANNER_RESPONSE"</code> with non-empty <code>tool_calls</code> → emit a tool span for each entry using <code>agy_tool_kind(name)</code>: <code>read_file</code> → Read, <code>edit_file | write_file</code> → Edit, <code>run_command</code> → Shell, <code>search_web</code> → Web, <code>invoke_subagent | run_workflow</code> → Subagent, others → Other.</li>
+      <li><code>type == "PLANNER_RESPONSE"</code> without <code>tool_calls</code> → close the current turn at <code>created_at</code>.</li>
+    </ul>
+  </li>
+  <li><b>Test:</b> Fixture test in <code>activity_ledger/tests.rs</code> verifying turn duration, tool span counts, and <code>list_recent_tool_calls_from_path</code> output for <code>sm tail</code>.</li>
+</ul>
+
+<h3 id="h">H. Handoff &amp; History search</h3>
+
+<h4>H.1 Handoff policy &amp; recovery (<code>handoff/policy.rs</code>)</h4>
+<ul>
+  <li><code>HandoffDefaults::default()</code>: add <code>("agy", true)</code> to <code>providers</code>; add <code>"agy" =&gt; ProviderThresholds { threshold_percent: 65, reminder_percent: 80, review_floor_percent: 50 }</code>; add <code>"agy" =&gt; 1_000_000</code> to <code>window_tokens</code>.</li>
+  <li>When <code>sm handoff</code> spawns a successor <code>agy</code> seat or an existing <code>agy</code> seat compacts/clears with a recorded <code>last_handoff_path</code>, <code>POST /hooks/agy</code> returns <code>inject_handoff_path</code> on <code>SessionStart</code> once and clears the pending re-injection flag so <code>agy_notify_server.sh</code> injects the handoff document via <code>injectSteps</code>.</li>
+</ul>
+
+<h4>H.2 Handoff owner-message extraction (<code>handoff/notes.rs:949</code>, <code>handoff/transcript_remote.py</code>)</h4>
+<p>Include <code>"agy"</code> in <code>handoff_owner_messages</code> alongside <code>"claude" | "codex" | "codex-fork"</code>. Parse lines where <code>type == "USER_INPUT"</code> and <code>source == "USER_EXPLICIT"</code>:</p>
+<ol>
+  <li>Extract text inside <code>&lt;USER_REQUEST&gt;...&lt;/USER_REQUEST&gt;</code> if present (discarding trailing <code>&lt;ADDITIONAL_METADATA&gt;</code> and <code>&lt;USER_SETTINGS_CHANGE&gt;</code> blocks); otherwise use raw trimmed <code>content</code>.</li>
+  <li>Apply the existing SM harness prefix filter (skip messages starting with <code>[Input from: </code> or <code>[sm </code>) and the 80,000-byte suffix cap.</li>
+</ol>
+<p><b>Test:</b> Fixture test in <code>handoff/notes.rs</code> (using a <code>handoff/fixtures/owner-agy.jsonl</code> fixture) verifying XML tag stripping and filtering of SM system messages.</p>
+
+<h4>H.3 History transcript search (<code>http/agent_history/transcript.rs:42</code>)</h4>
+<p>Add an <code>"agy"</code> branch in <code>search_lines</code>: extract user text from <code>type == "USER_INPUT"</code> (stripping <code>&lt;USER_REQUEST&gt;</code> wrapper) and assistant text from <code>type == "PLANNER_RESPONSE"</code> (<code>content</code> string). Ignore <code>GENERIC</code> tool output blocks unless full-text mode is added later, keeping search signal-to-noise consistent with Claude and Codex.</p>
+
+<h3 id="i">I. Automated &amp; paired PR reviews</h3>
+
+<h4>I.1 Policy &amp; validation (<code>review/mod.rs</code>, <code>review/policy.rs</code>)</h4>
+<ul>
+  <li>Accept reviewer <code>kind: "agy"</code> (with <code>model</code> validated against <code>[A-Za-z0-9._-]{1,64}</code> plus live <code>session_models("agy")</code> check in <code>http/review_policies.rs</code>, and <code>effort</code> in <code>["low", "medium", "high", "xhigh", "max"]</code>).</li>
+  <li>Accept <code>kind: "paired"</code> with <code>provider: "agy"</code> (spawns an interactive <code>agy</code> seat in the author’s checkout via <code>http/review_paired.rs</code>; reviewer submits via <code>sm review submit</code>).</li>
+  <li><b>Fallback chain:</b> Do <b>not</b> add <code>agy</code> to the default <code>github_codex</code>, <code>codex</code>, or <code>claude</code> fallback chains. When the chosen reviewer is <code>kind: "agy"</code>, its fallback chain is <code>[chosen_agy, claude(mid: opus, high)]</code> (or matching tier if a Gemini tier mapping is added later).</li>
+  <li>Meter skip: if an <code>agy</code> weekly/rolling meter sample exists in <code>burn_samples</code> and exceeds <code>owner_settings.reviews.skip_meter_percent</code> (default 95%), skip to fallback just like Claude/Codex.</li>
+</ul>
+
+<h4>I.2 Read-only execution &amp; output parsing (<code>http/review_runs.rs</code>, <code>review/mod.rs</code>)</h4>
+<p>In <code>http/review_runs.rs::prepare</code> for <code>kind == "agy"</code>:</p>
+<ol>
+  <li>Generate a worktree-local <code>.agents/hooks.json</code> inside the isolated review worktree registering a fail-closed read-only <code>PreToolUse</code> hook matching <code>write_file|edit_file|run_command|invoke_subagent|run_workflow</code>:
+    <ul>
+      <li><code>write_file</code>, <code>edit_file</code>, <code>invoke_subagent</code>, <code>run_workflow</code> → emit <code>{"decision":"deny","reason":"Reviewers are read-only"}</code>.</li>
+      <li><code>run_command</code> → inspect <code>toolCall.args.CommandLine</code>; allow only read-only <code>git diff</code>, <code>git log</code>, <code>git show</code>, <code>git status</code>, <code>rg</code>, and <code>ls</code> (rejecting shell redirection, command chaining <code>; | &amp;&amp; || $( `</code>, or other binaries), otherwise emit <code>{"decision":"deny","reason":"Only read-only git inspection commands are permitted during review"}</code>.</li>
+    </ul>
+  </li>
+  <li>Write the review rubric + diff prompt to <code>prompt.md</code> and run as a <code>"review"</code> queue job (<code>timeout_seconds = 2700</code>):
+    <pre>exec &lt;agy.command&gt; -p --model &lt;model&gt; --effort &lt;effort&gt; --mode plan --output-format json --json-schema &lt;schema.json&gt; &lt; prompt.md &gt; result.json</pre>
+  </li>
+  <li>Parse <code>result.json</code> in <code>review::agy_output</code>: verify non-error status and extract <code>.structured_output</code>, passing through existing <code>review::valid_output</code> (<code>findings</code> array + non-empty <code>overall_correctness</code>) and <code>post_review</code>.</li>
+</ol>
+<p><b>Test:</b> Fixture test for <code>review::agy_output</code> (valid structured output, error envelope, malformed JSON) + unit test for the generated read-only <code>PreToolUse</code> hook script verifying <code>edit_file</code>, <code>write_file</code>, and <code>run_command("git push")</code> return <code>decision: "deny"</code> while <code>run_command("git diff main")</code> returns <code>decision: "allow"</code>.</p>
+
+<h3 id="j">J. User interface (Web, Android, <code>sm watch</code>, Settings &amp; Board)</h3>
+
+<table>
+  <thead>
+    <tr><th style="width:28%">File</th><th>Exact change</th><th style="width:14%">Status</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>owner_settings.rs</code></td><td><code>agy: { model: null, effort: null }</code> in <code>new_agent</code>; <code>"agy" =&gt; "agy"</code> in <code>provider_settings_key</code>; allow <code>"agy"</code> in <code>new_agent.provider</code> and <code>agent_types[].provider</code> with <code>AGY_EFFORTS = ["low","medium","high","xhigh","max"]</code>.</td><td><b>PR #2741</b></td></tr>
+    <tr><td><code>board/launch.rs</code>, <code>http/board.rs</code></td><td>Allow <code>"agy"</code> in <code>Config::validate</code> and <code>validate_auto_choice</code> with <code>AGY_EFFORTS</code>.</td><td><b>PR #2741</b></td></tr>
+    <tr><td><code>web/ui.js</code></td><td><code>providerLabel('agy') =&gt; 'Agy'</code>.</td><td><b>PR #2741</b></td></tr>
+    <tr><td><code>web/start.js</code>, <code>web/launch-fields.js</code>, <code>web/board-start.js</code></td><td>Add <code>{ value: 'agy', label: 'Agy' }</code> to <code>PROVIDERS</code>; add <code>agy: ['low','medium','high','xhigh','max']</code> to <code>EFFORTS</code> and <code>AUTO_EFFORTS</code>; preserve <code>'agy'</code> in <code>normalizeProvider</code> so Clone works; fetch <code>/client/session-models?provider=agy</code>.</td><td><b>PR #2741</b></td></tr>
+    <tr><td><code>web/agents.js</code>, <code>web/history.js</code>, <code>web/board.js</code>, <code>web/app.css</code></td><td>Emerald/green <code>AGY</code> badge class accessible in both light and dark modes.</td><td><b>PR #2741</b></td></tr>
+    <tr><td><code>web/settings.js</code>, <code>web/handoff.js</code></td><td><code>['agy', 'Agy']</code> in Default agent, per-provider model/effort defaults, and Handoff provider list.</td><td><b>PR #2741</b></td></tr>
+    <tr><td><code>web/meters.js</code>, <code>web/analytics.js</code></td><td>Include <code>'agy'</code> in <code>usageRows</code> (only rendered when <code>agy</code> meter samples exist or account configured) and Spend segmented control.</td><td>Follow-up 1</td></tr>
+    <tr><td><code>web/launch-setup.js</code>, <code>web/notes.js</code></td><td>Audit and preserve <code>'agy'</code> in any secondary launch/note provider helpers if present.</td><td>Follow-up 2</td></tr>
+    <tr><td><code>android-app/.../WatchModels.kt</code>, <code>LinksRow.kt</code>, <code>WatchScreen.kt</code></td><td><code>providerTag("agy") = "AGY"</code>, <code>providerLabel("agy") = "Agy"</code>, <code>providerTint("agy") = Emerald/Green</code>.</td><td>Follow-up 2</td></tr>
+    <tr><td><code>android-app/.../CreateSessionSheet.kt</code></td><td>Add <code>"agy"</code> to <code>supportsSessionCloning</code>, <code>providers</code>, and <code>startEfforts</code> (<code>["low","medium","high","xhigh","max"]</code>).</td><td>Follow-up 2</td></tr>
+    <tr><td><code>android-app/.../HandoffControls.kt</code>, <code>SpendSection.kt</code></td><td>Add <code>"agy"</code> to handoff list and Spend filter chips (<code>"agy" to "Agy"</code>).</td><td>Follow-up 2</td></tr>
+    <tr><td><code>bin/watch/mod.rs</code>, <code>bin/watch/handoff.rs</code></td><td>Accept <code>"agy"</code> in <code>+</code> inline start prompt and include <code>"agy"</code> in handoff provider fields.</td><td>Follow-up 2</td></tr>
+    <tr><td><code>web/reviews.js</code>, <code>android-app/.../ReviewUi.kt</code></td><td>Add <code>'agy'</code> to <code>REVIEWER_KINDS</code>, <code>REVIEW_EFFORTS</code>, <code>useReviewModels()</code>, and Android review pickers.</td><td>Follow-up 3</td></tr>
+  </tbody>
+</table>
+<p><b>Web auth invariant</b> (<code>lessons.md</code>): No new web-facing route outside <code>/client/</code> is added (<code>/hooks/agy</code> is hook-secret authenticated like <code>/hooks/claude</code>). Existing <code>/client/session-models?provider=agy</code> already passes <code>board::owner_guard</code>.</p>
+
+<h3 id="k">K. Requirement trace</h3>
+<p>Every memo decision and appendix behavior mapped to its code site, delivery slice, and test:</p>
+
+<table>
+  <thead>
+    <tr><th style="width:24%">Memo decision / requirement</th><th style="width:10%">Slice</th><th style="width:32%">Code location</th><th>Test</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Decision 1. Interactive tmux + hooks + <code>--settings</code> + launchd path fallback</td><td><b>PR #2741</b> (C.3–C.6)</td><td><code>runtime.rs</code>, <code>hooks/agy_*.sh</code>, <code>scripts/install_agy_hooks.sh</code></td><td><code>runtime.rs</code> launch &amp; <code>parse_agy_models_strips_spinner_and_keeps_slugs</code>; hook script tests</td></tr>
+    <tr><td>Decision 2. Default <code>--dangerously-skip-permissions</code>, no sandbox</td><td><b>PR #2741</b> (C.1, C.3)</td><td><code>config.rs</code> <code>AgyLaunchConfig</code>, <code>config.yaml.example</code></td><td><code>config.rs</code> default &amp; YAML parse test</td></tr>
+    <tr><td>Decision 3. No <code>PreToolUse</code> on seats; <code>PostToolUse</code> + <code>SessionStart</code>/<code>PreInvocation</code>/<code>Stop</code></td><td><b>PR #2741</b> (C.4, E.1)</td><td><code>http.rs</code> <code>agy_hook</code> &amp; <code>tool_use_hook</code>, <code>hooks/agy_tool_use.sh</code></td><td><code>http.rs</code> <code>agy_hooks_isolate_subagents_and_track_fully_idle</code></td></tr>
+    <tr><td>Decision 4. World mountain-peak naming (<code>PEAK_NAMES</code>, 145 peaks)</td><td><b>PR #2741</b> (C.2)</td><td><code>sessions.rs:15286</code> <code>generated_session_name</code></td><td><code>sessions.rs</code> <code>generated_names_spread_evenly_over_free_names</code></td></tr>
+    <tr><td>Memory guard exempts <code>agy</code>, guards agent shells</td><td><b>PR #2741</b> (C.5)</td><td><code>agent_memory_guard.rs:58</code></td><td><code>agent_memory_guard/tests.rs</code> process-tree test</td></tr>
+    <tr><td>Verified brief, <code>sm send</code> (<code>Esc</code> urgent), clear, restore, <code>sm what</code> 400</td><td>PR #2741 + F2 (D, F)</td><td><code>runtime.rs</code>, <code>sessions.rs</code>, <code>http.rs:11533</code></td><td><code>runtime.rs</code> &amp; <code>sessions.rs</code> stub-tmux tests; <code>http.rs</code> <code>sm what</code> 400 test</td></tr>
+    <tr><td>Decision 5. Handoff 65/80/50 &amp; 1M window + History</td><td>PR #2741 + F1 (H)</td><td><code>handoff/policy.rs</code>, <code>handoff/notes.rs</code>, <code>http/agent_history/transcript.rs</code></td><td><code>handoff/policy.rs</code>, <code>handoff/notes.rs</code>, <code>transcript.rs</code> fixture tests</td></tr>
+    <tr><td>Decision 6. Transcript tokens, <code>agy usage --json</code> meters, Activity Time; no Pacer/Auto-PM</td><td>Follow-up 1 (G)</td><td><code>usage_identity.rs</code>, <code>usage_ledger.rs</code>, <code>usage_burn.rs</code>, <code>usage_meters.rs</code>, <code>analytics_spend.rs</code>, <code>activity_ledger.rs</code></td><td><code>usage_ledger.rs</code>, <code>usage_burn.rs</code> (incl. epoch sentinel), <code>analytics_spend/tests.rs</code>, <code>activity_ledger/tests.rs</code></td></tr>
+    <tr><td>Decision 7. Opt-in <code>agy</code> PR reviews + read-only worktree hook</td><td>Follow-up 3 (I)</td><td><code>review/mod.rs</code>, <code>review/policy.rs</code>, <code>http/review_runs.rs</code>, <code>http/review_paired.rs</code></td><td><code>review/mod.rs</code> parser &amp; chain tests; read-only hook deny/allow tests</td></tr>
+    <tr><td>Web, Android, Board, Settings &amp; Watch UI</td><td>PR #2741 + F1/F2/F3 (J)</td><td><code>bin/sm.rs</code>, <code>owner_settings.rs</code>, <code>board/launch.rs</code>, <code>web/*.js</code>, <code>android-app/**/*.kt</code>, <code>bin/watch/*.rs</code></td><td><code>scripts/test-web-start.mjs</code>, <code>test-web-agents.mjs</code>, <code>owner_settings.rs</code>, Android unit tests</td></tr>
+  </tbody>
+</table>
+
+<h3 id="l">L. Live probes &amp; end-to-end acceptance checklist</h3>
+
+<h4>L.1 Live probe results (verified on <code>agy 1.5.25</code>) &amp; remaining capture</h4>
+<ol>
+  <li><b><code>agy models</code> (verified, Appendix C.6):</b> Stderr emits <code>Fetching available models...</code> (with <code>\r</code> spinner on TTY); stdout emits 20 tab-separated <code>&lt;slug&gt;\t&lt;Display Name&gt;</code> lines. Parser and unit test already in PR #2741.</li>
+  <li><b><code>agy usage --json</code> (verified, Appendix G.3):</b> Returns <code>status: "SUCCESS"</code> and <code>command.data.groups[]</code> containing <code>gemini-weekly</code>, <code>gemini-5h</code>, <code>3p-weekly</code>, and <code>3p-5h</code> with <code>remaining_fraction</code> and <code>reset_time</code> (using <code>"1970-01-01T00:00:00Z"</code> on unused buckets). Account identity lives in <code>~/.gemini/antigravity-cli/installation_id</code> (36-byte UUID).</li>
+  <li><b>Process tree (verified, Appendix C.5):</b> Single-PID <code>agy</code> process with in-process language server; shell commands spawn direct <code>zsh -c</code> children. No additional <code>HELPER_COMMANDS</code> required.</li>
+  <li><b>Live tmux pane frames (composer &amp; working verified, Appendix D.3):</b> Confirmed bordered SGR 90 <code>─</code> rules, SGR 94 <code>&gt;</code> prompt, status line below bottom rule, and braille spinner <code>U+2801..=U+28FF</code> above the still-visible composer during active turns. <b>Remaining capture (Follow-up 2):</b> start one scratch <code>agy</code> session without <code>--dangerously-skip-permissions</code> and capture one tool-approval prompt frame to lock <code>agy_pane_awaits_approval</code>.</li>
+</ol>
+
+<h4>L.2 End-to-end live acceptance</h4>
+<ol>
+  <li><b>Spawn &amp; brief:</b> <code>sm spawn agy --model &lt;live-model&gt; --effort high "Reply with OK and stop."</code> — brief confirmed in <code>transcript.jsonl</code>, seat transitions <code>working → idle</code>, <code>provider_resume_id</code> and <code>transcript_path</code> persisted.</li>
+  <li><b>Subagent isolation:</b> Ask the live <code>agy</code> seat to invoke a research subagent; verify root stays <code>working</code> when subagent stops, <code>provider_resume_id</code> stays root, and <code>seat_sessions</code> contains both root and subagent rows.</li>
+  <li><b><code>sm send</code> &amp; urgent cancel:</b> Queue a sequential message while busy (delivers after <code>fullyIdle=true</code>); send an urgent message mid-turn (cancels via <code>Escape</code> and starts new turn without corrupting input).</li>
+  <li><b><code>sm clear</code> &amp; <code>sm restore</code>:</b> Run <code>sm clear</code> (rebinds new <code>provider_resume_id</code>, resets context latches); run <code>sm retire</code> then <code>sm restore</code> (resumes exact conversation via <code>--conversation &lt;id&gt;</code>).</li>
+  <li><b>Context gauge &amp; usage:</b> Confirm live <code>context_used_percentage</code> appears in <code>sm all</code> / Web / Android; verify <code>usage.db</code> and <code>activity.db</code> populate token counts and tool spans; confirm <code>agy</code> meter appears on Web and Android.</li>
+  <li><b>Memory guard:</b> Inside the <code>agy</code> seat, run a test command exceeding 1 GB RSS; verify the guard adopts/kills the command while leaving <code>agy</code> and its language server untouched.</li>
+  <li><b>Browser &amp; mobile UI:</b> Open the live <code>agy</code> seat on <code>sm.rajeshgo.li</code> and Android in both light and dark themes; confirm badge, terminal scroll/click, Start sheet model dropdown, and History search.</li>
+  <li><b>Review read-only guard (after PR reviews ticket):</b> Run <code>sm request-review</code> on a scratch PR with <code>kind: "agy"</code>; confirm valid findings post to GitHub and verify the worktree stays clean.</li>
+</ol>
+
+<h3 id="z">Z. FAQ</h3>
+
+<h4>Why not drive <code>agy</code> via <code>ConversationService</code> HTTP (<code>ANTIGRAVITY_LS_ADDRESS</code>)?</h4>
+<p><code>ConversationService</code> currently exposes <code>CreateConversation</code>, <code>ListConversations</code>, <code>GetConversation</code>, <code>UpdateConversation</code>, and <code>DeleteConversation</code> — it does not expose a <code>SendMessage</code> or interactive terminal attach RPC. Its CSRF token and ephemeral port also live only inside the running <code>agy</code> process’s environment. Hooks + tmux give us everything needed today with zero coupling to internal language-server ports. If <code>ConversationService</code> later adds a message RPC, or if we want <code>sm name</code> to sync <code>annotations.title</code> via <code>UpdateConversation</code>, hooks can forward <code>ANTIGRAVITY_LS_ADDRESS</code> cleanly without changing the seat model.</p>
+
+<h4>Why not use <code>agy acp</code> or <code>--input-format stream-json</code> for interactive seats?</h4>
+<p>Both are headless protocols with no interactive TUI. Using them for seats would force Session Manager to build and maintain a custom streaming renderer for web, Android, and terminal attach — the exact maintenance burden that motivated moving from headless <code>codex-app</code> to interactive <code>codex-fork</code> in tmux. Headless <code>agy -p --output-format json --json-schema</code> is ideal for non-interactive PR reviews, where no human attaches.</p>
+
+<h4>What happens when an <code>agy</code> seat runs a third-party Claude model?</h4>
+<p>Antigravity can execute both Google Gemini models and third-party models (such as Claude) billed against your Antigravity subscription quota. Because <code>usage_ledger.rs</code> attributes every row from an <code>agy</code> seat to <code>Provider::Agy</code> while storing the exact <code>model</code> slug (e.g. <code>claude-sonnet-5-5-medium</code>), Spend and Meters show accurate per-model token breakdowns under Antigravity without polluting or double-counting your standalone Claude Code quota.</p>
+
+<h4>Why skip <code>agy --remote-control</code> in v1?</h4>
+<p>Session Manager already streams every tmux seat over xterm.js on <code>sm.rajeshgo.li</code> and the native Android terminal. Enabling <code>--remote-control</code> by default would open an extra external bridge session per agent and require parsing undocumented bridge state (similar to <code>claude_remote_control.rs</code>). You can still opt in via <code>agy.args</code> in <code>config.yaml</code>, and surfacing an “Open in Antigravity” button can be a small follow-up if you want it.</p>
+
+<h4>Could <code>sm what</code> work for <code>agy</code> later?</h4>
+<p>Yes. While <code>agy</code> has no in-TUI <code>/btw</code> side modal, a future enhancement could answer <code>sm what &lt;agy-seat&gt;</code> by running a fast one-shot <code>agy -p --model flash</code> (or local model) summarizing the tail of the seat’s <code>transcript.jsonl</code> without touching the tmux pane. Returning <code>400 unsupported</code> in v1 avoids unexpected token spend and matches <code>opencode</code>.</p>
+
+<h4>Why does this proposal reference both <code>main @ 08feae87</code> and PR #2741?</h4>
+<p><code>origin/main @ 08feae87</code> is the clean base branch from which this proposal and bootstrap PR #2741 (<code>feat/agy-bootstrap</code>) were cut. Anchoring every appendix site to <code>main @ 08feae87</code> while tagging which slices already live in PR #2741 lets you review the architecture and follow-up tickets cleanly while PR #2741 is in flight.</p>
+
+<!-- memo-dark-mode: screen-only dark theme + toggle. Print always uses the light palette.
+     Copied verbatim from main:docs/memo_template.html @ 08feae87. -->
+<style id="memo-dark-style">
+  :root[data-theme="dark"] {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+  }
+  @media screen and (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+    }
+  }
+  #memo-theme-toggle, #memo-print-toggle {
+    position: fixed; top: .8rem; right: .8rem; z-index: 10;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: .78rem; line-height: 1;
+    color: var(--ink-2); background: var(--surface-2);
+    border: 1px solid var(--rule); border-radius: 999px;
+    padding: .45em .9em; cursor: pointer;
+  }
+  #memo-print-toggle { right: 6.2rem; }
+  #memo-theme-toggle:hover, #memo-print-toggle:hover { color: var(--ink); border-color: var(--ink-3); }
+  @media print {
+    #memo-theme-toggle, #memo-print-toggle { display: none; }
+    :root[data-theme="dark"] {
+      --ink: #0b0b0b; --ink-2: #52514e; --ink-3: #8a8880; --ink2: #52514e;
+      --surface: #fcfcfb; --surface-2: #f4f3f0; --surface2: #f4f3f0;
+      --rule: #e2e1dc;
+      --blue: #2a78d6; --orange: #eb6834; --red: #e34948;
+      --green: #008300; --violet: #4a3aa7;
+    }
+  }
+</style>
+<script>
+(function () {
+  var root = document.documentElement;
+  var KEY = 'memo-theme';
+  var saved = null;
+  if (!window.frameElement) {
+    try { saved = localStorage.getItem(KEY); } catch (e) {}
+    if (saved === 'dark' || saved === 'light') root.setAttribute('data-theme', saved);
+  }
+  function isDark() {
+    return root.getAttribute('data-theme') === 'dark' ||
+      (!root.hasAttribute('data-theme') && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+  var btn = document.createElement('button');
+  btn.id = 'memo-theme-toggle';
+  btn.type = 'button';
+  function label() {
+    btn.textContent = isDark() ? '☀︎ Light' : '☾ Dark';
+  }
+  btn.onclick = function () {
+    var dark = isDark();
+    root.setAttribute('data-theme', dark ? 'light' : 'dark');
+    if (!window.frameElement) {
+      try { localStorage.setItem(KEY, dark ? 'light' : 'dark'); } catch (e) {}
+    }
+    label();
+  };
+  new MutationObserver(label).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', label);
+  label();
+  document.body.appendChild(btn);
+  var pbtn = document.createElement('button');
+  pbtn.id = 'memo-print-toggle';
+  pbtn.type = 'button';
+  function plabel() {
+    pbtn.textContent = root.getAttribute('data-print') === 'all' ? '⎙ Print: all' : '⎙ Print: memo only';
+  }
+  pbtn.onclick = function () {
+    if (root.getAttribute('data-print') === 'all') { root.removeAttribute('data-print'); } else { root.setAttribute('data-print', 'all'); }
+    plabel();
+  };
+  plabel();
+  document.body.appendChild(pbtn);
+})();
+</script>
