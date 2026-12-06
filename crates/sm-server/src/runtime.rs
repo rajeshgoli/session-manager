@@ -1905,8 +1905,10 @@ impl TmuxRuntime {
     }
 
     fn agy_command_parts(&self, spec: &TmuxSessionSpec) -> Result<Vec<String>> {
-        validate_launch_command(&self.agy_command, Path::new(&spec.working_dir))?;
-        let mut parts = executable_command_parts(&self.agy_command, &self.agy_args);
+        let executable =
+            resolve_agy_launch_command(&self.agy_command, Path::new(&spec.working_dir))?;
+        let executable_str = executable.to_string_lossy().into_owned();
+        let mut parts = executable_command_parts(&executable_str, &self.agy_args);
         if let Some(settings_path) = self.ensure_agy_session_settings_file()? {
             parts.push("--settings".to_owned());
             parts.push(shell_quote_path(&settings_path));
@@ -1945,7 +1947,7 @@ impl TmuxRuntime {
     fn agy_session_models(&self, working_dir: &Path, timeout: Duration) -> Result<Vec<String>> {
         type AgyModelCache = Mutex<HashMap<String, (Instant, Vec<String>)>>;
         static CACHE: OnceLock<AgyModelCache> = OnceLock::new();
-        let executable = resolve_launch_command(&self.agy_command, working_dir)
+        let executable = resolve_agy_launch_command(&self.agy_command, working_dir)
             .map_err(|error| CodexModelValidationError::DiscoveryUnavailable(error.to_string()))?;
         let cache_key = executable.to_string_lossy().into_owned();
         let ttl = Duration::from_secs(self.agy_model_cache_ttl_seconds);
@@ -3679,6 +3681,16 @@ fn strip_ansi_escapes(input: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+fn resolve_agy_launch_command(command: &str, working_dir: &Path) -> Result<PathBuf> {
+    match resolve_launch_command(command, working_dir) {
+        Ok(path) => Ok(path),
+        Err(error) if command.trim() == "agy" => {
+            resolve_launch_command("~/.local/bin/agy", working_dir).or(Err(error))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn parse_agy_models_output(raw: &str) -> Vec<String> {
