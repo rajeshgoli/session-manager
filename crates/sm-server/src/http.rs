@@ -14372,21 +14372,18 @@ fn provider_live_activity_state(state: &AppState, session: &SessionRecord) -> Op
     }
     if session.provider.trim() == "agy" {
         let gate = claude_hook_gate(session);
-        if gate == ClaudeHookGate::TurnRunning {
-            return Some("working");
-        }
-        if gate == ClaudeHookGate::TurnStopped {
-            let subagent_running = session
-                .subagents
-                .iter()
-                .any(|entry| entry.get("status").and_then(Value::as_str) == Some("running"));
-            return Some(if session.agy_background_active || subagent_running {
-                "waiting"
-            } else {
-                "idle"
-            });
-        }
-        return None;
+        let pane_text = if !matches!(
+            gate,
+            ClaudeHookGate::TurnRunning | ClaudeHookGate::TurnStopped
+        ) && is_primary_node(&session.node)
+        {
+            let runtime = TmuxRuntime::from_app_config(&state.config)
+                .for_socket_name(session.tmux_socket_name.as_deref());
+            runtime.capture_pane_text(&session.tmux_session)
+        } else {
+            None
+        };
+        return agy_live_activity_state(session, pane_text.as_deref());
     }
     if session.provider.trim() == "claude" {
         // Hook state is posted to the primary from every node, so it is answered
@@ -14443,6 +14440,38 @@ fn provider_live_activity_state(state: &AppState, session: &SessionRecord) -> Op
         event_activity.as_ref().map(|signal| signal.activity),
         pane_title.as_deref(),
     )
+}
+
+fn agy_live_activity_state(
+    session: &SessionRecord,
+    pane_text: Option<&str>,
+) -> Option<&'static str> {
+    let gate = claude_hook_gate(session);
+    if gate == ClaudeHookGate::TurnRunning {
+        return Some("working");
+    }
+    if gate == ClaudeHookGate::TurnStopped {
+        let subagent_running = session
+            .subagents
+            .iter()
+            .any(|entry| entry.get("status").and_then(Value::as_str) == Some("running"));
+        return Some(if session.agy_background_active || subagent_running {
+            "waiting"
+        } else {
+            "idle"
+        });
+    }
+    if !is_primary_node(&session.node) {
+        return None;
+    }
+    let pane = pane_text?;
+    if crate::runtime::agy_pane_shows_active_work(pane) {
+        Some("working")
+    } else if crate::runtime::agy_pane_looks_idle_at_composer(pane) {
+        Some("idle")
+    } else {
+        None
+    }
 }
 
 fn claude_live_activity_state(
@@ -28783,6 +28812,61 @@ printf '%s' '{"models":[{"slug":"workspace-model","visibility":"list"}]}'
         assert_eq!(body["detail"], "provider agy does not support sm what");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_live_activity_state_reconciles_stale_hooks_from_pane() {
+        let stale = (OffsetDateTime::now_utc() - time::Duration::seconds(300))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let mut session = serde_json::from_value::<SessionRecord>(json!({
+            "id": "agystale1",
+            "name": "k2",
+            "working_dir": "/tmp",
+            "status": "running",
+            "provider": "agy",
+            "node": "primary",
+            "tmux_session": "sm-rust-agy-agystale1",
+            "created_at": stale,
+            "last_activity": stale,
+            "activity_hook_at": stale,
+            "activity_turn_start_hook_at": stale,
+        }))
+        .unwrap();
+        assert_eq!(claude_hook_gate(&session), ClaudeHookGate::Stale);
+
+        let busy_pane = "\
+○ Running (cargo test) (ctrl+o to expand)
+⢿  1/3 steps · Running command...
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 2.2% ctx
+";
+        assert_eq!(
+            agy_live_activity_state(&session, Some(busy_pane)),
+            Some("working")
+        );
+
+        let idle_pane = "\
+● Finished all checks.
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 2.2% ctx
+";
+        assert_eq!(
+            agy_live_activity_state(&session, Some(idle_pane)),
+            Some("idle")
+        );
+
+        // Fresh TurnStopped respects agy_background_active without needing the pane.
+        let fresh = now_rfc3339();
+        session.status = "idle".to_owned();
+        session.activity_hook_at = Some(fresh);
+        session.agy_background_active = true;
+        assert_eq!(claude_hook_gate(&session), ClaudeHookGate::TurnStopped);
+        assert_eq!(agy_live_activity_state(&session, None), Some("waiting"));
     }
 
     include!("http/browser_terminal_tests.rs");

@@ -2764,11 +2764,15 @@ impl SessionStore {
         {
             let _guard = self.write_guard()?;
             let mut state = self.load_raw_json_value()?;
+            let is_launching = has_active_runtime_launch(&state, session_id)?;
             let sessions = ensure_sessions_array_mut(&mut state)?;
             let Some(session) = session_object_mut(sessions, session_id) else {
                 return Ok(None);
             };
-            if raw_session_is_stopped(session) {
+            let retired = completion_status_is_retired(
+                json_text(session.get("completion_status")).as_deref(),
+            );
+            if raw_session_is_stopped(session) && (!is_launching || retired) {
                 return Ok(None);
             }
             let stored_root = json_text(session.get("provider_resume_id"));
@@ -5939,7 +5943,9 @@ impl SessionStore {
             );
         }
         let mut current_record = serde_json::from_value::<SessionRecord>(session.clone())?;
-        current_record.provider_resume_id = record.provider_resume_id.clone();
+        if let Some(provider_resume_id) = record.provider_resume_id.clone() {
+            current_record.provider_resume_id = Some(provider_resume_id);
+        }
         current_record.status = "running".to_owned();
         current_record.stopped_at = None;
         current_record.last_activity = now_rfc3339();
@@ -16549,6 +16555,13 @@ fn validate_json_parent_route(
     Ok(())
 }
 
+fn has_active_runtime_launch(state: &Value, session_id: &str) -> Result<bool> {
+    Ok(session_runtime_launch_records(state)?.iter().any(|launch| {
+        launch.session_id == session_id
+            && matches!(launch.status.as_str(), "prepared" | "launching")
+    }))
+}
+
 fn session_runtime_launch_records(state: &Value) -> Result<Vec<SessionRuntimeLaunchRecord>> {
     state
         .get("session_runtime_launches")
@@ -19361,6 +19374,118 @@ mod tests {
             "agent_registrations": [{"session_id": "holder", "role": "VEGA"}]
         }));
         assert!(name_is_reserved(&registered, "vega", None, now));
+    }
+
+    #[test]
+    fn agy_session_start_binds_during_provisional_launch_and_ignores_stopped_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-provisional-start-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let store = SessionStore::new(state_file.clone());
+        let now = now_rfc3339();
+        let initial_state = json!({
+            "sessions": [{
+                "id": "agyprov1",
+                "name": "lhotse",
+                "working_dir": dir.to_string_lossy(),
+                "status": "stopped",
+                "provider": "agy",
+                "node": "primary",
+                "tmux_session": "sm-rust-agy-agyprov1",
+                "created_at": now,
+                "last_activity": now,
+                "stopped_at": now,
+            }],
+            "session_runtime_launches": []
+        });
+        std::fs::write(
+            &state_file,
+            serde_json::to_vec_pretty(&initial_state).unwrap(),
+        )
+        .unwrap();
+
+        // Without an active launch record, a stopped session ignores SessionStart.
+        store
+            .apply_agy_session_start_hook(
+                "agyprov1",
+                Some("conv-ignored"),
+                None,
+                Some("/tmp/ignored.jsonl"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_session("agyprov1")
+                .unwrap()
+                .unwrap()
+                .provider_resume_id,
+            None
+        );
+
+        // With an active launching record, provisional SessionStart binds provider_resume_id.
+        let mut raw = store.load_raw_json_value().unwrap();
+        raw["session_runtime_launches"] = json!([{
+            "id": "launch-1",
+            "operation_kind": "create",
+            "session_id": "agyprov1",
+            "tmux_session": "sm-rust-agy-agyprov1",
+            "working_dir": dir.to_string_lossy(),
+            "log_file": dir.join("agy.log").to_string_lossy(),
+            "provider": "agy",
+            "credential_sha256": "test-cred-sha256",
+            "status": "launching",
+            "created_at": now,
+            "updated_at": now,
+        }]);
+        store.write_raw_json_value(&raw).unwrap();
+
+        store
+            .apply_agy_session_start_hook(
+                "agyprov1",
+                Some("conv-provisional"),
+                None,
+                Some("/tmp/provisional.jsonl"),
+                false,
+            )
+            .unwrap();
+        let bound = store.get_session("agyprov1").unwrap().unwrap();
+        assert_eq!(
+            bound.provider_resume_id.as_deref(),
+            Some("conv-provisional")
+        );
+        assert_eq!(
+            bound.transcript_path.as_deref(),
+            Some("/tmp/provisional.jsonl")
+        );
+
+        // A retired session rejects SessionStart even if a launch record still says launching.
+        let mut raw = store.load_raw_json_value().unwrap();
+        raw["sessions"][0]["completion_status"] = json!("retired");
+        store.write_raw_json_value(&raw).unwrap();
+        store
+            .apply_agy_session_start_hook(
+                "agyprov1",
+                Some("conv-after-retire"),
+                None,
+                Some("/tmp/after-retire.jsonl"),
+                false,
+            )
+            .unwrap();
+        let after_retire = store.get_session("agyprov1").unwrap().unwrap();
+        assert_eq!(
+            after_retire.provider_resume_id.as_deref(),
+            Some("conv-provisional")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3735,7 +3735,7 @@ fn agy_line_is_composer_rule(line: &str) -> bool {
     count >= 10
 }
 
-fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
+pub(crate) fn agy_pane_shows_active_work(pane: &str) -> bool {
     let non_blank: Vec<&str> = pane
         .lines()
         .map(str::trim)
@@ -3746,15 +3746,32 @@ fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
     }
     let tail_start = non_blank.len().saturating_sub(12);
     let tail = &non_blank[tail_start..];
-    if tail.iter().any(|line| {
+    tail.iter().any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.contains("esc to cancel")
             || lower.contains("esc to interrupt")
             || lower.contains("fetching available models")
             || lower.contains("signing in...")
-            || lower.contains("not signed in")
             || line.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
-    }) {
+    })
+}
+
+pub(crate) fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
+    let non_blank: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_blank.is_empty() {
+        return false;
+    }
+    let tail_start = non_blank.len().saturating_sub(12);
+    let tail = &non_blank[tail_start..];
+    if agy_pane_shows_active_work(pane)
+        || tail
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("not signed in"))
+    {
         return false;
     }
     tail.windows(3).any(|window| {
