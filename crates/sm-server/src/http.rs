@@ -3195,13 +3195,14 @@ async fn agy_hook(
                 return Ok(Json(body).into_response());
             }
             "PreInvocation" => {
-                state.session_store.apply_agy_pre_invocation_hook(
+                let applied = state.session_store.apply_agy_pre_invocation_hook(
                     &session_id,
                     conversation_id,
                     parent_conversation_id,
                     emitted_at,
                 )?;
-                if payload.get("invocationNum").and_then(Value::as_u64) == Some(1)
+                if applied
+                    && payload.get("invocationNum").and_then(Value::as_u64) == Some(1)
                     && parent_conversation_id.is_none()
                 {
                     if let Some(prompt) = payload

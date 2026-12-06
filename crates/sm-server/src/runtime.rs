@@ -1933,7 +1933,13 @@ impl TmuxRuntime {
                 "enabled": true,
             }
         }))?;
-        let tmp_path = state_dir.join(format!("agy-session-settings.{}.tmp", std::process::id()));
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = state_dir.join(format!(
+            "agy-session-settings.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
         fs::write(&tmp_path, body)?;
         #[cfg(unix)]
         {
@@ -3717,6 +3723,18 @@ pub(crate) fn parse_agy_models_output(raw: &str) -> Vec<String> {
     models
 }
 
+fn agy_line_is_composer_rule(line: &str) -> bool {
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if ch == '─' {
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 10
+}
+
 fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
     let non_blank: Vec<&str> = pane
         .lines()
@@ -3733,13 +3751,17 @@ fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
         lower.contains("esc to cancel")
             || lower.contains("esc to interrupt")
             || lower.contains("fetching available models")
+            || lower.contains("signing in...")
+            || lower.contains("not signed in")
             || line.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
     }) {
         return false;
     }
-    tail.iter().any(|line| {
-        let stripped = line.trim_start();
-        stripped.starts_with('>') || stripped.starts_with('›') || stripped.starts_with('❯')
+    tail.windows(3).any(|window| {
+        let prompt = window[1].trim_start();
+        agy_line_is_composer_rule(window[0])
+            && (prompt.starts_with('>') || prompt.starts_with('›') || prompt.starts_with('❯'))
+            && agy_line_is_composer_rule(window[2])
     })
 }
 
@@ -6340,6 +6362,46 @@ if [ "$1" = 'list-panes' ]; then cat '{}'; else exit 0; fi
         assert!(cmd.contains("--effort 'high'"));
         assert!(cmd.contains("--prompt-interactive 'Publish the doc'"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn agy_pane_composer_readiness_matches_real_frames() {
+        let idle_frame = "\
+▄▀▀▄ Antigravity CLI 1.5.25
+▀▀▀▀▀▀ rajeshgoli@gmail.com
+▀▀▀▀▀▀▀▀ ~/projects/session-manager
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 0% ctx
+";
+        assert!(agy_pane_looks_idle_at_composer(idle_frame));
+
+        let signing_in_frame = "\
+ Welcome to the Antigravity CLI. You are currently not signed in.
+ ⣷  Signing in...
+0% ctx
+";
+        assert!(!agy_pane_looks_idle_at_composer(signing_in_frame));
+
+        let busy_frame = "\
+○ Running (curl -s localhost:8420/health) (ctrl+o to expand)
+⢿  0/5 steps · Running command...
+  ⎿  ● Claim PR and orient in worktree
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 2.2% ctx
+";
+        assert!(!agy_pane_looks_idle_at_composer(busy_frame));
+
+        let blockquote_without_composer = "\
+> quoted text from markdown output
+still loading...
+";
+        assert!(!agy_pane_looks_idle_at_composer(
+            blockquote_without_composer
+        ));
     }
 
     fn position_after(lines: &[&str], needle: &str, start: usize) -> usize {

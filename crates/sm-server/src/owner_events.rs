@@ -488,6 +488,7 @@ pub const ACTIONS: &[(&str, &str, &str, Option<&str>)] = &[
     ("GET", "/auth/session", "auth.session", None),
     ("POST", "/auth/device/google", "auth.device_login", None),
     ("POST", "/hooks/claude", "hook.claude", None),
+    ("POST", "/hooks/agy", "hook.agy", None),
     ("POST", "/hooks/tool-use", "hook.tool_use", None),
     ("POST", "/hooks/tmux-client", "hook.tmux_client", None),
     ("POST", "/hooks/context-usage", "hook.context_usage", None),

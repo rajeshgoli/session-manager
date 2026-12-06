@@ -68,9 +68,10 @@ render() {
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$INPUT" | jq -r '
       (.model.display_name // .model.id // "") as $m
-      | (.context_window.used_percentage // empty) as $p
-      | if $m != "" and ($p | tostring) != "" then "\($m) · \($p)% ctx"
-        elif ($p | tostring) != "" then "\($p)% ctx"
+      | (.context_window.used_percentage
+          | if type == "number" then (((. * 10 | round) / 10) | tostring) else "" end) as $p
+      | if $m != "" and $p != "" then "\($m) · \($p)% ctx"
+        elif $p != "" then "\($p)% ctx"
         else $m end
     ' 2>/dev/null
   fi
