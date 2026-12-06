@@ -44,6 +44,7 @@ const PLACEHOLDERS: [&str; 7] = [
 ];
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS: [&str; 3] = ["medium", "high", "xhigh"];
+const AGY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const QUEUE_LIMITS: [&str; 6] = [
     "max_running",
     "tests",
@@ -83,6 +84,7 @@ pub fn defaults() -> Value {
             "provider": "claude",
             "claude": { "model": null, "effort": null },
             "codex": { "model": null, "effort": null },
+            "agy": { "model": null, "effort": null },
             "workspace_parent": "~/projects",
             "workspaces": [
                 workspace("fractal-algo-rust"),
@@ -220,6 +222,7 @@ fn provider_settings_key(provider: &str) -> Option<&'static str> {
     match provider {
         "claude" => Some("claude"),
         "codex-fork" => Some("codex"),
+        "agy" => Some("agy"),
         _ => None,
     }
 }
@@ -457,7 +460,7 @@ fn validate_new_agent(value: &Value) -> Result<(), String> {
         let provider = agent["provider"].as_str().unwrap_or_default();
         if provider_settings_key(provider).is_none() {
             return Err(format!(
-                "agent type {name} provider must be claude or codex-fork"
+                "agent type {name} provider must be claude, codex-fork, or agy"
             ));
         }
         if agent["model"]
@@ -466,10 +469,10 @@ fn validate_new_agent(value: &Value) -> Result<(), String> {
         {
             return Err(format!("agent type {name} model must be non-empty"));
         }
-        let efforts = if provider == "claude" {
-            &CLAUDE_EFFORTS[..]
-        } else {
-            &CODEX_EFFORTS[..]
+        let efforts = match provider {
+            "claude" => &CLAUDE_EFFORTS[..],
+            "agy" => &AGY_EFFORTS[..],
+            _ => &CODEX_EFFORTS[..],
         };
         if !agent["effort"]
             .as_str()
@@ -480,11 +483,12 @@ fn validate_new_agent(value: &Value) -> Result<(), String> {
     }
     let provider = value["provider"].as_str();
     if provider_settings_key(provider.unwrap_or_default()).is_none() {
-        return Err("new_agent.provider must be claude or codex-fork".to_owned());
+        return Err("new_agent.provider must be claude, codex-fork, or agy".to_owned());
     }
     for (key, efforts) in [
         ("claude", &CLAUDE_EFFORTS[..]),
         ("codex", &CODEX_EFFORTS[..]),
+        ("agy", &AGY_EFFORTS[..]),
     ] {
         let model = &value[key]["model"];
         if !model.is_null() && model.as_str().is_none_or(|model| model.trim().is_empty()) {
@@ -1050,7 +1054,7 @@ mod tests {
             (json!({"new_agent": {"claude": {"effort": "invalid"}}}), "new_agent.claude.effort must be one of low, medium, high, xhigh, max, or null"),
             (json!({"new_agent": {"codex": {"effort": "low"}}}), "new_agent.codex.effort must be one of medium, high, xhigh, or null"),
             (json!({"new_agent": {"claude": {"model": " "}}}), "new_agent.claude.model must be a non-empty model name or null"),
-            (json!({"new_agent": {"provider": "codex"}}), "new_agent.provider must be claude or codex-fork"),
+            (json!({"new_agent": {"provider": "codex"}}), "new_agent.provider must be claude, codex-fork, or agy"),
             (json!({"new_agent": {"workspaces": ["~/projects/x"]}}), "new_agent.workspaces must be a list of absolute paths"),
             (json!({"new_agent": {"name_pattern": "{repo}-{branch}"}}), "new_agent.name_pattern uses unknown placeholder {branch}; use {ticket}, {number}, {repo}, {repo_name}, {repo_short}, {title}, {url}"),
             (json!({"new_agent": {"message_template": ""}}), "new_agent.message_template must be a non-empty string"),

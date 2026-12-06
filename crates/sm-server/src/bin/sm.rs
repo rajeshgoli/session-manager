@@ -130,6 +130,8 @@ enum Command {
     Claude(ProviderLaunchArgs),
     #[command(alias = "opencode")]
     Local(ProviderLaunchArgs),
+    #[command(alias = "antigravity")]
+    Agy(ProviderLaunchArgs),
     Codex(ProviderLaunchArgs),
     #[command(name = "codex-original", alias = "codex-stock")]
     CodexOriginal(ProviderLaunchArgs),
@@ -1173,6 +1175,12 @@ fn run() -> Result<()> {
         Command::Local(args) => launch_provider_session(
             &client,
             launch_provider_for_alias("local")?,
+            args.working_dir,
+            args.node,
+        )?,
+        Command::Agy(args) => launch_provider_session(
+            &client,
+            launch_provider_for_alias("agy")?,
             args.working_dir,
             args.node,
         )?,
@@ -4445,6 +4453,7 @@ fn launch_provider_for_alias(alias: &str) -> Result<&'static str> {
         "codex" | "codex-fork" | "codex_fork" | "codex-2" => Ok("codex-fork"),
         "codex-app" => Ok("codex-app"),
         "local" | "opencode" => Ok("opencode"),
+        "agy" | "antigravity" => Ok("agy"),
         _ => bail!("unsupported launch alias {alias}"),
     }
 }
@@ -8462,6 +8471,8 @@ mod tests {
         assert_eq!(launch_provider_for_alias("codex-app").unwrap(), "codex-app");
         assert_eq!(launch_provider_for_alias("local").unwrap(), "opencode");
         assert_eq!(launch_provider_for_alias("opencode").unwrap(), "opencode");
+        assert_eq!(launch_provider_for_alias("agy").unwrap(), "agy");
+        assert_eq!(launch_provider_for_alias("antigravity").unwrap(), "agy");
         assert!(launch_provider_for_alias("codex-legacy").is_err());
     }
 

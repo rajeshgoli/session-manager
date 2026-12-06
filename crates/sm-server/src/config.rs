@@ -55,6 +55,7 @@ pub struct AppConfig {
     pub claude: ProviderLaunchConfig,
     pub codex: ProviderLaunchConfig,
     pub codex_fork: CodexForkLaunchConfig,
+    pub agy: AgyLaunchConfig,
     pub nodes: NodesConfig,
     pub queue_runner: QueueRunnerConfig,
     pub rust_shadow: RustShadowConfig,
@@ -134,6 +135,7 @@ impl Default for AppConfig {
                 None,
             ),
             codex_fork: CodexForkLaunchConfig::default(),
+            agy: AgyLaunchConfig::default(),
             nodes: NodesConfig::default(),
             queue_runner: QueueRunnerConfig::default(),
             rust_shadow: RustShadowConfig::default(),
@@ -1397,6 +1399,36 @@ impl Default for CodexForkLaunchConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AgyLaunchConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub app_data_dir: String,
+    pub hooks_dir: String,
+    pub model_cache_ttl_seconds: u64,
+    pub fallback_models: Vec<String>,
+    pub usage_poll_interval_seconds: u64,
+}
+
+impl Default for AgyLaunchConfig {
+    fn default() -> Self {
+        Self {
+            command: "agy".to_owned(),
+            args: vec!["--dangerously-skip-permissions".to_owned()],
+            default_model: None,
+            default_effort: None,
+            app_data_dir: "~/.gemini/antigravity-cli".to_owned(),
+            hooks_dir: "~/.local/share/claude-sessions/agy-hooks".to_owned(),
+            model_cache_ttl_seconds: 60,
+            fallback_models: Vec::new(),
+            usage_poll_interval_seconds: 300,
+        }
+    }
+}
+
 fn default_message_queue_db_path() -> String {
     "~/.local/share/claude-sessions/message_queue.db".to_owned()
 }
@@ -2395,6 +2427,8 @@ struct RawConfig {
     #[serde(default)]
     codex_fork: RawCodexForkLaunchConfig,
     #[serde(default)]
+    agy: AgyLaunchConfig,
+    #[serde(default)]
     nodes: YamlValue,
     #[serde(default)]
     queue_runner: Option<QueueRunnerConfig>,
@@ -2536,6 +2570,7 @@ impl From<RawConfig> for AppConfig {
             claude,
             codex,
             codex_fork,
+            agy: raw.agy,
             nodes: nodes_config_from_yaml(raw.nodes),
             queue_runner,
             rust_shadow: raw.rust_shadow,

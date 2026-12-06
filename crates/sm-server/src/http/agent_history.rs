@@ -150,7 +150,7 @@ fn unrestorable_reason(record: &SessionRecord) -> Option<String> {
     }
     if !matches!(
         record.provider.as_str(),
-        "claude" | "codex" | "codex-fork" | "opencode"
+        "claude" | "codex" | "codex-fork" | "opencode" | "agy"
     ) {
         return Some(format!("Provider {} cannot be restored", record.provider));
     }

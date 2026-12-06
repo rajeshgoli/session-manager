@@ -1629,8 +1629,8 @@ fn validate_auto_choice(
 ) -> Result<Key, ApiError> {
     let key = ticket_key(&choice.repo, choice.number)?;
     let settings = new_agent_settings(state)?;
-    if !matches!(choice.provider.as_str(), "claude" | "codex-fork") {
-        return Err(bad_request("provider must be claude or codex-fork"));
+    if !matches!(choice.provider.as_str(), "claude" | "codex-fork" | "agy") {
+        return Err(bad_request("provider must be claude, codex-fork, or agy"));
     }
     if let Some(name) = &choice.agent_type {
         let agent = settings

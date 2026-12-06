@@ -62,7 +62,7 @@ export function HandoffPopover({ agent: given, ticket, lane, scope: initialScope
   // A ticket or lane stores only what it sets; null fields fall through to the defaults.
   const stored = scope !== 'agent';
   const setHere = value => ['enabled', 'threshold_percent', ...REVIEW_ASKS.map(([key]) => key)].some(key => value[key] !== null && value[key] !== undefined);
-  const provider = ['codex-fork', 'opencode'].includes(agent?.provider) ? agent.provider : 'claude';
+  const provider = ['codex-fork', 'opencode', 'agy'].includes(agent?.provider) ? agent.provider : 'claude';
   const base = defaults?.provider_thresholds?.[provider]?.threshold_percent;
   // The agent's own window: Claude's is 1M for a `[1m]` model, else 200k.
   // An unheld ticket has no provider yet: show only what the ticket sets.

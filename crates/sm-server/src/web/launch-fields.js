@@ -4,7 +4,7 @@ export function claudeDefaults(settings) {
   const defaults = settings?.new_agent?.claude || {};
   return { provider: 'claude', model: defaults.model || null, reasoning_effort: defaults.effort || null };
 }
-export const exactConfig = value => `${value.provider === 'claude' ? 'Claude' : value.provider === 'opencode' ? 'Local' : 'Codex'} · ${value.model || 'provider default'} · ${value.reasoning_effort || value.effort || 'default effort'}`;
+export const exactConfig = value => `${value.provider === 'claude' ? 'Claude' : value.provider === 'opencode' ? 'Local' : value.provider === 'agy' ? 'Agy' : 'Codex'} · ${value.model || 'provider default'} · ${value.reasoning_effort || value.effort || 'default effort'}`;
 /** The agent types configured in Settings › New agents. */
 export const agentTypes = settings => settings?.new_agent?.agent_types || [];
 export const typeConfig = type => ({ provider: type.provider, model: type.model, reasoning_effort: type.effort });

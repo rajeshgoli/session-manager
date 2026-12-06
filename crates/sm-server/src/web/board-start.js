@@ -33,12 +33,12 @@ export function startBody(ticket, form) {
 }
 
 export function providerDefaults(settings, provider) {
-  const saved = settings.new_agent[provider === 'claude' ? 'claude' : 'codex'] || {};
+  const saved = settings.new_agent[provider === 'claude' ? 'claude' : provider === 'agy' ? 'agy' : 'codex'] || {};
   return { provider, model: saved.model || null, reasoning_effort: saved.effort || null };
 }
 
 // Start when ready (1821 F4). Efforts match the server's agent-type check.
-export const AUTO_EFFORTS = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], 'codex-fork': ['medium', 'high', 'xhigh'] };
+export const AUTO_EFFORTS = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], 'codex-fork': ['medium', 'high', 'xhigh'], agy: ['low', 'medium', 'high', 'xhigh', 'max'] };
 export const CUSTOM = OTHER_TYPE;
 export const LAST_TYPE_KEY = 'sm-auto-start-type';
 
@@ -307,7 +307,7 @@ export function AgentFields({ form, set, settings, models, efforts = EFFORTS, re
       <div class="fld"><span class="l">Effort</span><${Seg} label="Effort" value=${form.reasoning_effort || ''}
         options=${[{ value: '', label: 'default' }, ...(efforts[form.provider] || []).map((e) => ({ value: e, label: e }))]}
         onChange=${(value) => set({ reasoning_effort: value || null })} /></div>`}` : null}
-    <div class="line"><span>${form.model || (form.provider === 'claude' ? 'Claude Code default model' : 'Codex default model')} · ${form.provider === 'opencode' ? '' : `${form.reasoning_effort || 'default effort'} · `}${form.working_dir ? homeRelative(form.working_dir) : 'no checkout'}</span></div>
+    <div class="line"><span>${form.model || (form.provider === 'claude' ? 'Claude Code default model' : form.provider === 'agy' ? 'Agy default model' : 'Codex default model')} · ${form.provider === 'opencode' ? '' : `${form.reasoning_effort || 'default effort'} · `}${form.working_dir ? homeRelative(form.working_dir) : 'no checkout'}</span></div>
     ${named}
     ${extra}
     ${reviewer ? html`<${ReviewerRow} form=${form} set=${set} />` : null}`;
