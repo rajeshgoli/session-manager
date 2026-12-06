@@ -2013,6 +2013,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/session", get(auth_session))
         .route("/auth/device/google", post(auth_device_google))
         .route("/hooks/claude", post(claude_hook))
+        .route("/hooks/agy", post(agy_hook))
         .route("/hooks/tool-use", post(tool_use_hook))
         .route("/hooks/tmux-client", post(tmux_client_hook))
         .route("/hooks/context-usage", post(context_usage_hook))
@@ -3104,7 +3105,166 @@ async fn claude_hook(
     .await
 }
 
-/// Emission stamp taken by `hooks/notify_server.sh` before it detached the curl
+fn read_agy_transcript_last_message(path: &str) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    for line in contents.lines().rev() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        if let Some(content) = value
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return Some(content.to_owned());
+        }
+    }
+    None
+}
+
+fn agy_transcript_first_line_is_system(path: &str) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut first_line = String::new();
+    if std::io::BufRead::read_line(&mut reader, &mut first_line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<Value>(&first_line)
+        .ok()
+        .and_then(|v| v.get("source").and_then(Value::as_str).map(str::to_owned))
+        .as_deref()
+        == Some("SYSTEM")
+}
+
+async fn agy_hook(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    blocking_http(move || {
+        let Some(session_id) = hook_session_id(&payload) else {
+            return Ok(Json(json!({ "status": "unknown_session" })).into_response());
+        };
+        let is_local_hook = is_local_bypass_request(&headers, Some(peer_addr), &state.config);
+        verify_hook_auth_or_secret(&state, &headers, Some(peer_addr), &session_id, "/hooks/agy")?;
+
+        let hook_event = payload
+            .get("hookEventName")
+            .or_else(|| payload.get("hook_event_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let conversation_id = payload
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let parent_conversation_id = payload
+            .get("parentConversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let transcript_path = payload
+            .get("transcriptPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let emitted_at = hook_emitted_at(&payload);
+
+        match hook_event {
+            "SessionStart" => {
+                let is_system_subagent = is_local_hook
+                    && transcript_path.is_some_and(agy_transcript_first_line_is_system);
+                let inject_handoff_path = state.session_store.apply_agy_session_start_hook(
+                    &session_id,
+                    conversation_id,
+                    parent_conversation_id,
+                    transcript_path,
+                    is_system_subagent,
+                )?;
+                let mut body = json!({ "status": "ok" });
+                if let Some(path) = inject_handoff_path {
+                    body["inject_handoff_path"] = Value::String(path);
+                }
+                return Ok(Json(body).into_response());
+            }
+            "PreInvocation" => {
+                let applied = state.session_store.apply_agy_pre_invocation_hook(
+                    &session_id,
+                    conversation_id,
+                    parent_conversation_id,
+                    emitted_at,
+                )?;
+                if applied
+                    && payload.get("invocationNum").and_then(Value::as_u64) == Some(1)
+                    && parent_conversation_id.is_none()
+                {
+                    if let Some(prompt) = payload
+                        .get("lastUserInput")
+                        .and_then(Value::as_str)
+                        .filter(|prompt| {
+                            crate::owner_messages::is_owner_typed_prompt(prompt, false)
+                        })
+                    {
+                        let queue =
+                            RetainedQueueStore::new(expand_home(&state.config.sm_send.db_path));
+                        if queue
+                            .recently_delivered_prompt(&session_id, prompt)
+                            .is_ok_and(|delivered| {
+                                crate::owner_messages::is_owner_typed_prompt(prompt, delivered)
+                            })
+                        {
+                            crate::owner_events::record_agent_prompt(
+                                &expand_home(&state.config.sm_send.db_path),
+                                &session_id,
+                            );
+                            let _ = messages::owner_answered(&state, &session_id, "agy_prompt");
+                        }
+                    }
+                }
+            }
+            "Stop" => {
+                let received_at = now_rfc3339();
+                let fully_idle = payload
+                    .get("fullyIdle")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let mut last_message = payload
+                    .get("sm_last_message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToOwned::to_owned);
+                if last_message.is_none() && is_local_hook {
+                    last_message = transcript_path.and_then(read_agy_transcript_last_message);
+                }
+                let stop_applied = state.session_store.apply_agy_stop_hook(
+                    &session_id,
+                    conversation_id,
+                    parent_conversation_id,
+                    fully_idle,
+                    last_message.as_deref(),
+                    transcript_path,
+                    Some(&received_at),
+                    emitted_at,
+                )?;
+                if stop_applied {
+                    handoff::kick_handoff(state.clone(), session_id.clone());
+                }
+            }
+            _ => {}
+        }
+
+        Ok(Json(json!({ "status": "ok" })).into_response())
+    })
+    .await
+}
 /// that delivered this payload. Absent for hook scripts predating that change.
 fn hook_emitted_at(payload: &Value) -> Option<&str> {
     payload
@@ -3223,7 +3383,9 @@ async fn context_usage_hook(
         let outcome = state
             .session_store
             .apply_context_usage_event(&event, runtime.as_ref())?;
-        if !matches!(outcome, ContextUsageOutcome::UnknownSession) {
+        if !matches!(outcome, ContextUsageOutcome::UnknownSession)
+            && payload.get("provider").and_then(Value::as_str) != Some("agy")
+        {
             if let Err(error) = state.session_store.record_claude_statusline_burn(&event) {
                 eprintln!("Claude status-line burn ingest failed: {error:#}");
             }
@@ -3315,6 +3477,19 @@ async fn tool_use_hook(
             state
                 .session_store
                 .apply_claude_pre_tool_use_hook(&session_id, Some(tool_name))?;
+        } else if hook_type == "PostToolUse"
+            && session
+                .as_ref()
+                .is_some_and(|session| session.provider.trim() == "agy")
+        {
+            state.session_store.apply_agy_post_tool_use_hook(
+                &session_id,
+                payload.get("session_id").and_then(Value::as_str),
+                payload
+                    .get("parent_conversation_id")
+                    .and_then(Value::as_str),
+                Some(tool_name),
+            )?;
         }
 
         let db_path = expand_home(&state.config.tool_logging.db_path);
@@ -3570,7 +3745,7 @@ async fn client_session_models(
     board::owner_guard(&state, request.headers(), peer, "GET", request.uri(), false)?;
     if !matches!(
         query.provider.as_str(),
-        "claude" | "codex" | "codex-fork" | "opencode"
+        "claude" | "codex" | "codex-fork" | "opencode" | "agy"
     ) {
         return Err(ApiError::Status {
             status: StatusCode::BAD_REQUEST,
@@ -11320,10 +11495,10 @@ async fn create_btw_request(
     let Some(target) = resolve_session_or_registry_role(&state, &target_identifier)? else {
         return Err(ApiError::NotFound("Target session not found"));
     };
-    if target.provider == "opencode" {
+    if matches!(target.provider.as_str(), "opencode" | "agy") {
         return Err(ApiError::Status {
             status: StatusCode::BAD_REQUEST,
-            detail: "provider opencode does not support sm what".into(),
+            detail: format!("provider {} does not support sm what", target.provider),
         });
     }
     ensure_btw_session_live(&target, "Target")?;
@@ -14195,6 +14370,21 @@ fn provider_live_activity_state(state: &AppState, session: &SessionRecord) -> Op
     if session.provider == "opencode" {
         return state.opencode_readers.activity(session);
     }
+    if session.provider.trim() == "agy" {
+        let gate = claude_hook_gate(session);
+        let pane_text = if !matches!(
+            gate,
+            ClaudeHookGate::TurnRunning | ClaudeHookGate::TurnStopped
+        ) && is_primary_node(&session.node)
+        {
+            let runtime = TmuxRuntime::from_app_config(&state.config)
+                .for_socket_name(session.tmux_socket_name.as_deref());
+            runtime.capture_pane_text(&session.tmux_session)
+        } else {
+            None
+        };
+        return agy_live_activity_state(session, pane_text.as_deref());
+    }
     if session.provider.trim() == "claude" {
         // Hook state is posted to the primary from every node, so it is answered
         // before the node check — only the pane is node-local.
@@ -14250,6 +14440,38 @@ fn provider_live_activity_state(state: &AppState, session: &SessionRecord) -> Op
         event_activity.as_ref().map(|signal| signal.activity),
         pane_title.as_deref(),
     )
+}
+
+fn agy_live_activity_state(
+    session: &SessionRecord,
+    pane_text: Option<&str>,
+) -> Option<&'static str> {
+    let gate = claude_hook_gate(session);
+    if gate == ClaudeHookGate::TurnRunning {
+        return Some("working");
+    }
+    if gate == ClaudeHookGate::TurnStopped {
+        let subagent_running = session
+            .subagents
+            .iter()
+            .any(|entry| entry.get("status").and_then(Value::as_str) == Some("running"));
+        return Some(if session.agy_background_active || subagent_running {
+            "waiting"
+        } else {
+            "idle"
+        });
+    }
+    if !is_primary_node(&session.node) {
+        return None;
+    }
+    let pane = pane_text?;
+    if crate::runtime::agy_pane_shows_active_work(pane) {
+        Some("working")
+    } else if crate::runtime::agy_pane_looks_idle_at_composer(pane) {
+        Some("idle")
+    } else {
+        None
+    }
 }
 
 fn claude_live_activity_state(
@@ -16956,7 +17178,10 @@ fn ensure_core_runtime_provider_supported(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("claude");
-    if matches!(provider, "claude" | "codex" | "codex-fork" | "opencode") {
+    if matches!(
+        provider,
+        "claude" | "codex" | "codex-fork" | "opencode" | "agy"
+    ) {
         return Ok(());
     }
     Err(ApiError::Status {
@@ -28414,6 +28639,236 @@ printf '%s' '{"models":[{"slug":"workspace-model","visibility":"list"}]}'
         assert!(html.contains("data-handoff=\"handoff-browser\""));
         assert!(html.contains("hands off at 45%") || html.contains("handoff off"));
     }
+    #[tokio::test]
+    async fn agy_hooks_isolate_subagents_and_track_fully_idle() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-hooks-subagent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.to_string_lossy().into_owned();
+        config.sm_send.db_path = dir.join("queue.db").to_string_lossy().into_owned();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let store = SessionStore::new(state_file);
+        let session = store
+            .create_core_session(
+                CreateCoreSessionRequest {
+                    id: Some("agyhook1".to_owned()),
+                    name: Some("everest".to_owned()),
+                    working_dir: Some(dir.to_string_lossy().into_owned()),
+                    provider: Some("agy".to_owned()),
+                    parent_session_id: None,
+                    node: None,
+                    initial_message: None,
+                    model: Some("gemini-4-neon-high".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                    wait: None,
+                    max_wait_seconds: None,
+                    spawn_prompt_source: None,
+                    spawn_brief: None,
+                    started_by_sm: true,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(session.provider, "agy");
+
+        let app = router(AppState::new(config));
+        let post_json = |uri: &str, body: Value| {
+            let mut req = local_request(
+                Method::POST,
+                uri,
+                Body::from(serde_json::to_vec(&body).unwrap()),
+            );
+            req.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            req
+        };
+
+        // 1. Root SessionStart binds provider_resume_id.
+        let req = post_json(
+            "/hooks/agy",
+            json!({
+                "session_manager_id": "agyhook1",
+                "hookEventName": "SessionStart",
+                "conversationId": "root-conv-1",
+                "transcriptPath": dir.join("root.jsonl").to_string_lossy(),
+                "sm_hook_emitted_at": "2026-12-06T19:00:00.000000Z"
+            }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let s = store.get_session("agyhook1").unwrap().unwrap();
+        assert_eq!(s.provider_resume_id.as_deref(), Some("root-conv-1"));
+
+        // 2. Root PreInvocation marks running.
+        let req = post_json(
+            "/hooks/agy",
+            json!({
+                "session_manager_id": "agyhook1",
+                "hookEventName": "PreInvocation",
+                "conversationId": "root-conv-1",
+                "invocationNum": 1,
+                "sm_hook_emitted_at": "2026-12-06T19:00:01.000000Z"
+            }),
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            store.get_session("agyhook1").unwrap().unwrap().status,
+            "running"
+        );
+
+        // 3. Subagent SessionStart + Stop must NOT flip root idle or overwrite resume id.
+        let req = post_json(
+            "/hooks/agy",
+            json!({
+                "session_manager_id": "agyhook1",
+                "hookEventName": "SessionStart",
+                "conversationId": "sub-conv-9",
+                "parentConversationId": "root-conv-1",
+                "transcriptPath": dir.join("sub.jsonl").to_string_lossy()
+            }),
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let req = post_json(
+            "/hooks/agy",
+            json!({
+                "session_manager_id": "agyhook1",
+                "hookEventName": "Stop",
+                "conversationId": "sub-conv-9",
+                "parentConversationId": "root-conv-1",
+                "fullyIdle": true,
+                "sm_hook_emitted_at": "2026-12-06T19:00:02.000000Z"
+            }),
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let s = store.get_session("agyhook1").unwrap().unwrap();
+        assert_eq!(s.status, "running");
+        assert_eq!(s.provider_resume_id.as_deref(), Some("root-conv-1"));
+
+        // 4. Root Stop with fullyIdle=false sets agy_background_active=true.
+        let req = post_json(
+            "/hooks/agy",
+            json!({
+                "session_manager_id": "agyhook1",
+                "hookEventName": "Stop",
+                "conversationId": "root-conv-1",
+                "fullyIdle": false,
+                "sm_hook_emitted_at": "2026-12-06T19:00:03.000000Z"
+            }),
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let s = store.get_session("agyhook1").unwrap().unwrap();
+        assert_eq!(s.status, "idle");
+        assert!(s.agy_background_active);
+
+        // 5. Root Stop with fullyIdle=true clears agy_background_active.
+        let req = post_json(
+            "/hooks/agy",
+            json!({
+                "session_manager_id": "agyhook1",
+                "hookEventName": "Stop",
+                "conversationId": "root-conv-1",
+                "fullyIdle": true,
+                "sm_last_message": "All done",
+                "sm_hook_emitted_at": "2026-12-06T19:00:04.000000Z"
+            }),
+        );
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let s = store.get_session("agyhook1").unwrap().unwrap();
+        assert_eq!(s.status, "idle");
+        assert!(!s.agy_background_active);
+
+        // 6. sm what returns 400 for agy.
+        let req = post_json("/sessions/agyhook1/what", json!({ "prompt": "status?" }));
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["detail"], "provider agy does not support sm what");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_live_activity_state_reconciles_stale_hooks_from_pane() {
+        let stale = (OffsetDateTime::now_utc() - time::Duration::seconds(300))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        let mut session = serde_json::from_value::<SessionRecord>(json!({
+            "id": "agystale1",
+            "name": "k2",
+            "working_dir": "/tmp",
+            "status": "running",
+            "provider": "agy",
+            "node": "primary",
+            "tmux_session": "sm-rust-agy-agystale1",
+            "created_at": stale,
+            "last_activity": stale,
+            "activity_hook_at": stale,
+            "activity_turn_start_hook_at": stale,
+        }))
+        .unwrap();
+        assert_eq!(claude_hook_gate(&session), ClaudeHookGate::Stale);
+
+        let busy_pane = "\
+○ Running (cargo test) (ctrl+o to expand)
+⢿  1/3 steps · Running command...
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 2.2% ctx
+";
+        assert_eq!(
+            agy_live_activity_state(&session, Some(busy_pane)),
+            Some("working")
+        );
+
+        let idle_pane = "\
+● Finished all checks.
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 2.2% ctx
+";
+        assert_eq!(
+            agy_live_activity_state(&session, Some(idle_pane)),
+            Some("idle")
+        );
+
+        // Fresh TurnStopped respects agy_background_active without needing the pane.
+        let fresh = now_rfc3339();
+        session.status = "idle".to_owned();
+        session.activity_hook_at = Some(fresh);
+        session.agy_background_active = true;
+        assert_eq!(claude_hook_gate(&session), ClaudeHookGate::TurnStopped);
+        assert_eq!(agy_live_activity_state(&session, None), Some("waiting"));
+    }
+
     include!("http/browser_terminal_tests.rs");
     include!("http/plain_terminal_tests.rs");
     include!("http/ssh_transport_tests.rs");

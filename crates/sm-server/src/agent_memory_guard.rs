@@ -51,7 +51,7 @@ const KILL_GRACE: Duration = Duration::from_secs(2);
 /// A killed PID is not reported again while it is still exiting.
 const RECENT_KILL_WINDOW: Duration = Duration::from_secs(30);
 /// Executables that are an agent harness wherever they sit in the tree.
-const HARNESS_COMMANDS: [&str; 4] = ["claude", "codex", "codex-fork", "opencode"];
+const HARNESS_COMMANDS: [&str; 5] = ["claude", "codex", "codex-fork", "opencode", "agy"];
 /// Harness helpers that are never an agent's background job: Claude keeps the
 /// Mac awake with `caffeinate`; Codex runs its REPL and code-mode hosts.
 const HELPER_COMMANDS: [&str; 3] = ["caffeinate", "codex-code-mode-host", "node_repl"];

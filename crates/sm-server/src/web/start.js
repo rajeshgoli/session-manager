@@ -10,6 +10,7 @@ const TERMINAL_TYPE = '__terminal__';
 export const EFFORTS = {
   claude: ['low', 'medium', 'high', 'max'],
   'codex-fork': ['medium', 'high', 'xhigh'],
+  agy: ['low', 'medium', 'high', 'xhigh', 'max'],
 };
 export function useLocalModel() {
   const [local, setLocal] = useState(null);
@@ -68,17 +69,17 @@ export function LocalModelField({ local, value, onChange }) {
     <select class="inp" aria-label="Model" value=${value || name || ''} onChange=${e => onChange(e.target.value)}>
       ${names.map(n => html`<option value=${n}>${n}</option>`)}</select></div>`;
 }
-const PROVIDERS = [{ value: 'claude', label: 'Claude' }, { value: 'codex-fork', label: 'Codex' }];
-/** Claude, Codex, and Local while sm knows a local model. */
+const PROVIDERS = [{ value: 'claude', label: 'Claude' }, { value: 'codex-fork', label: 'Codex' }, { value: 'agy', label: 'Agy' }];
+/** Claude, Codex, Agy, and Local while sm knows a local model. */
 export const providerOptions = local => (localModelName(local) ? [...PROVIDERS, { value: 'opencode', label: 'Local' }] : PROVIDERS);
 const OTHER = '__other__';
 const MORE = '__more__';
 const TOP_WORKSPACES = ['fractal-algo-rust', 'session-manager', 'codex-fork', 'deskbar', 'finviz', 'backup-manager'];
 
 /** Settings key for a provider's saved defaults (D4). */
-const defaultsKey = (provider) => (provider === 'claude' ? 'claude' : 'codex');
-const normalizeProvider = (provider) => (provider && provider.startsWith('codex') ? 'codex-fork' : 'claude');
-const providerDefaultModel = (provider) => (provider === 'claude' ? 'Claude Code default model' : 'Codex default model');
+const defaultsKey = (provider) => (provider === 'claude' ? 'claude' : provider === 'agy' ? 'agy' : 'codex');
+const normalizeProvider = (provider) => (provider === 'agy' ? 'agy' : provider && provider.startsWith('codex') ? 'codex-fork' : 'claude');
+const providerDefaultModel = (provider) => (provider === 'claude' ? 'Claude Code default model' : provider === 'agy' ? 'Agy default model' : 'Codex default model');
 
 /** Folders offered for a new agent: saved workspaces, project folders, then live agents' folders. */
 function workspaceChoices(settings, watch) {

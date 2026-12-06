@@ -84,6 +84,7 @@ impl Default for HandoffDefaults {
             providers: BTreeMap::from([
                 ("claude".to_owned(), true),
                 ("opencode".to_owned(), true),
+                ("agy".to_owned(), true),
                 ("codex-fork".to_owned(), false),
                 ("codex-app".to_owned(), false),
             ]),
@@ -105,6 +106,14 @@ impl Default for HandoffDefaults {
                     },
                 ),
                 (
+                    "agy".to_owned(),
+                    ProviderThresholds {
+                        threshold_percent: DEFAULT_THRESHOLD_PERCENT,
+                        reminder_percent: DEFAULT_REMINDER_PERCENT,
+                        review_floor_percent: DEFAULT_REVIEW_FLOOR_PERCENT,
+                    },
+                ),
+                (
                     "codex-fork".to_owned(),
                     ProviderThresholds {
                         threshold_percent: CODEX_THRESHOLD_PERCENT,
@@ -115,6 +124,7 @@ impl Default for HandoffDefaults {
             ]),
             window_tokens: BTreeMap::from([
                 ("claude".to_owned(), 1_000_000),
+                ("agy".to_owned(), 1_000_000),
                 ("opencode".to_owned(), 200_000),
                 ("codex-fork".to_owned(), 258_400),
             ]),

@@ -337,6 +337,27 @@ codex_fork:
   # Control client/runtime contract pin.
   event_schema_version: 2
 
+# Antigravity CLI (agy) settings
+agy:
+  # Command to spawn Antigravity CLI sessions (operator-owned, agents cannot override)
+  command: "agy"
+  # Extra CLI args passed to interactive agy sessions
+  args:
+    - "--dangerously-skip-permissions"
+  # Default model when --model is omitted (null uses agy's own default)
+  default_model: null
+  # Default effort when --effort is omitted (low | medium | high | xhigh | max)
+  default_effort: null
+  # Root containing brain/<conversationId>/.system_generated/logs/transcript.jsonl
+  app_data_dir: "~/.gemini/antigravity-cli"
+  # Path to installed sm agy hook scripts
+  hooks_dir: "~/.local/share/claude-sessions/agy-hooks"
+  # Model discovery cache TTL and fallback list if `agy models` fails
+  model_cache_ttl_seconds: 60
+  fallback_models: []
+  # Quota polling cadence (seconds) for `agy usage --json`
+  usage_poll_interval_seconds: 300
+
 # Generic auto-bootstrap config for durable service roles.
 # Prefer configuring `maintainer` here so its bootstrap prompt can live in repo
 # files and be updated without code changes.

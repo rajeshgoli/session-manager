@@ -224,19 +224,20 @@ function NewAgents({ data, retire, restart, write }) {
   const [board] = useResource('/client/board');
   const [claude] = useResource('/client/session-models?provider=claude');
   const [codex] = useResource('/client/session-models?provider=codex-fork');
+  const [agy] = useResource('/client/session-models?provider=agy');
   const patch = (key, value) => setDraft(prev => ({ ...prev, [key]: value }));
   const save = body => write('/client/settings', { new_agent: body });
   const sample = sampleTicket(board.data), rendered = preview({ ...data, ...draft }, sample);
   return html`<h2>Defaults</h2><p class="sub">Shared with the phone. Changes save when you leave a field.</p>
-    <${Field} label="Default agent" initial=${data.provider} options=${[['claude', 'Claude'], ['codex-fork', 'Codex']]}
+    <${Field} label="Default agent" initial=${data.provider} options=${[['claude', 'Claude'], ['codex-fork', 'Codex'], ['agy', 'Agy']]}
       save=${value => save({ provider: value })} />
-    <div class="settings-grid">${[['claude', 'Claude', claude, ['low', 'medium', 'high', 'max']], ['codex', 'Codex', codex, ['medium', 'high', 'xhigh']]].map(([key, name, models, efforts]) => html`<div>
-      <${Field} label=${`${name} model`} initial=${data[key].model} placeholder="Provider default" list=${`${key}-models`}
+    <div class="settings-grid">${[['claude', 'Claude', claude, ['low', 'medium', 'high', 'max']], ['codex', 'Codex', codex, ['medium', 'high', 'xhigh']], ['agy', 'Agy', agy, ['low', 'medium', 'high', 'xhigh', 'max']]].map(([key, name, models, efforts]) => html`<div>
+      <${Field} label=${`${name} model`} initial=${(data[key] || {}).model ?? null} placeholder="Provider default" list=${`${key}-models`}
         hint="Leave blank for the provider default, choose a suggestion, or enter a model name."
         save=${value => save({ [key]: { model: value.trim() || null } })} />
       <datalist id=${`${key}-models`}>${(models.data?.models || []).map(model => html`<option value=${model} />`)}</datalist>
       ${models.error ? html`<p class="sub">Model suggestions unavailable. You can still enter a model name.</p>` : null}
-      <${Field} label=${`${name} effort`} initial=${data[key].effort} options=${[['', 'Provider default'], ...efforts.map(value => [value, value])]}
+      <${Field} label=${`${name} effort`} initial=${(data[key] || {}).effort ?? null} options=${[['', 'Provider default'], ...efforts.map(value => [value, value])]}
         save=${value => save({ [key]: { effort: value || null } })} /></div>`)}</div>
     <${Field} label="Agent name" initial=${data.name_pattern} onDraft=${value => patch('name_pattern', value)} save=${value => save({ name_pattern: value })}
       hint="Placeholders: {ticket} {number} {repo} {repo_name} {repo_short} {title} {url}" />
@@ -391,6 +392,7 @@ function TerminalLimits({ data, config, write }) {
 const HANDOFF_PROVIDERS = [
   ['opencode', 'Local (opencode)', () => 'Off. Local agents keep working until their context fills.'],
   ['claude', 'Claude agents', () => 'Off. Claude agents keep working until their context fills.'],
+  ['agy', 'Agy agents', () => 'Off. Agy agents keep working until their context fills.'],
   ['codex-fork', 'Codex agents', window => `Off. Codex compacts its own context near the end of its ${window ? `${tokens(window)} ` : ''}window.`],
 ];
 // The defaults grid (sm#2294): one row per provider, these columns, each defined under the grid.
@@ -540,7 +542,7 @@ function About() {
 }
 
 // Start when ready picks one of these (1821 F1); the server checks the whole list on save.
-const TYPE_EFFORTS = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], 'codex-fork': ['medium', 'high', 'xhigh'] };
+const TYPE_EFFORTS = { claude: ['low', 'medium', 'high', 'xhigh', 'max'], 'codex-fork': ['medium', 'high', 'xhigh'], agy: ['low', 'medium', 'high', 'xhigh', 'max'] };
 const MAX_AGENT_TYPES = 8;
 export function typeProblem(rows) {
   const names = rows.map(row => row.name.trim().toLowerCase());
@@ -579,8 +581,8 @@ function AgentTypes({ types, save }) {
       ${rows.map((row, index) => html`<div class="agent-type">
         <input class="inp" aria-label="Name" value=${row.name} onInput=${e => update(index, { name: e.target.value })} />
         <select class="inp" aria-label="Provider" value=${row.provider} onChange=${e => provider(index, e.target.value)}>
-          <option value="claude">Claude</option><option value="codex-fork">Codex</option></select>
-        <input class="inp" aria-label="Model" value=${row.model} list=${row.provider === 'claude' ? 'claude-models' : 'codex-models'}
+          <option value="claude">Claude</option><option value="codex-fork">Codex</option><option value="agy">Agy</option></select>
+        <input class="inp" aria-label="Model" value=${row.model} list=${row.provider === 'claude' ? 'claude-models' : row.provider === 'agy' ? 'agy-models' : 'codex-models'}
           onInput=${e => update(index, { model: e.target.value })} />
         <select class="inp" aria-label="Effort" value=${row.effort} onChange=${e => update(index, { effort: e.target.value })}>
           ${TYPE_EFFORTS[row.provider].map(effort => html`<option value=${effort}>${effort}</option>`)}</select>

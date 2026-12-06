@@ -106,6 +106,7 @@ const SEAT_SESSION_RETRY_DELAY: Duration = Duration::from_millis(100);
 const REPARENT_REQUEST_TTL_HOURS: i64 = 24;
 const POEM_NAMES: &str = "ozymandias kubla-khan dover-beach the-raven invictus jabberwocky ulysses tintern-abbey the-tyger annabel-lee daffodils ode-to-autumn fern-hill birches mending-wall still-i-rise the-lake-isle byzantium the-lamb lycidas the-eagle crossing-the-bar the-kraken the-listeners adlestrop pied-beauty the-windhover gods-grandeur the-wild-swans prufrock digging the-fish one-art the-moose wild-geese the-summer-day the-flea the-garden the-prelude bright-star la-belle-dame to-a-skylark the-cloud lady-of-shalott my-last-duchess the-owl stopping-by-woods fire-and-ice nothing-gold red-wheelbarrow anecdote-of-the-jar thirteen-ways richard-cory chicago fog harlem sympathy o-captain i-wandered-lonely the-solitary-reaper the-second-coming endymion the-snow-man the-good-morrow meghaduta kumarasambhava raghuvamsha ritusamhara gita-govinda amaru-shataka niti-shataka vairagya-shataka buddhacharita saundarananda kiratarjuniya shishupala-vadha naishadha-charita soundarya-lahari bhaja-govindam shiva-tandava vikramarjuna-vijaya adi-purana gadayuddha harishchandra-kavya jaimini-bharata ramayana-darshanam naaku-tanti sakhigeetha bhumi-geeta mysuru-mallige gitanjali rubaiyat masnavi shahnameh the-guest-house shikwa thirukkural silappatikaram yaadhum-oore kalevala gilgamesh beowulf the-odyssey the-aeneid metamorphoses inferno the-prophet tao-te-ching quiet-night-thought spring-view narrow-road the-panther duino-elegies erlkonig ode-to-joy le-lac the-albatross the-bronze-horseman romance-sonambulo ode-to-tomatoes song-of-myself the-waste-land howl";
 const STAR_NAMES: &str = "vega rigel sirius altair deneb polaris capella arcturus aldebaran antares betelgeuse procyon spica regulus castor pollux canopus achernar fomalhaut bellatrix mira algol alcor mizar dubhe merak alioth alkaid shaula sadr albireo alnilam alnitak mintaka saiph hadar acrux mimosa markab scheat alpheratz hamal menkar nunki kochab thuban denebola algieba elnath alhena wezen adhara avior suhail orion lyra cygnus carina perseus draco auriga pleiades hyades andromeda ashwini bharani krittika rohini mrigashira ardra punarvasu pushya ashlesha magha purva-phalguni uttara-phalguni hasta chitra swati vishakha anuradha jyeshtha mula purva-ashadha uttara-ashadha shravana dhanishta shatabhisha purva-bhadrapada uttara-bhadrapada revati";
+const PEAK_NAMES: &str = "everest lhotse makalu cho-oyu dhaulagiri manaslu annapurna kanchenjunga nanga-parbat gasherbrum broad-peak shishapangma nanda-devi kamet trishul chaukhamba kedarnath bandarpunch shivling gangotri kailash machapuchare ama-dablam pumori baruntse thamserku kangtega lobuche island-peak chomolhari gangkhar-puensum rakaposhi masherbrum muztagh-ata kongur-tagh minya-konka namcha-barwa anamudi doddabetta mullayanagiri kudremukh pushpagiri brahmagiri agastyamala chembra banasura sahyadri kalsubai harishchandragad mahabaleshwar nandi-hills tirumala mont-blanc matterhorn eiger jungfrau monch monte-rosa bernina piz-palu grossglockner zugspitze marmolada tre-cime gran-paradiso pelvoux barre-des-ecrins olympus parnassus etna vesuvius stromboli mulhacen aneto teide ben-nevis snowdon galdhopiggen kebnekaise kirkjufell hvannadalshnukur elbrus kazbek ararat damavand toubkal kilimanjaro mount-kenya meru stanley ras-dashen drakensberg fuji kita-dake hotaka yari tsurugi tateyama daisetsu hallasan yushan kinabalu puncak-jaya rinjani bromo semeru merapi aoraki taranaki ruapehu kosciuszko denali logan st-elias rainier shasta whitney hood baker adams elbert pikes-peak longs-peak grand-teton robson orizaba popocatepetl iztaccihuatl aconcagua huascaran alpamayo fitz-roy cerro-torre paine-grande cotopaxi chimborazo illimani sajama ojos-del-salado roraima mauna-kea mauna-loa haleakala erebus vinson";
 static STATE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default)]
@@ -2739,6 +2740,356 @@ impl SessionStore {
         session.insert("agent_task_completed_at".to_owned(), Value::Null);
         self.write_raw_json_value(&state)?;
         Ok(true)
+    }
+
+    /// Classify an incoming agy hook's conversation against the seat's root
+    /// conversation ID so built-in subagents never mutate root seat state.
+    pub fn apply_agy_session_start_hook(
+        &self,
+        session_id: &str,
+        conversation_id: Option<&str>,
+        parent_conversation_id: Option<&str>,
+        transcript_path: Option<&str>,
+        transcript_is_system_subagent: bool,
+    ) -> Result<Option<String>> {
+        let session_id = session_id.trim();
+        let Some(conv_id) = conversation_id.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        if session_id.is_empty() {
+            return Ok(None);
+        }
+        let seat_append;
+        let mut inject_handoff_path = None;
+        {
+            let _guard = self.write_guard()?;
+            let mut state = self.load_raw_json_value()?;
+            let is_launching = has_active_runtime_launch(&state, session_id)?;
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let Some(session) = session_object_mut(sessions, session_id) else {
+                return Ok(None);
+            };
+            let retired = completion_status_is_retired(
+                json_text(session.get("completion_status")).as_deref(),
+            );
+            if raw_session_is_stopped(session) && (!is_launching || retired) {
+                return Ok(None);
+            }
+            let stored_root = json_text(session.get("provider_resume_id"));
+            let awaiting_clear = session
+                .get("agy_awaiting_clear_rebind")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_explicit_subagent = parent_conversation_id
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty());
+            let is_running = json_text(session.get("status")).as_deref() == Some("running");
+            let is_subagent = if is_explicit_subagent {
+                true
+            } else if stored_root.is_none()
+                || awaiting_clear
+                || stored_root.as_deref() == Some(conv_id)
+            {
+                false
+            } else {
+                is_running || transcript_is_system_subagent
+            };
+
+            seat_append = Some((conv_id.to_owned(), transcript_path.map(ToOwned::to_owned)));
+
+            if is_subagent {
+                let now = now_rfc3339();
+                let subagents = session
+                    .entry("subagents".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = subagents.as_array_mut() {
+                    if !arr.iter().any(|entry| {
+                        entry.get("agent_id").and_then(Value::as_str) == Some(conv_id)
+                            && entry.get("status").and_then(Value::as_str) == Some("running")
+                    }) {
+                        arr.push(json!({
+                            "agent_id": conv_id,
+                            "agent_type": "agy-subagent",
+                            "status": "running",
+                            "started_at": now,
+                        }));
+                    }
+                }
+            } else {
+                let rebinding = stored_root.as_deref().is_some_and(|root| root != conv_id);
+                session.insert(
+                    "provider_resume_id".to_owned(),
+                    Value::String(conv_id.to_owned()),
+                );
+                if let Some(path) = transcript_path.map(str::trim).filter(|v| !v.is_empty()) {
+                    session.insert("transcript_path".to_owned(), Value::String(path.to_owned()));
+                }
+                session.insert("agy_awaiting_clear_rebind".to_owned(), Value::Bool(false));
+                if rebinding {
+                    session.insert("agy_background_active".to_owned(), Value::Bool(false));
+                    session.insert("context_warning_sent".to_owned(), Value::Bool(false));
+                    session.insert("context_critical_sent".to_owned(), Value::Bool(false));
+                    session.insert("context_compaction_active".to_owned(), Value::Bool(false));
+                }
+                if let Some(path) = json_text(session.get("last_handoff_path")) {
+                    if rebinding {
+                        inject_handoff_path = Some(path);
+                    }
+                }
+            }
+            self.write_raw_json_value(&state)?;
+        }
+        if let Some((conv, path)) = seat_append {
+            self.append_seat_session(session_id, "agy", &conv, path.as_deref());
+        }
+        Ok(inject_handoff_path)
+    }
+
+    pub fn apply_agy_pre_invocation_hook(
+        &self,
+        session_id: &str,
+        conversation_id: Option<&str>,
+        parent_conversation_id: Option<&str>,
+        emitted_at: Option<&str>,
+    ) -> Result<bool> {
+        let session_id = session_id.trim();
+        if session_id.is_empty()
+            || parent_conversation_id
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty())
+        {
+            return Ok(false);
+        }
+        let _guard = self.write_guard()?;
+        let mut state = self.load_raw_json_value()?;
+        let sessions = ensure_sessions_array_mut(&mut state)?;
+        let Some(session) = session_object_mut(sessions, session_id) else {
+            return Ok(false);
+        };
+        if raw_session_is_stopped(session) {
+            return Ok(false);
+        }
+        if let (Some(stored_root), Some(conv_id)) = (
+            json_text(session.get("provider_resume_id")),
+            conversation_id.map(str::trim).filter(|v| !v.is_empty()),
+        ) {
+            if stored_root != conv_id {
+                return Ok(false);
+            }
+        }
+        let superseded = match (
+            emitted_at,
+            json_text(session.get("activity_hook_emitted_at")),
+        ) {
+            (Some(emitted_at), Some(stored)) => timestamp_is_after(&stored, emitted_at),
+            _ => false,
+        };
+        if superseded {
+            return Ok(false);
+        }
+        let now = now_rfc3339();
+        session.insert("status".to_owned(), Value::String("running".to_owned()));
+        session.insert("agy_background_active".to_owned(), Value::Bool(false));
+        session.insert("last_activity".to_owned(), Value::String(now.clone()));
+        session.insert("activity_hook_at".to_owned(), Value::String(now.clone()));
+        session.insert("activity_turn_start_hook_at".to_owned(), Value::String(now));
+        session.insert(
+            "activity_hook_emitted_at".to_owned(),
+            emitted_at.map_or(Value::Null, |at| Value::String(at.to_owned())),
+        );
+        session.insert("agent_task_completed_at".to_owned(), Value::Null);
+        self.write_raw_json_value(&state)?;
+        Ok(true)
+    }
+
+    pub fn apply_agy_post_tool_use_hook(
+        &self,
+        session_id: &str,
+        conversation_id: Option<&str>,
+        parent_conversation_id: Option<&str>,
+        tool_name: Option<&str>,
+    ) -> Result<bool> {
+        let session_id = session_id.trim();
+        if session_id.is_empty()
+            || parent_conversation_id
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty())
+        {
+            return Ok(false);
+        }
+        let _guard = self.write_guard()?;
+        let mut state = self.load_raw_json_value()?;
+        let sessions = ensure_sessions_array_mut(&mut state)?;
+        let Some(session) = session_object_mut(sessions, session_id) else {
+            return Ok(false);
+        };
+        if raw_session_is_stopped(session) {
+            return Ok(false);
+        }
+        if let (Some(stored_root), Some(conv_id)) = (
+            json_text(session.get("provider_resume_id")),
+            conversation_id.map(str::trim).filter(|v| !v.is_empty()),
+        ) {
+            if stored_root != conv_id {
+                return Ok(false);
+            }
+        }
+        let now = now_rfc3339();
+        session.insert("last_activity".to_owned(), Value::String(now.clone()));
+        session.insert("activity_hook_at".to_owned(), Value::String(now.clone()));
+        if let Some(tool_name) = tool_name.map(str::trim).filter(|v| !v.is_empty()) {
+            session.insert(
+                "last_tool_name".to_owned(),
+                Value::String(tool_name.to_owned()),
+            );
+            session.insert("last_tool_call".to_owned(), Value::String(now));
+        }
+        self.write_raw_json_value(&state)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)] // distinct fields of the agy Stop hook payload
+    pub fn apply_agy_stop_hook(
+        &self,
+        session_id: &str,
+        conversation_id: Option<&str>,
+        parent_conversation_id: Option<&str>,
+        fully_idle: bool,
+        last_message: Option<&str>,
+        transcript_path: Option<&str>,
+        received_at: Option<&str>,
+        emitted_at: Option<&str>,
+    ) -> Result<bool> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Ok(false);
+        }
+        let conv_id = conversation_id.map(str::trim).filter(|v| !v.is_empty());
+        let is_explicit_subagent = parent_conversation_id
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
+        let mut seat_append = None;
+        let mut record_turn = None;
+        let mut applied_root_idle = false;
+        {
+            let _guard = self.write_guard()?;
+            let mut state = self.load_raw_json_value()?;
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let Some(session) = session_object_mut(sessions, session_id) else {
+                return Ok(false);
+            };
+            if let Some(conv) = conv_id {
+                seat_append = Some((conv.to_owned(), transcript_path.map(ToOwned::to_owned)));
+            }
+            if raw_session_is_stopped(session) {
+                drop(_guard);
+                if let Some((conv, path)) = seat_append {
+                    self.append_seat_session(session_id, "agy", &conv, path.as_deref());
+                }
+                return Ok(false);
+            }
+            let stored_root = json_text(session.get("provider_resume_id"));
+            let is_subagent = is_explicit_subagent
+                || match (stored_root.as_deref(), conv_id) {
+                    (Some(root), Some(conv)) => root != conv,
+                    _ => false,
+                };
+            if is_subagent {
+                if let Some(conv) = conv_id {
+                    let now = now_rfc3339();
+                    if let Some(arr) = session.get_mut("subagents").and_then(Value::as_array_mut) {
+                        for entry in arr.iter_mut() {
+                            if entry.get("agent_id").and_then(Value::as_str) == Some(conv)
+                                && entry.get("status").and_then(Value::as_str) == Some("running")
+                            {
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.insert(
+                                        "status".to_owned(),
+                                        Value::String("completed".to_owned()),
+                                    );
+                                    obj.insert(
+                                        "completed_at".to_owned(),
+                                        Value::String(now.clone()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    self.write_raw_json_value(&state)?;
+                }
+            } else {
+                if stored_root.is_none() {
+                    if let Some(conv) = conv_id {
+                        session.insert(
+                            "provider_resume_id".to_owned(),
+                            Value::String(conv.to_owned()),
+                        );
+                    }
+                }
+                if let Some(path) = transcript_path.map(str::trim).filter(|v| !v.is_empty()) {
+                    session.insert("transcript_path".to_owned(), Value::String(path.to_owned()));
+                }
+                let superseded_by_emission = match (
+                    emitted_at,
+                    json_text(session.get("activity_hook_emitted_at")),
+                ) {
+                    (Some(emitted_at), Some(stored)) => timestamp_is_after(&stored, emitted_at),
+                    _ => false,
+                };
+                let superseded_by_arrival = received_at.is_some_and(|received_at| {
+                    json_text(session.get("activity_hook_at"))
+                        .is_some_and(|stored| timestamp_is_after(&stored, received_at))
+                });
+                let superseded = superseded_by_emission || superseded_by_arrival;
+                let previous_end = json_text(session.get("activity_hook_at"))
+                    .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok());
+                let turn_started = json_text(session.get("activity_turn_start_hook_at"))
+                    .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok())
+                    .filter(|started| previous_end.is_none_or(|end| *started >= end));
+                let reply_timing = if superseded {
+                    crate::turn_messages::ReplyTiming::Unknown
+                } else if let Some(started) = turn_started {
+                    crate::turn_messages::ReplyTiming::Started(started)
+                } else {
+                    crate::turn_messages::ReplyTiming::AtMessage
+                };
+                if let Some(last_message) = last_message.map(str::trim).filter(|v| !v.is_empty()) {
+                    let summary = last_message.chars().take(120).collect::<String>();
+                    session.insert("last_action_summary".to_owned(), Value::String(summary));
+                    record_turn = Some((last_message.to_owned(), reply_timing));
+                }
+                if !superseded {
+                    let now = now_rfc3339();
+                    let turns = session
+                        .get("turns_completed")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    session.insert("turns_completed".to_owned(), json!(turns + 1));
+                    session.insert("status".to_owned(), Value::String("idle".to_owned()));
+                    session.insert("agy_background_active".to_owned(), Value::Bool(!fully_idle));
+                    session.insert("last_activity".to_owned(), Value::String(now.clone()));
+                    session.insert("activity_hook_at".to_owned(), Value::String(now));
+                    session.insert(
+                        "activity_hook_emitted_at".to_owned(),
+                        emitted_at.map_or(Value::Null, |at| Value::String(at.to_owned())),
+                    );
+                    session.insert("agent_status_text".to_owned(), Value::Null);
+                    session.insert("agent_status_at".to_owned(), Value::Null);
+                    applied_root_idle = fully_idle;
+                }
+                self.write_raw_json_value(&state)?;
+            }
+        }
+        if let Some((last_message, reply_timing)) = record_turn {
+            let at = emitted_at
+                .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+                .unwrap_or_else(OffsetDateTime::now_utc);
+            self.record_turn_message(session_id, "agy", at, reply_timing, &last_message);
+        }
+        if let Some((conv, path)) = seat_append {
+            self.append_seat_session(session_id, "agy", &conv, path.as_deref());
+        }
+        Ok(applied_root_idle)
     }
 
     pub fn capture_output(&self, session_id: &str, lines: usize) -> Result<Option<String>> {
@@ -5592,7 +5943,9 @@ impl SessionStore {
             );
         }
         let mut current_record = serde_json::from_value::<SessionRecord>(session.clone())?;
-        current_record.provider_resume_id = record.provider_resume_id.clone();
+        if let Some(provider_resume_id) = record.provider_resume_id.clone() {
+            current_record.provider_resume_id = Some(provider_resume_id);
+        }
         current_record.status = "running".to_owned();
         current_record.stopped_at = None;
         current_record.last_activity = now_rfc3339();
@@ -6252,6 +6605,11 @@ impl SessionStore {
             let codex_fork_spec = (provider == "codex-fork")
                 .then(|| codex_fork_spec_for_session_raw(session_id, session))
                 .transpose()?;
+            if provider == "agy" {
+                session.insert("agy_awaiting_clear_rebind".to_owned(), Value::Bool(true));
+                session.insert("agy_background_active".to_owned(), Value::Bool(false));
+                self.write_raw_json_value(&state)?;
+            }
             (
                 tmux_session,
                 session_socket_name,
@@ -6634,7 +6992,10 @@ impl SessionStore {
             drop(_guard);
             return self.restore_opencode_session_with_runtime(session_id, runtime);
         }
-        if !matches!(record.provider.as_str(), "claude" | "codex" | "codex-fork") {
+        if !matches!(
+            record.provider.as_str(),
+            "claude" | "codex" | "codex-fork" | "agy"
+        ) {
             return Ok(Some(CoreRestoreOutcome::UnsupportedProvider(
                 record.provider,
             )));
@@ -9907,6 +10268,8 @@ impl SessionStore {
             provider_resume_id: None,
             opencode: None,
             provider_event_cursor: None,
+            agy_awaiting_clear_rebind: false,
+            agy_background_active: false,
             transcript_path: None,
             codex_thread_id: None,
             forked_from_session_id: None,
@@ -15286,6 +15649,7 @@ fn generated_session_name(
     let list = match provider {
         "claude" => POEM_NAMES,
         "codex" | "codex-fork" | "codex-app" | "opencode" => STAR_NAMES,
+        "agy" => PEAK_NAMES,
         _ => return None,
     };
     let names = list.split_whitespace().collect::<Vec<_>>();
@@ -16189,6 +16553,13 @@ fn validate_json_parent_route(
         );
     }
     Ok(())
+}
+
+fn has_active_runtime_launch(state: &Value, session_id: &str) -> Result<bool> {
+    Ok(session_runtime_launch_records(state)?.iter().any(|launch| {
+        launch.session_id == session_id
+            && matches!(launch.status.as_str(), "prepared" | "launching")
+    }))
 }
 
 fn session_runtime_launch_records(state: &Value) -> Result<Vec<SessionRuntimeLaunchRecord>> {
@@ -17822,6 +18193,10 @@ pub struct SessionRecord {
     pub opencode: Option<crate::opencode::RuntimeBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_event_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agy_awaiting_clear_rebind: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agy_background_active: bool,
     #[serde(default)]
     pub transcript_path: Option<String>,
     #[serde(default)]
@@ -18718,7 +19093,10 @@ fn default_context_monitor_notify_source() -> String {
 /// Codex compaction is deliberately not a reason to enroll an unmeasurable
 /// session, nor does enrollment authorize any rotation.
 fn provider_has_measured_context_gauge(provider: &str) -> bool {
-    matches!(provider.trim(), "claude" | "codex-fork" | "opencode")
+    matches!(
+        provider.trim(),
+        "claude" | "codex-fork" | "opencode" | "agy"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18929,6 +19307,7 @@ mod tests {
             ("claude", POEM_NAMES),
             ("codex-fork", STAR_NAMES),
             ("opencode", STAR_NAMES),
+            ("agy", PEAK_NAMES),
         ] {
             let record = store
                 .build_core_session_record(&[], &naming_request(provider, None), None, false, None)
@@ -18998,9 +19377,121 @@ mod tests {
     }
 
     #[test]
+    fn agy_session_start_binds_during_provisional_launch_and_ignores_stopped_sessions() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-provisional-start-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let store = SessionStore::new(state_file.clone());
+        let now = now_rfc3339();
+        let initial_state = json!({
+            "sessions": [{
+                "id": "agyprov1",
+                "name": "lhotse",
+                "working_dir": dir.to_string_lossy(),
+                "status": "stopped",
+                "provider": "agy",
+                "node": "primary",
+                "tmux_session": "sm-rust-agy-agyprov1",
+                "created_at": now,
+                "last_activity": now,
+                "stopped_at": now,
+            }],
+            "session_runtime_launches": []
+        });
+        std::fs::write(
+            &state_file,
+            serde_json::to_vec_pretty(&initial_state).unwrap(),
+        )
+        .unwrap();
+
+        // Without an active launch record, a stopped session ignores SessionStart.
+        store
+            .apply_agy_session_start_hook(
+                "agyprov1",
+                Some("conv-ignored"),
+                None,
+                Some("/tmp/ignored.jsonl"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_session("agyprov1")
+                .unwrap()
+                .unwrap()
+                .provider_resume_id,
+            None
+        );
+
+        // With an active launching record, provisional SessionStart binds provider_resume_id.
+        let mut raw = store.load_raw_json_value().unwrap();
+        raw["session_runtime_launches"] = json!([{
+            "id": "launch-1",
+            "operation_kind": "create",
+            "session_id": "agyprov1",
+            "tmux_session": "sm-rust-agy-agyprov1",
+            "working_dir": dir.to_string_lossy(),
+            "log_file": dir.join("agy.log").to_string_lossy(),
+            "provider": "agy",
+            "credential_sha256": "test-cred-sha256",
+            "status": "launching",
+            "created_at": now,
+            "updated_at": now,
+        }]);
+        store.write_raw_json_value(&raw).unwrap();
+
+        store
+            .apply_agy_session_start_hook(
+                "agyprov1",
+                Some("conv-provisional"),
+                None,
+                Some("/tmp/provisional.jsonl"),
+                false,
+            )
+            .unwrap();
+        let bound = store.get_session("agyprov1").unwrap().unwrap();
+        assert_eq!(
+            bound.provider_resume_id.as_deref(),
+            Some("conv-provisional")
+        );
+        assert_eq!(
+            bound.transcript_path.as_deref(),
+            Some("/tmp/provisional.jsonl")
+        );
+
+        // A retired session rejects SessionStart even if a launch record still says launching.
+        let mut raw = store.load_raw_json_value().unwrap();
+        raw["sessions"][0]["completion_status"] = json!("retired");
+        store.write_raw_json_value(&raw).unwrap();
+        store
+            .apply_agy_session_start_hook(
+                "agyprov1",
+                Some("conv-after-retire"),
+                None,
+                Some("/tmp/after-retire.jsonl"),
+                false,
+            )
+            .unwrap();
+        let after_retire = store.get_session("agyprov1").unwrap().unwrap();
+        assert_eq!(
+            after_retire.provider_resume_id.as_deref(),
+            Some("conv-provisional")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn generated_names_spread_evenly_over_free_names() {
         let now = OffsetDateTime::now_utc();
-        for list in [POEM_NAMES, STAR_NAMES] {
+        for list in [POEM_NAMES, STAR_NAMES, PEAK_NAMES] {
             let all = list.split_whitespace().collect::<Vec<_>>();
             assert_eq!(
                 all.iter().collect::<BTreeSet<_>>().len(),
@@ -21598,6 +22089,8 @@ sleep 30
             provider_resume_id: None,
             opencode: None,
             provider_event_cursor: None,
+            agy_awaiting_clear_rebind: false,
+            agy_background_active: false,
             transcript_path: None,
             codex_thread_id: None,
             forked_from_session_id: None,

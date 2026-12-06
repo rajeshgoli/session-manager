@@ -20,7 +20,7 @@ use crate::work_claims::worktrees::{
 
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// Providers History can restore; others are never auto-retired.
-const RESTORABLE_PROVIDERS: [&str; 4] = ["claude", "codex", "codex-fork", "opencode"];
+const RESTORABLE_PROVIDERS: [&str; 5] = ["claude", "codex", "codex-fork", "opencode", "agy"];
 /// How long an agent another agent spawned stays idle before it retires.
 pub(crate) const CHILD_IDLE_MINUTES: u64 = 10;
 

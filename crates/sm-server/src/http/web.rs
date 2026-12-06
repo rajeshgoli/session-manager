@@ -297,7 +297,9 @@ mod tests {
         // per-notification read state (#2717) add under 2 KiB.
         // main at f327ed9 had reached 551.6 KiB unbudgeted; the restart
         // banner's tmux headline (#2735) adds under 0.1 KiB.
-        const BUDGET: usize = 552 * 1024;
+        // Bootstrap agy provider UI (provider picker, defaults, badges,
+        // handoff) adds ~1 KiB.
+        const BUDGET: usize = 554 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",

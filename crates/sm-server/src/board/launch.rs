@@ -14,9 +14,9 @@ pub struct Config {
 impl Config {
     pub fn validate(&self) -> Option<&'static str> {
         let efforts: &[&str] = match self.provider.as_str() {
-            "claude" => &["low", "medium", "high", "xhigh", "max"],
+            "claude" | "agy" => &["low", "medium", "high", "xhigh", "max"],
             "codex-fork" => &["medium", "high", "xhigh"],
-            _ => return Some("Provider must be Claude or Codex"),
+            _ => return Some("Provider must be Claude, Codex, or Agy"),
         };
         if self.model.as_ref().is_some_and(|s| s.trim().is_empty()) {
             return Some("Model must be nonempty or null");

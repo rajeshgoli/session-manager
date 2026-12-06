@@ -387,7 +387,7 @@ export function AgentCard({ agent, now, onAnswered, onRetired, onOpen = () => op
       ${linked ? iconButton('Open in Claude', 'external', () => openInClaude(agent)) : null}
     </span>
     ${title ? html`<span class="ttl" title=${title}>${title}</span>` : null}
-    <span class="ln"><span class=${`prov ${isShell(agent) ? 'muted' : agent.provider === 'opencode' ? 'local' : codex ? 'codex' : 'claude'}`}>${isShell(agent) ? 'TERMINAL' : providerLabel(agent.provider).toUpperCase()}</span>
+    <span class="ln"><span class=${`prov ${isShell(agent) ? 'muted' : agent.provider === 'opencode' ? 'local' : agent.provider === 'agy' ? 'agy' : codex ? 'codex' : 'claude'}`}>${isShell(agent) ? 'TERMINAL' : providerLabel(agent.provider).toUpperCase()}</span>
       ${isShell(agent) ? null : html`<span class="tk"> ${ticketText(agent)}</span>`}
       ${agent.repo ? html`<span class="repo"> ${basename(agent.repo)}</span>` : null}</span>
     <${Facts} agent=${agent} now=${now} onAnswered=${onAnswered} onRetired=${onRetired} cardSection=${section} />

@@ -95,6 +95,15 @@ pub struct TmuxRuntime {
     codex_fork_default_model: Option<String>,
     codex_fork_event_schema_version: u32,
     codex_fork_control_tmux_fallback_enabled: bool,
+    agy_command: String,
+    agy_args: Vec<String>,
+    agy_default_model: Option<String>,
+    agy_default_effort: Option<String>,
+    agy_app_data_dir: PathBuf,
+    agy_hooks_dir: PathBuf,
+    agy_model_cache_ttl_seconds: u64,
+    agy_fallback_models: Vec<String>,
+    agy_state_dir: Option<PathBuf>,
     tmux_native_scrollback: bool,
     tmux_history_limit: Option<u64>,
     prompt_mode: String,
@@ -324,6 +333,15 @@ impl TmuxRuntime {
             codex_fork_default_model: None,
             codex_fork_event_schema_version: 2,
             codex_fork_control_tmux_fallback_enabled: true,
+            agy_command: "agy".to_owned(),
+            agy_args: vec!["--dangerously-skip-permissions".to_owned()],
+            agy_default_model: None,
+            agy_default_effort: None,
+            agy_app_data_dir: crate::sessions::expand_home("~/.gemini/antigravity-cli"),
+            agy_hooks_dir: crate::sessions::expand_home("~/.local/share/claude-sessions/agy-hooks"),
+            agy_model_cache_ttl_seconds: 60,
+            agy_fallback_models: Vec::new(),
+            agy_state_dir: None,
             tmux_native_scrollback: config.tmux_native_scrollback.unwrap_or(false),
             tmux_history_limit: config.tmux_history_limit.filter(|value| *value > 0),
             prompt_mode: config
@@ -412,6 +430,17 @@ impl TmuxRuntime {
         runtime.codex_fork_event_schema_version = config.codex_fork.event_schema_version;
         runtime.codex_fork_control_tmux_fallback_enabled =
             config.codex_fork.control_tmux_fallback_enabled;
+        runtime.agy_command = config.agy.command.clone();
+        runtime.agy_args = config.agy.args.clone();
+        runtime.agy_default_model = config.agy.default_model.clone();
+        runtime.agy_default_effort = config.agy.default_effort.clone();
+        runtime.agy_app_data_dir = crate::sessions::expand_home(&config.agy.app_data_dir);
+        runtime.agy_hooks_dir = crate::sessions::expand_home(&config.agy.hooks_dir);
+        runtime.agy_model_cache_ttl_seconds = config.agy.model_cache_ttl_seconds;
+        runtime.agy_fallback_models = config.agy.fallback_models.clone();
+        runtime.agy_state_dir = crate::sessions::expand_home(&config.paths.state_file)
+            .parent()
+            .map(Path::to_path_buf);
         runtime
     }
 
@@ -543,6 +572,9 @@ impl TmuxRuntime {
                 "opus[1m]".into(),
                 "haiku".into(),
             ]);
+        }
+        if provider == "agy" {
+            return self.agy_session_models(working_dir, timeout);
         }
         let (executable_name, arguments) = match provider {
             "codex" => (&self.codex_command, &self.codex_args),
@@ -926,6 +958,10 @@ impl TmuxRuntime {
                 }
                 "codex" => {
                     runtime.codex_args = prepend_arg_pair("resume", resume_id, &runtime.codex_args);
+                }
+                "agy" => {
+                    runtime.agy_args.push("--conversation".to_owned());
+                    runtime.agy_args.push(resume_id.to_owned());
                 }
                 _ => {}
             };
@@ -1588,6 +1624,7 @@ impl TmuxRuntime {
             "codex" | "codex-fork" => self.codex_composer_is_ready(tmux_session, None),
             "claude" => self.claude_empty_composer_pane(tmux_session).is_some(),
             "opencode" => self.opencode_input_ready(tmux_session).unwrap_or(false),
+            "agy" => self.agy_composer_is_ready(tmux_session),
             _ => false,
         }
     }
@@ -1765,6 +1802,7 @@ impl TmuxRuntime {
             "claude" => command_parts(&self.claude_command, &self.claude_args),
             "codex" => command_parts(&self.codex_command, &self.codex_args),
             "codex-fork" => self.codex_fork_command_parts(spec)?,
+            "agy" => self.agy_command_parts(spec)?,
             provider => bail!("Rust runtime does not support provider {provider}"),
         };
         if spec.provider == "claude" {
@@ -1794,6 +1832,11 @@ impl TmuxRuntime {
                         .as_deref()
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
+                } else if spec.provider == "agy" {
+                    self.agy_default_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
                 } else {
                     None
                 }
@@ -1802,13 +1845,23 @@ impl TmuxRuntime {
             parts.push("--model".to_owned());
             parts.push(shell_quote(model));
         }
-        if let Some(effort) = spec
+        let effort = spec
             .reasoning_effort
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-        {
-            if spec.provider == "claude" {
+            .or_else(|| {
+                if spec.provider == "agy" {
+                    self.agy_default_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                } else {
+                    None
+                }
+            });
+        if let Some(effort) = effort {
+            if matches!(spec.provider.as_str(), "claude" | "agy") {
                 parts.push("--effort".to_owned());
                 parts.push(shell_quote(effort));
             } else {
@@ -1823,8 +1876,13 @@ impl TmuxRuntime {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                parts.push("--".to_owned());
-                parts.push(shell_quote(initial_message));
+                if spec.provider == "agy" {
+                    parts.push("--prompt-interactive".to_owned());
+                    parts.push(shell_quote(initial_message));
+                } else {
+                    parts.push("--".to_owned());
+                    parts.push(shell_quote(initial_message));
+                }
             }
         }
         Ok(parts.join(" "))
@@ -1844,6 +1902,151 @@ impl TmuxRuntime {
             shell_quote_path(&control_socket_path),
         ]);
         Ok(parts)
+    }
+
+    fn agy_command_parts(&self, spec: &TmuxSessionSpec) -> Result<Vec<String>> {
+        let executable =
+            resolve_agy_launch_command(&self.agy_command, Path::new(&spec.working_dir))?;
+        let executable_str = executable.to_string_lossy().into_owned();
+        let mut parts = executable_command_parts(&executable_str, &self.agy_args);
+        if let Some(settings_path) = self.ensure_agy_session_settings_file()? {
+            parts.push("--settings".to_owned());
+            parts.push(shell_quote_path(&settings_path));
+        }
+        Ok(parts)
+    }
+
+    fn ensure_agy_session_settings_file(&self) -> Result<Option<PathBuf>> {
+        let Some(state_dir) = &self.agy_state_dir else {
+            return Ok(None);
+        };
+        let monitor_script = self.agy_hooks_dir.join("agy_context_monitor.sh");
+        if !monitor_script.is_file() {
+            return Ok(None);
+        }
+        fs::create_dir_all(state_dir)?;
+        let settings_path = state_dir.join("agy-session-settings.json");
+        let body = serde_json::to_vec_pretty(&serde_json::json!({
+            "statusLine": {
+                "type": "command",
+                "command": monitor_script.to_string_lossy(),
+                "enabled": true,
+            }
+        }))?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = state_dir.join(format!(
+            "agy-session-settings.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
+        fs::write(&tmp_path, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_path, &settings_path)?;
+        Ok(Some(settings_path))
+    }
+
+    fn agy_session_models(&self, working_dir: &Path, timeout: Duration) -> Result<Vec<String>> {
+        type AgyModelCache = Mutex<HashMap<String, (Instant, Vec<String>)>>;
+        static CACHE: OnceLock<AgyModelCache> = OnceLock::new();
+        let executable = resolve_agy_launch_command(&self.agy_command, working_dir)
+            .map_err(|error| CodexModelValidationError::DiscoveryUnavailable(error.to_string()))?;
+        let cache_key = executable.to_string_lossy().into_owned();
+        let ttl = Duration::from_secs(self.agy_model_cache_ttl_seconds);
+        if ttl > Duration::ZERO {
+            if let Ok(cache) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                if let Some((captured_at, models)) = cache.get(&cache_key) {
+                    if captured_at.elapsed() < ttl && !models.is_empty() {
+                        return Ok(models.clone());
+                    }
+                }
+            }
+        }
+        let mut command = Command::new(&executable);
+        command.arg("models").current_dir(working_dir);
+        let output = match command_output_with_timeout(command, timeout) {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                if !self.agy_fallback_models.is_empty() {
+                    return Ok(self.agy_fallback_models.clone());
+                }
+                let detail = String::from_utf8_lossy(&output.stderr);
+                let detail = truncate_for_error(detail.trim(), 500);
+                return Err(CodexModelValidationError::DiscoveryUnavailable(format!(
+                    "agy models exited with {}: {detail}",
+                    output.status
+                ))
+                .into());
+            }
+            Err(error) => {
+                if !self.agy_fallback_models.is_empty() {
+                    return Ok(self.agy_fallback_models.clone());
+                }
+                return Err(
+                    CodexModelValidationError::DiscoveryUnavailable(error.to_string()).into(),
+                );
+            }
+        };
+        let models = parse_agy_models_output(&String::from_utf8_lossy(&output.stdout));
+        if models.is_empty() {
+            if !self.agy_fallback_models.is_empty() {
+                return Ok(self.agy_fallback_models.clone());
+            }
+            return Err(CodexModelValidationError::DiscoveryUnavailable(
+                "agy models returned no selectable models".to_owned(),
+            )
+            .into());
+        }
+        if ttl > Duration::ZERO {
+            if let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                cache.insert(cache_key, (Instant::now(), models.clone()));
+            }
+        }
+        Ok(models)
+    }
+
+    fn agy_composer_is_ready(&self, tmux_session: &str) -> bool {
+        let Some(pane) = self.capture_pane_text(tmux_session) else {
+            return false;
+        };
+        if !agy_pane_looks_idle_at_composer(&pane) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+        self.capture_pane_text(tmux_session)
+            .is_some_and(|confirmed| confirmed == pane)
+    }
+
+    fn wait_for_agy_initial_brief_acceptance(
+        &self,
+        tmux_session: &str,
+        pre_pane: Option<&str>,
+    ) -> Result<()> {
+        let deadline = Instant::now() + self.initial_brief_ack_timeout;
+        loop {
+            if !self.session_exists(tmux_session)? {
+                return Err(InitialBriefDeliveryError::SessionExited {
+                    provider: "agy".to_owned(),
+                }
+                .into());
+            }
+            if let Some(pane) = self.capture_pane_text(tmux_session) {
+                if pre_pane != Some(pane.as_str()) {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(InitialBriefDeliveryError::ProviderAcceptanceTimedOut {
+                    provider: "agy".to_owned(),
+                }
+                .into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn attach_session_log(&self, spec: &TmuxSessionSpec, prompt_mode: &str) -> Result<()> {
@@ -2012,6 +2215,49 @@ impl TmuxRuntime {
                     &transcript,
                     prompt,
                 )
+            }
+            "agy" => {
+                if self.session_has_attached_clients(&spec.tmux_session)? {
+                    bail!("refusing to submit the initial agy spawn brief while a tmux client is attached");
+                }
+                self.wait_for_initial_brief_readiness(&spec.tmux_session, "agy")?;
+                if self.session_has_attached_clients(&spec.tmux_session)? {
+                    bail!("refusing to submit the initial agy spawn brief while a tmux client is attached");
+                }
+                let pre_pane = self.capture_pane_text(&spec.tmux_session);
+                self.run_tmux([
+                    "send-keys",
+                    "-t",
+                    &spec.tmux_session,
+                    "-l",
+                    "--",
+                    "\u{1b}[200~",
+                ])?;
+                for chunk in prompt
+                    .as_bytes()
+                    .chunks(self.send_keys_max_chunk_bytes.max(1))
+                {
+                    let mut args = vec![
+                        "send-keys".to_owned(),
+                        "-t".to_owned(),
+                        spec.tmux_session.clone(),
+                        "-H".to_owned(),
+                    ];
+                    args.extend(chunk.iter().map(|byte| format!("{byte:02x}")));
+                    self.run_tmux(args.iter().map(String::as_str))?;
+                    thread::sleep(duration_from_millis(self.send_keys_chunk_gap_ms));
+                }
+                self.run_tmux([
+                    "send-keys",
+                    "-t",
+                    &spec.tmux_session,
+                    "-l",
+                    "--",
+                    "\u{1b}[201~",
+                ])?;
+                thread::sleep(self.compute_settle_delay(prompt));
+                self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])?;
+                self.wait_for_agy_initial_brief_acceptance(&spec.tmux_session, pre_pane.as_deref())
             }
             _ => Err(
                 InitialBriefDeliveryError::ProviderAcknowledgementUnavailable {
@@ -3421,6 +3667,119 @@ fn initial_stdin_prompt<'a>(spec: &'a TmuxSessionSpec, prompt_mode: &str) -> Opt
         let trimmed = prompt.trim();
         (!trimmed.is_empty()).then_some(trimmed)
     }
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn resolve_agy_launch_command(command: &str, working_dir: &Path) -> Result<PathBuf> {
+    match resolve_launch_command(command, working_dir) {
+        Ok(path) => Ok(path),
+        Err(error) if command.trim() == "agy" => {
+            resolve_launch_command("~/.local/bin/agy", working_dir).or(Err(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn parse_agy_models_output(raw: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for line in raw.lines() {
+        let segment = line.rsplit('\r').next().unwrap_or(line);
+        let clean = strip_ansi_escapes(segment);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() || trimmed.contains("Fetching available models") {
+            continue;
+        }
+        let Some(token) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        let valid_slug = token.len() >= 3
+            && token.chars().any(|c| c.is_ascii_alphabetic())
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'));
+        if valid_slug && !models.iter().any(|existing| existing == token) {
+            models.push(token.to_owned());
+        }
+    }
+    models
+}
+
+fn agy_line_is_composer_rule(line: &str) -> bool {
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if ch == '─' {
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 10
+}
+
+pub(crate) fn agy_pane_shows_active_work(pane: &str) -> bool {
+    let non_blank: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_blank.is_empty() {
+        return false;
+    }
+    let tail_start = non_blank.len().saturating_sub(12);
+    let tail = &non_blank[tail_start..];
+    tail.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("esc to cancel")
+            || lower.contains("esc to interrupt")
+            || lower.contains("fetching available models")
+            || lower.contains("signing in...")
+            || line.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+    })
+}
+
+pub(crate) fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
+    let non_blank: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_blank.is_empty() {
+        return false;
+    }
+    let tail_start = non_blank.len().saturating_sub(12);
+    let tail = &non_blank[tail_start..];
+    if agy_pane_shows_active_work(pane)
+        || tail
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("not signed in"))
+    {
+        return false;
+    }
+    tail.windows(3).any(|window| {
+        let prompt = window[1].trim_start();
+        agy_line_is_composer_rule(window[0])
+            && (prompt.starts_with('>') || prompt.starts_with('›') || prompt.starts_with('❯'))
+            && agy_line_is_composer_rule(window[2])
+    })
 }
 
 #[cfg(test)]
@@ -5974,6 +6333,92 @@ if [ "$1" = 'list-panes' ]; then cat '{}'; else exit 0; fi
         fs::remove_file(&windows).unwrap();
         assert!(runtime.opencode_serve_alive(&spec.tmux_session).is_err());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn parse_agy_models_strips_spinner_and_keeps_slugs() {
+        let raw = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)\ngemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\nclaude-sonnet-5-5-high         Claude Sonnet 5.5 (High)\ngemini-4-neon-high             Duplicate\n";
+        assert_eq!(
+            parse_agy_models_output(raw),
+            vec![
+                "gemini-4-neon-high".to_owned(),
+                "gemini-4-neon-xhigh".to_owned(),
+                "claude-sonnet-5-5-high".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_launch_command_uses_prompt_interactive_and_effort() {
+        let dir = tempfile_path("agy-launch");
+        fs::create_dir_all(&dir).unwrap();
+        let fake_agy = dir.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+        runtime.agy_command = fake_agy.to_string_lossy().into_owned();
+        runtime.agy_args = vec!["--dangerously-skip-permissions".to_owned()];
+
+        let spec = TmuxSessionSpec {
+            session_id: "agy00001".to_owned(),
+            session_credential: None,
+            tmux_session: "sm-rust-agy-agy00001".to_owned(),
+            working_dir: dir.to_string_lossy().into_owned(),
+            log_file: dir.join("agy.log"),
+            provider: "agy".to_owned(),
+            initial_message: Some("Publish the doc".to_owned()),
+            force_initial_prompt_stdin: false,
+            claude_session_id: None,
+            model: Some("gemini-4-neon-high".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let cmd = runtime.launch_command(&spec, "argv").unwrap();
+        assert!(cmd.contains("--dangerously-skip-permissions"));
+        assert!(cmd.contains("--model 'gemini-4-neon-high'"));
+        assert!(cmd.contains("--effort 'high'"));
+        assert!(cmd.contains("--prompt-interactive 'Publish the doc'"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn agy_pane_composer_readiness_matches_real_frames() {
+        let idle_frame = "\
+▄▀▀▄ Antigravity CLI 1.5.25
+▀▀▀▀▀▀ rajeshgoli@gmail.com
+▀▀▀▀▀▀▀▀ ~/projects/session-manager
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 0% ctx
+";
+        assert!(agy_pane_looks_idle_at_composer(idle_frame));
+
+        let signing_in_frame = "\
+ Welcome to the Antigravity CLI. You are currently not signed in.
+ ⣷  Signing in...
+0% ctx
+";
+        assert!(!agy_pane_looks_idle_at_composer(signing_in_frame));
+
+        let busy_frame = "\
+○ Running (curl -s localhost:8420/health) (ctrl+o to expand)
+⢿  0/5 steps · Running command...
+  ⎿  ● Claim PR and orient in worktree
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 2.2% ctx
+";
+        assert!(!agy_pane_looks_idle_at_composer(busy_frame));
+
+        let blockquote_without_composer = "\
+> quoted text from markdown output
+still loading...
+";
+        assert!(!agy_pane_looks_idle_at_composer(
+            blockquote_without_composer
+        ));
     }
 
     fn position_after(lines: &[&str], needle: &str, start: usize) -> usize {
