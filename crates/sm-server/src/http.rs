@@ -7903,6 +7903,111 @@ async fn get_codex_review_request(
     Ok(Json(codex_review_request_response(&state, registration)?))
 }
 
+fn cancel_review_caller_session_id(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let has_session = headers.contains_key(handoff::SESSION_HEADER);
+    let has_legacy = headers.contains_key("x-sm-session-id");
+    if !has_session && !has_legacy {
+        return Ok(None);
+    }
+    let session = header_text(headers, handoff::SESSION_HEADER);
+    let legacy = header_text(headers, "x-sm-session-id");
+    if (has_session && session.is_none()) || (has_legacy && legacy.is_none()) {
+        return Err(ApiError::Status {
+            status: StatusCode::FORBIDDEN,
+            detail: "Invalid session identity header".to_owned(),
+        });
+    }
+    if session
+        .as_ref()
+        .zip(legacy.as_ref())
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(ApiError::Status {
+            status: StatusCode::FORBIDDEN,
+            detail: "Conflicting session identity headers".to_owned(),
+        });
+    }
+    Ok(session.or(legacy))
+}
+
+fn review_request_target_matches_caller(
+    state: &AppState,
+    target_id: &str,
+    caller_id: &str,
+) -> Result<bool, ApiError> {
+    if target_id == caller_id {
+        return Ok(true);
+    }
+    if let Some(forwarded) = state.session_store.forwarded_session(target_id)? {
+        if forwarded.id == caller_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn review_request_target_has_parent(
+    state: &AppState,
+    target_id: &str,
+    caller_id: &str,
+) -> Result<bool, ApiError> {
+    if let Some(session) = state.session_store.get_session(target_id)? {
+        if session.parent_session_id.as_deref() == Some(caller_id) {
+            return Ok(true);
+        }
+    }
+    if let Some(forwarded) = state.session_store.forwarded_session(target_id)? {
+        if forwarded.parent_session_id.as_deref() == Some(caller_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn review_request_caller_is_owner(
+    state: &AppState,
+    registration: &CodexReviewRequestRegistration,
+    caller_id: &str,
+) -> Result<bool, ApiError> {
+    if let Some(requester_id) = registration
+        .requester_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if review_request_target_matches_caller(state, requester_id, caller_id)? {
+            return Ok(true);
+        }
+    }
+    review_request_target_matches_caller(state, &registration.notify_session_id, caller_id)
+}
+
+fn review_request_caller_is_parent(
+    state: &AppState,
+    registration: &CodexReviewRequestRegistration,
+    caller_id: &str,
+) -> Result<bool, ApiError> {
+    if let Some(requester_id) = registration
+        .requester_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if review_request_target_has_parent(state, requester_id, caller_id)? {
+            return Ok(true);
+        }
+    }
+    review_request_target_has_parent(state, &registration.notify_session_id, caller_id)
+}
+
+fn format_session_actor_label(state: &AppState, session_id: &str) -> Result<String, ApiError> {
+    Ok(state
+        .session_store
+        .get_session(session_id)?
+        .map(|session| format!("{} ({session_id})", session_display_name(session)))
+        .unwrap_or_else(|| session_id.to_owned()))
+}
+
 async fn cancel_codex_review_request(
     State(state): State<Arc<AppState>>,
     Path(request_id): Path<String>,
@@ -7916,6 +8021,7 @@ async fn cancel_codex_review_request(
         &format!("/review-requests/{request_id}"),
     )?;
     ensure_core_writes_enabled(&state)?;
+    let caller_session_id = cancel_review_caller_session_id(&headers)?;
     let queue_db_path = expand_home(&state.config.sm_send.db_path);
     let before =
         RetainedQueueStore::get_codex_review_request_from_path(&queue_db_path, &request_id)?;
@@ -7930,13 +8036,99 @@ async fn cancel_codex_review_request(
             ));
         }
     }
-    let Some(registration) =
-        RetainedQueueStore::cancel_codex_review_request_in_path(&queue_db_path, &request_id)?
+    let Some(before) = before else {
+        return Err(ApiError::NotFound("Codex review request not found"));
+    };
+    let caller_is_owner = match caller_session_id.as_deref() {
+        Some(caller_id) => {
+            let is_owner = review_request_caller_is_owner(&state, &before, caller_id)?;
+            if !is_owner && !review_request_caller_is_parent(&state, &before, caller_id)? {
+                let owner_id = before
+                    .requester_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(&before.notify_session_id);
+                let owner_label = format_session_actor_label(&state, owner_id)?;
+                return Err(ApiError::Status {
+                    status: StatusCode::FORBIDDEN,
+                    detail: format!(
+                        "Cannot cancel review request {request_id}: owned by {owner_label} (not your session or child session)"
+                    ),
+                });
+            }
+            is_owner
+        }
+        None => false,
+    };
+    let Some((registration, did_cancel)) =
+        RetainedQueueStore::cancel_codex_review_request_with_outcome_in_path(
+            &queue_db_path,
+            &request_id,
+            None,
+        )?
     else {
         return Err(ApiError::NotFound("Codex review request not found"));
     };
-    if let Some(before) = before.filter(|before| before.is_active) {
-        review_paired::stop(&state, &before, "the author cancelled the request");
+    if did_cancel {
+        let actor_label = match caller_session_id.as_deref() {
+            Some(caller_id) => format_session_actor_label(&state, caller_id)?,
+            None => {
+                let owner_name = state.config.owner_name.trim();
+                if owner_name.is_empty() {
+                    "the operator".to_owned()
+                } else {
+                    owner_name.to_owned()
+                }
+            }
+        };
+        let stop_reason = if caller_is_owner {
+            "the author cancelled the request".to_owned()
+        } else {
+            format!("{actor_label} cancelled the request")
+        };
+        review_paired::stop(&state, &registration, &stop_reason);
+        if let Ok(Some(notify_target)) =
+            review_paired::live_session(&state, &registration.notify_session_id)
+        {
+            if caller_session_id.as_deref() != Some(notify_target.id.as_str()) {
+                let head_suffix = registration
+                    .requested_head_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|sha| !sha.is_empty())
+                    .map(|sha| format!(" @ {}", &sha[..sha.len().min(7)]))
+                    .unwrap_or_default();
+                let wake_text = format!(
+                    "[sm review] Review request {} for PR #{}{head_suffix} was cancelled by {actor_label}.",
+                    registration.id, registration.pr_number
+                );
+                if let Err(error) = RetainedQueueStore::new(queue_db_path.clone())
+                    .enqueue_message_with_metadata(
+                        &notify_target.id,
+                        &wake_text,
+                        "sequential",
+                        QueueMessageMetadata::default(),
+                    )
+                {
+                    eprintln!(
+                        "review cancel notice for {} to {} failed: {error:#}",
+                        registration.id, notify_target.id
+                    );
+                } else if state.config.rust_core.runtime_enabled {
+                    let runtime = TmuxRuntime::from_app_config(&state.config);
+                    if let Err(error) = state
+                        .session_store
+                        .drain_runtime_pending_messages_for_session(&notify_target.id, &runtime)
+                    {
+                        eprintln!(
+                            "review cancel notice delivery for {} to {} deferred: {error:#}",
+                            registration.id, notify_target.id
+                        );
+                    }
+                }
+            }
+        }
     }
     Ok(Json(codex_review_request_response(&state, registration)?))
 }

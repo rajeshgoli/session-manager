@@ -2199,6 +2199,362 @@ async fn codex_review_request_cancel_updates_active_row_and_preserves_inactive_r
 }
 
 #[tokio::test]
+async fn codex_review_request_cancel_enforces_ownership_and_notifies_on_external_cancel() {
+    let state_file = unique_temp_path();
+    let queue_db = state_file.with_extension("codex-review-cancel-auth.db");
+    fs::write(
+        &state_file,
+        json!({
+            "sessions": [
+                {
+                    "id": "parent1",
+                    "name": "parent-one",
+                    "working_dir": "/repo",
+                    "tmux_session": "parent-one",
+                    "status": "running",
+                    "created_at": "2026-06-01T00:00:00Z",
+                    "last_activity": "2026-06-01T00:01:00Z"
+                },
+                {
+                    "id": "author1",
+                    "name": "far-2965-h4",
+                    "parent_session_id": "parent1",
+                    "working_dir": "/repo",
+                    "tmux_session": "far-2965-h4",
+                    "status": "running",
+                    "created_at": "2026-06-01T00:00:00Z",
+                    "last_activity": "2026-06-01T00:01:00Z"
+                },
+                {
+                    "id": "stranger1",
+                    "name": "sm-2765",
+                    "working_dir": "/other",
+                    "tmux_session": "sm-2765",
+                    "status": "running",
+                    "created_at": "2026-06-01T00:00:00Z",
+                    "last_activity": "2026-06-01T00:01:00Z"
+                },
+                {
+                    "id": "reviewer1",
+                    "name": "far-2965-h4-reviewer",
+                    "working_dir": "/repo",
+                    "tmux_session": "far-2965-h4-reviewer",
+                    "status": "running",
+                    "created_at": "2026-06-01T00:00:00Z",
+                    "last_activity": "2026-06-01T00:01:00Z"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = AppConfig {
+        paths: PathsConfig {
+            state_file: state_file.display().to_string(),
+            ..PathsConfig::default()
+        },
+        sm_send: SmSendConfig {
+            db_path: queue_db.display().to_string(),
+        },
+        owner_name: "Rajesh".to_owned(),
+        ..AppConfig::default()
+    };
+    config.rust_core.fixture_writes_enabled = true;
+    let app = router(AppState::new(config));
+    let peer = Some(SocketAddr::from(([127, 0, 0, 1], 49152)));
+
+    let make_paired_request = |pr_number: i64| {
+        let req = RetainedQueueStore::create_codex_review_request_in_path(
+            &queue_db,
+            sm_server::queue::CreateCodexReviewRequest {
+                repo: "rajeshgoli/fractal-algo-rust".to_owned(),
+                pr_number,
+                requester_session_id: Some("author1".to_owned()),
+                notify_session_id: "author1".to_owned(),
+                steer: None,
+                requested_head_sha: "a1a0aa91a451790edddfc7381fc50685c7094637".to_owned(),
+                latest_request_comment_id: None,
+                latest_request_comment_url: None,
+                latest_request_posted_at: "2026-12-07T17:53:50Z".to_owned(),
+                poll_interval_seconds: 30,
+                retry_interval_seconds: 1200,
+            },
+        )
+        .unwrap();
+        let conn = Connection::open(&queue_db).unwrap();
+        conn.execute(
+            "UPDATE codex_review_request_registrations
+             SET reviewer_session_id = 'reviewer1',
+                 checkout_snapshot = 'snap',
+                 step_state = 'reviewing'
+             WHERE id = ?1",
+            [&req.id],
+        )
+        .unwrap();
+        req.id
+    };
+
+    let queued_texts = |target: &str| -> Vec<String> {
+        let conn = Connection::open(&queue_db).unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT text FROM message_queue WHERE target_session_id = ?1 ORDER BY queued_at, id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([target], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+
+    // 1. Unrelated managed agent, conflicting headers, and empty header are refused.
+    let req1 = make_paired_request(2972);
+    let path1 = format!("/review-requests/{req1}");
+    let (status, payload) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &path1,
+        json!({}),
+        &[("x-sm-session", "stranger1")],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        payload["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("far-2965-h4 (author1)"),
+        "unexpected detail: {payload}"
+    );
+    assert!(
+        RetainedQueueStore::get_codex_review_request_from_path(&queue_db, &req1)
+            .unwrap()
+            .unwrap()
+            .is_active
+    );
+    assert!(queued_texts("reviewer1").is_empty());
+    assert!(queued_texts("author1").is_empty());
+
+    let (status, _) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &path1,
+        json!({}),
+        &[
+            ("x-sm-session", "author1"),
+            ("x-sm-session-id", "stranger1"),
+        ],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &path1,
+        json!({}),
+        &[("x-sm-session", "   ")],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. Direct parent cancels child's active request: both reviewer and author are notified.
+    let (status, payload) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &path1,
+        json!({}),
+        &[("x-sm-session", "parent1")],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["state"], "cancelled");
+    assert_eq!(payload["is_active"], false);
+    assert_eq!(queued_texts("reviewer1").len(), 1);
+    assert!(
+        queued_texts("reviewer1")[0].contains("parent-one (parent1) cancelled the request"),
+        "{:?}",
+        queued_texts("reviewer1")
+    );
+    assert_eq!(queued_texts("author1").len(), 1);
+    assert!(
+        queued_texts("author1")[0].contains(&format!(
+            "Review request {req1} for PR #2972 @ a1a0aa9 was cancelled by parent-one (parent1)."
+        )),
+        "{:?}",
+        queued_texts("author1")
+    );
+
+    // Repeating cancel on an already-cancelled request does not emit duplicate notices,
+    // and an unrelated agent is still refused.
+    let (status, _) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &path1,
+        json!({}),
+        &[("x-sm-session", "parent1")],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(queued_texts("reviewer1").len(), 1);
+    assert_eq!(queued_texts("author1").len(), 1);
+
+    let (status, _) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &path1,
+        json!({}),
+        &[("x-sm-session", "stranger1")],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Author self-cancel stops the paired reviewer with "the author cancelled" and does not self-wake.
+    let req2 = make_paired_request(2973);
+    let (status, payload) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &format!("/review-requests/{req2}"),
+        json!({}),
+        &[("x-sm-session", "author1")],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["state"], "cancelled");
+    let reviewer_msgs = queued_texts("reviewer1");
+    assert_eq!(reviewer_msgs.len(), 2);
+    assert!(
+        reviewer_msgs[1].contains("the author cancelled the request"),
+        "{reviewer_msgs:?}"
+    );
+    assert_eq!(queued_texts("author1").len(), 1);
+
+    // 4. Operator cancel (no X-SM-Session header) attributes Rajesh to both reviewer and author.
+    let req3 = make_paired_request(2974);
+    let (status, payload) =
+        delete_json(app.clone(), &format!("/review-requests/{req3}"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["state"], "cancelled");
+    let reviewer_msgs = queued_texts("reviewer1");
+    assert_eq!(reviewer_msgs.len(), 3);
+    assert!(
+        reviewer_msgs[2].contains("Rajesh cancelled the request"),
+        "{reviewer_msgs:?}"
+    );
+    let author_msgs = queued_texts("author1");
+    assert_eq!(author_msgs.len(), 2);
+    assert!(
+        author_msgs[1].contains(&format!(
+            "Review request {req3} for PR #2974 @ a1a0aa9 was cancelled by Rajesh."
+        )),
+        "{author_msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_review_request_re_request_after_cancel_by_id_stays_active() {
+    let state_file = unique_temp_path();
+    let queue_db = state_file.with_extension("codex-review-rerequest.db");
+    fs::write(
+        &state_file,
+        json!({
+            "sessions": [
+                {
+                    "id": "author1",
+                    "name": "far-2965-h4",
+                    "working_dir": "/repo",
+                    "tmux_session": "far-2965-h4",
+                    "status": "running",
+                    "created_at": "2026-06-01T00:00:00Z",
+                    "last_activity": "2026-06-01T00:01:00Z"
+                },
+                {
+                    "id": "stranger1",
+                    "name": "sm-2765",
+                    "working_dir": "/other",
+                    "tmux_session": "sm-2765",
+                    "status": "running",
+                    "created_at": "2026-06-01T00:00:00Z",
+                    "last_activity": "2026-06-01T00:01:00Z"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let poster = StubGitHubReviewPoster::successful();
+    let mut config = AppConfig {
+        paths: PathsConfig {
+            state_file: state_file.display().to_string(),
+            ..PathsConfig::default()
+        },
+        sm_send: SmSendConfig {
+            db_path: queue_db.display().to_string(),
+        },
+        ..AppConfig::default()
+    };
+    config.rust_core.fixture_writes_enabled = true;
+    let app = router(AppState::new(config).with_github_review_poster(Arc::new(poster)));
+    let peer = Some(SocketAddr::from(([127, 0, 0, 1], 49152)));
+
+    let create_body = json!({
+        "pr_number": 2972,
+        "repo": "rajeshgoli/fractal-algo-rust",
+        "requester_session_id": "author1",
+        "notify_target": "author1",
+        "poll_interval_seconds": 1
+    });
+    let (status, first) = post_json(app.clone(), "/review-requests", create_body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let first_id = first["id"].as_str().unwrap().to_owned();
+
+    let (status, cancelled) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &format!("/review-requests/{first_id}"),
+        json!({}),
+        &[("x-sm-session", "author1")],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cancelled["state"], "cancelled");
+
+    let (status, second) = post_json(app.clone(), "/review-requests", create_body).await;
+    assert_eq!(status, StatusCode::OK);
+    let second_id = second["id"].as_str().unwrap().to_owned();
+    assert_ne!(first_id, second_id);
+    assert_eq!(second["state"], "active");
+    assert_eq!(second["is_active"], true);
+
+    // An unrelated agent attempting to cancel the new request is refused.
+    let (status, _) = json_request_with_headers_and_peer(
+        app.clone(),
+        "DELETE",
+        &format!("/review-requests/{second_id}"),
+        json!({}),
+        &[("x-sm-session", "stranger1")],
+        peer,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (status, current) = get_json(app, &format!("/review-requests/{second_id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["state"], "active");
+    assert_eq!(current["is_active"], true);
+}
+
+#[tokio::test]
 async fn codex_review_request_create_posts_and_persists_active_row() {
     let state_file = unique_temp_path();
     let queue_db = state_file.with_extension("codex-review-create.db");

@@ -1055,33 +1055,10 @@ impl RetainedQueueStore {
         db_path: &Path,
         request_id: &str,
     ) -> Result<Option<CodexReviewRequestRegistration>> {
-        if !db_path.exists() {
-            return Ok(None);
-        }
-        let conn = Connection::open(db_path)?;
-        let Some(mut registration) = get_codex_review_request_conn(&conn, request_id)? else {
-            return Ok(None);
-        };
-        if !registration.is_active {
-            return Ok(Some(registration));
-        }
-        registration.is_active = false;
-        registration.state = "cancelled".to_owned();
-        conn.execute(
-            r#"
-            UPDATE codex_review_request_registrations
-            SET is_active = 0,
-                state = ?2,
-                last_error = ?3
-            WHERE id = ?1 AND is_active = 1
-            "#,
-            params![
-                request_id,
-                registration.state.as_str(),
-                registration.last_error.as_deref()
-            ],
-        )?;
-        Ok(Some(registration))
+        Ok(
+            Self::cancel_codex_review_request_with_outcome_in_path(db_path, request_id, None)?
+                .map(|(registration, _)| registration),
+        )
     }
 
     pub fn cancel_codex_review_request_with_error_in_path(
@@ -1089,30 +1066,44 @@ impl RetainedQueueStore {
         request_id: &str,
         last_error: &str,
     ) -> Result<Option<CodexReviewRequestRegistration>> {
+        Ok(Self::cancel_codex_review_request_with_outcome_in_path(
+            db_path,
+            request_id,
+            Some(last_error),
+        )?
+        .map(|(registration, _)| registration))
+    }
+
+    pub fn cancel_codex_review_request_with_outcome_in_path(
+        db_path: &Path,
+        request_id: &str,
+        last_error: Option<&str>,
+    ) -> Result<Option<(CodexReviewRequestRegistration, bool)>> {
         if !db_path.exists() {
             return Ok(None);
         }
         let conn = Connection::open(db_path)?;
-        let Some(mut registration) = get_codex_review_request_conn(&conn, request_id)? else {
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        let Some(existing) = get_codex_review_request_conn(&conn, request_id)? else {
             return Ok(None);
         };
-        if !registration.is_active {
-            return Ok(Some(registration));
+        if !existing.is_active {
+            return Ok(Some((existing, false)));
         }
-        registration.is_active = false;
-        registration.state = "cancelled".to_owned();
-        registration.last_error = Some(last_error.to_owned());
-        conn.execute(
+        let changed = conn.execute(
             r#"
             UPDATE codex_review_request_registrations
             SET is_active = 0,
-                state = ?2,
-                last_error = ?3
+                state = 'cancelled',
+                last_error = COALESCE(?2, last_error)
             WHERE id = ?1 AND is_active = 1
             "#,
-            params![request_id, registration.state.as_str(), last_error],
+            params![request_id, last_error],
         )?;
-        Ok(Some(registration))
+        let Some(updated) = get_codex_review_request_conn(&conn, request_id)? else {
+            return Ok(None);
+        };
+        Ok(Some((updated, changed > 0)))
     }
 
     pub fn terminate_codex_review_request_in_path(
