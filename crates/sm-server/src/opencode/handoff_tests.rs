@@ -316,6 +316,12 @@ fn opencode_handoff_confirms_accepted_old_turn_and_moves_only_authoritative_abse
             .unwrap()
             .unwrap();
         assert!(!sent.delivered);
+        assert!(sent.queued);
+        assert!(sent
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("handing off"));
     }));
     let successor = f
         .store

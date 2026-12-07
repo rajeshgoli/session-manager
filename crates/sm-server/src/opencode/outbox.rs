@@ -70,13 +70,24 @@ impl SessionStore {
                     .get("retirement_intent")
                     .is_some_and(|v| !v.is_null())
             {
+                let status = effective_raw_session_status(session);
+                let detail = if raw_session_is_stopped(session) {
+                    stopped_input_detail(Some(session), id, &status, false)
+                } else {
+                    format!(
+                        "Not delivered: {} is retiring.",
+                        format_raw_session_label(Some(session), id)
+                    )
+                };
                 return Ok(Some(CoreInputResult {
                     ok: true,
                     session_id: id.into(),
                     delivered: false,
+                    queued: false,
                     delivery_mode: request.delivery_mode,
                     notify_after_seconds: request.notify_after_seconds,
-                    status: json_text(session.get("status")).unwrap_or_else(|| "stopped".into()),
+                    status,
+                    detail: Some(detail),
                 }));
             }
             super::opencode_clear::ensure_pending_clear_prompt(session, id, queue)?;
@@ -94,27 +105,44 @@ impl SessionStore {
                         &mode,
                         &metadata,
                     )?;
+                    let detail = reparent_deferred_input_detail(raw_session_object(&state, id), id);
                     self.write_raw_json_value(&state)?;
                     return Ok(Some(CoreInputResult {
                         ok: true,
                         session_id: id.into(),
                         delivered: false,
+                        queued: true,
                         delivery_mode: request.delivery_mode,
                         notify_after_seconds: request.notify_after_seconds,
                         status: self.get_session(id)?.context("session disappeared")?.status,
+                        detail: Some(detail),
                     }));
                 }
             }
             queue.enqueue_message_with_metadata(id, &text, &mode, metadata)?
         };
         self.drain_opencode_outbox_while_locked(id, runtime)?;
+        let delivered = queue.message_delivered(&message_id)?;
+        let parsed = self.load_parsed_state()?;
+        let state = &parsed.raw;
+        let status = raw_session_object(state, id)
+            .map(effective_raw_session_status)
+            .ok_or_else(|| anyhow::anyhow!("session disappeared"))?;
+        let (queued, detail) = if delivered {
+            (false, None)
+        } else {
+            let (queued, detail) = opencode_undelivered_outcome(state, id, &status, queue);
+            (queued, Some(detail))
+        };
         Ok(Some(CoreInputResult {
             ok: true,
             session_id: id.into(),
-            delivered: queue.message_delivered(&message_id)?,
+            delivered,
+            queued,
             delivery_mode: request.delivery_mode,
             notify_after_seconds: request.notify_after_seconds,
-            status: self.get_session(id)?.context("session disappeared")?.status,
+            status,
+            detail,
         }))
     }
 
@@ -400,4 +428,79 @@ fn opencode_delivery_target(
         return Ok(None);
     }
     Ok(Some(record))
+}
+
+fn opencode_undelivered_outcome(
+    state: &Value,
+    id: &str,
+    status: &str,
+    queue: &RetainedQueueStore,
+) -> (bool, String) {
+    let session = raw_session_object(state, id);
+    let label = format_raw_session_label(session, id);
+    if let Some(session) = session {
+        if handoff_fences_delivery_raw(session) {
+            return (true, handoff_fenced_input_detail(state, session, id, true));
+        }
+        if raw_session_is_stopped(session) {
+            return (false, stopped_input_detail(Some(session), id, status, true));
+        }
+        if session
+            .get("opencode_pending_retire")
+            .is_some_and(|v| !v.is_null())
+            || session
+                .get("retirement_intent")
+                .is_some_and(|v| !v.is_null())
+        {
+            return (false, format!("Not delivered: {label} is retiring."));
+        }
+        if session
+            .get("opencode_pending_clear")
+            .is_some_and(|v| !v.is_null())
+            || session
+                .get("opencode_clear_view_paused")
+                .is_some_and(|v| v == &Value::Bool(true))
+        {
+            return (
+                true,
+                format!(
+                    "Queued: {label} is clearing its conversation; message is queued and will deliver once clear completes (do not resend)."
+                ),
+            );
+        }
+        if session_runtime_launch_records(state)
+            .unwrap_or_default()
+            .iter()
+            .any(|launch| {
+                launch.session_id == id
+                    && matches!(
+                        launch.status.as_str(),
+                        "prepared" | "launching" | "teardown_pending"
+                    )
+            })
+        {
+            return (
+                true,
+                format!(
+                    "Queued: {label} is still starting up; message is queued and will deliver once ready (do not resend)."
+                ),
+            );
+        }
+    }
+    if crate::local_model::live(queue.db_path())
+        .is_some_and(|host| host.delivery_held().unwrap_or(false))
+    {
+        return (
+            true,
+            format!(
+                "Queued: local model delivery is paused; message for {label} is queued and will deliver once resumed (do not resend)."
+            ),
+        );
+    }
+    (
+        true,
+        format!(
+            "Queued: {label} could not accept input immediately (status: {status}); message is queued for automatic retry (do not resend)."
+        ),
+    )
 }

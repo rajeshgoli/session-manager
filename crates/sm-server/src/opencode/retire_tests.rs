@@ -31,6 +31,12 @@ fn opencode_retire_requires_teardown_proof_and_recovery_retains_capacity_even_if
         .unwrap()
         .unwrap();
     assert!(!sent.delivered);
+    assert!(!sent.queued);
+    assert!(sent
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("is retiring"));
     assert!(f
         .store
         .queue_store
