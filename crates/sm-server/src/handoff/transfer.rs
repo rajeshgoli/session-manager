@@ -155,9 +155,17 @@ impl SessionStore {
         }
         if raw_session_is_stopped(session)
             || opencode_lifecycle_pending(session)
-            || (json_text(session.get("provider")).as_deref() == Some("opencode")
-                && record.successor_session_id.is_some())
+            || record.successor_session_id.is_some()
         {
+            if let Some(successor_id) = record
+                .successor_session_id
+                .as_deref()
+                .filter(|_| json_text(session.get("provider")).as_deref() != Some("opencode"))
+            {
+                return Ok(HandoffAcceptOutcome::Conflict(format!(
+                    "previous handoff failed after transferring work to {successor_id}; inspect retained diagnostics before starting another handoff"
+                )));
+            }
             return Ok(HandoffAcceptOutcome::Conflict(
                 "handoff retry is not ready".into(),
             ));
@@ -234,6 +242,15 @@ impl SessionStore {
                 return Ok(HandoffAcceptOutcome::Conflict(
                     "handoff already in progress".to_owned(),
                 ));
+            }
+            Some(record)
+                if record.state == HandoffPhase::Failed
+                    && record.successor_session_id.is_some() =>
+            {
+                let successor_id = record.successor_session_id.as_deref().unwrap_or_default();
+                return Ok(HandoffAcceptOutcome::Conflict(format!(
+                    "previous handoff failed after transferring work to {successor_id}; inspect retained diagnostics before starting another handoff"
+                )));
             }
             Some(mut record) => {
                 record.state = HandoffPhase::Accepted;
@@ -463,6 +480,222 @@ impl SessionStore {
             policy::MESSAGE_CATEGORY,
             runtime.as_ref(),
         )?;
+        self.write_raw_json_value(&state)
+    }
+
+    /// Reverse `transfer_handoff_json` when a deferred successor launch failed
+    /// strictly before any byte of the initial brief was submitted and its
+    /// runtime is confirmed absent. Returns every JSON-store obligation to the
+    /// predecessor, retires the dead successor, transitions the handoff to
+    /// `failed`, un-fences delivery, and notifies a live predecessor.
+    pub fn rollback_handoff_json(
+        &self,
+        predecessor_id: &str,
+        successor_id: &str,
+        error: &str,
+    ) -> Result<()> {
+        let _guard = self.write_guard()?;
+        let affected = self.cold_reference_ids(&REPOINTED_SESSION_FIELDS, successor_id)?;
+        self.thaw_locked(&_guard, |record| {
+            (record["id"]
+                .as_str()
+                .is_some_and(|id| affected.contains(id))
+                && names_predecessor(record, successor_id))
+                || [predecessor_id, successor_id]
+                    .contains(&record["id"].as_str().unwrap_or_default())
+        })?;
+        let mut state = self.load_raw_json_value()?;
+        let now = now_rfc3339();
+        let (predecessor_live, has_stored_note) = {
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            for session in sessions.iter_mut().filter_map(Value::as_object_mut) {
+                if json_text(session.get("id")).as_deref() == Some(successor_id) {
+                    continue;
+                }
+                for field in REPOINTED_SESSION_FIELDS {
+                    replace_text_field(session, field, successor_id, predecessor_id);
+                }
+            }
+            if let Some(successor) = session_object_mut(sessions, successor_id) {
+                if json_text(successor.get("predecessor_session_id")).as_deref()
+                    == Some(predecessor_id)
+                {
+                    successor.remove("predecessor_session_id");
+                }
+                for key in [
+                    "autopm_authorized",
+                    "is_em",
+                    "role",
+                    "context_monitor_enabled",
+                    "context_monitor_notify",
+                    "context_monitor_notify_source",
+                    "context_monitor_threshold_percentages",
+                    "context_monitor_warning_percentage",
+                    "context_monitor_critical_percentage",
+                ] {
+                    successor.remove(key);
+                }
+                successor.insert("status".to_owned(), Value::String("stopped".to_owned()));
+                if successor.get("stopped_at").is_none_or(Value::is_null) {
+                    successor.insert("stopped_at".to_owned(), Value::String(now.clone()));
+                }
+                successor.insert(
+                    "completion_status".to_owned(),
+                    Value::String("retired".to_owned()),
+                );
+                successor.insert("completed_at".to_owned(), Value::String(now.clone()));
+                successor.insert(
+                    "completion_message".to_owned(),
+                    Value::String("handoff launch failed".to_owned()),
+                );
+            }
+            let Some(predecessor) = session_object_mut(sessions, predecessor_id) else {
+                return Ok(());
+            };
+            if json_text(predecessor.get("successor_session_id")).as_deref() == Some(successor_id) {
+                predecessor.remove("successor_session_id");
+            }
+            let Some(mut record) = raw_handoff_record(predecessor) else {
+                return Ok(());
+            };
+            if !matches!(
+                record.state,
+                HandoffPhase::Spawning | HandoffPhase::Transferring
+            ) {
+                return Ok(());
+            }
+            let has_stored_note = record.note.as_ref().is_some_and(|n| n["kind"] == "stored");
+            record.state = HandoffPhase::Failed;
+            record.error = Some(error.to_owned());
+            record.failed_at = Some(now.clone());
+            record.successor_session_id = None;
+            write_handoff_record(predecessor, &record);
+            (!raw_session_is_stopped(predecessor), has_stored_note)
+        };
+        repoint_array_entries(
+            &mut state,
+            "agent_registrations",
+            &["session_id"],
+            successor_id,
+            predecessor_id,
+        );
+        if let Some(object) = state.as_object_mut() {
+            replace_text_field(
+                object,
+                "maintainer_session_id",
+                successor_id,
+                predecessor_id,
+            );
+            if let Some(last) = object
+                .get_mut("agent_role_last_session_ids")
+                .and_then(Value::as_object_mut)
+            {
+                let roles = last.keys().cloned().collect::<Vec<_>>();
+                for role in roles {
+                    replace_text_field(last, &role, successor_id, predecessor_id);
+                }
+            }
+            if let Some(deferred) = object
+                .get_mut("handoff_deferred_sessions")
+                .and_then(Value::as_object_mut)
+            {
+                deferred.remove(successor_id);
+            }
+        }
+        repoint_array_entries(
+            &mut state,
+            "retained_parent_wake_registrations",
+            &["parent_session_id", "child_session_id"],
+            successor_id,
+            predecessor_id,
+        );
+        repoint_array_entries(
+            &mut state,
+            "retained_remind_registrations",
+            &[
+                "session_id",
+                "target_session_id",
+                "cancel_on_reply_session_id",
+            ],
+            successor_id,
+            predecessor_id,
+        );
+        repoint_array_entries(
+            &mut state,
+            "retained_stop_notify_states",
+            &["session_id", "sender_session_id"],
+            successor_id,
+            predecessor_id,
+        );
+        if predecessor_live {
+            let runtime = self.delivery_runtime.clone();
+            let mut text = execute::failed_text(error);
+            if has_stored_note {
+                text.push_str(" Your note is saved; run `sm handoff` to retry with it.");
+            }
+            self.queue_parent_message(
+                &mut state,
+                predecessor_id,
+                predecessor_id,
+                &text,
+                policy::DELIVERY_MODE,
+                policy::MESSAGE_CATEGORY,
+                runtime.as_ref(),
+            )?;
+        }
+        self.write_raw_json_value(&state)
+    }
+
+    /// Finalize a deferred handoff whose successor launch failed after brief
+    /// submission became uncertain or teardown was inconclusive. Keeps the
+    /// transferred work retained on the successor, transitions the predecessor
+    /// out of `transferring` to `failed` (un-fencing delivery and stopping the
+    /// retry sweep), and notifies a live predecessor.
+    pub fn fail_handoff_after_launch_failure(
+        &self,
+        predecessor_id: &str,
+        successor_id: &str,
+        error: &str,
+    ) -> Result<()> {
+        let _guard = self.write_guard()?;
+        self.thaw_lineage_locked(&_guard, &[predecessor_id, successor_id])?;
+        let mut state = self.load_raw_json_value()?;
+        let successor_name = raw_session_object(&state, successor_id)
+            .map(|session| raw_session_display_name(session, successor_id))
+            .unwrap_or_else(|| successor_id.to_owned());
+        let predecessor_live = {
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let Some(predecessor) = session_object_mut(sessions, predecessor_id) else {
+                return Ok(());
+            };
+            let Some(mut record) = raw_handoff_record(predecessor) else {
+                return Ok(());
+            };
+            if record.state != HandoffPhase::Transferring {
+                return Ok(());
+            }
+            record.state = HandoffPhase::Failed;
+            record.error = Some(error.to_owned());
+            record.failed_at = Some(now_rfc3339());
+            record.successor_session_id = Some(successor_id.to_owned());
+            write_handoff_record(predecessor, &record);
+            !raw_session_is_stopped(predecessor)
+        };
+        if predecessor_live {
+            let runtime = self.delivery_runtime.clone();
+            let text = format!(
+                "[sm context management] sm could not finish starting your successor {successor_name} ({successor_id}): {error}. Your work was already moved to {successor_name} ({successor_id}); inspect retained diagnostics before starting another handoff."
+            );
+            self.queue_parent_message(
+                &mut state,
+                predecessor_id,
+                predecessor_id,
+                &text,
+                policy::DELIVERY_MODE,
+                policy::MESSAGE_CATEGORY,
+                runtime.as_ref(),
+            )?;
+        }
         self.write_raw_json_value(&state)
     }
 
@@ -1435,7 +1668,7 @@ mod tests {
         state["session_runtime_launches"][0]["status"] = json!("launching");
         state["session_runtime_launches"][0]["force_initial_prompt_stdin"] = json!(true);
         let tmux_log = root.join("recovery-tmux.log");
-        for provider in ["claude", "codex-fork"] {
+        for provider in ["claude", "codex-fork", "agy"] {
             state["session_runtime_launches"][0]["provider"] = json!(provider);
             let sessions = ensure_sessions_array_mut(&mut state).unwrap();
             session_object_mut(sessions, &successor.id)
@@ -1481,7 +1714,7 @@ mod tests {
         }
         assert_eq!(
             fs::read_to_string(&tmux_log).unwrap(),
-            format!("kill-session -t ={}\n", successor.tmux_session).repeat(6)
+            format!("kill-session -t ={}\n", successor.tmux_session).repeat(9)
         );
         // Missing runtime authority also keeps the session visibly uncertain.
         recovered.write_raw_json_value(&state).unwrap();

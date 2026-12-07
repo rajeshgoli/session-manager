@@ -1059,6 +1059,7 @@ fn opencode_launch_record(
         created_at: now.clone(),
         updated_at: now,
         failure_reason: None,
+        unsubmitted_teardown_confirmed: false,
     }
 }
 

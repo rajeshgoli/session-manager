@@ -196,6 +196,46 @@ pub enum CodexModelValidationError {
     DiscoveryUnavailable(String),
 }
 
+/// A verified initial-brief runtime launch failed strictly before any byte of
+/// the brief was sent to the provider. When `teardown_confirmed` is true, no
+/// successor runtime exists, so a deferred handoff can safely roll back
+/// transferred work.
+#[derive(Debug)]
+pub struct PreSubmissionLaunchError {
+    pub teardown_confirmed: bool,
+    message: Option<String>,
+    source: anyhow::Error,
+}
+
+impl PreSubmissionLaunchError {
+    fn wrap(
+        teardown_confirmed: bool,
+        message: Option<String>,
+        source: anyhow::Error,
+    ) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            teardown_confirmed,
+            message,
+            source,
+        })
+    }
+}
+
+impl std::fmt::Display for PreSubmissionLaunchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.message {
+            Some(message) => formatter.write_str(message),
+            None => write!(formatter, "{}", self.source),
+        }
+    }
+}
+
+impl std::error::Error for PreSubmissionLaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 /// A spawn brief reached the runtime but could not be proved accepted by its
 /// provider. The immutable artifact remains recorded for recovery.
 #[derive(Debug)]
@@ -711,7 +751,8 @@ impl TmuxRuntime {
         }
         self.ensure_server_anchor()?;
         let command = format!("exec /bin/bash {}", shell_quote_path(script));
-        self.create_session_with_bootstrap(spec, &command)?;
+        self.create_session_with_bootstrap(spec, &command)
+            .map_err(|(error, _)| error)?;
         let main = format!("{}:main", spec.tmux_session);
         let result = (|| {
             self.run_tmux(["rename-window", "-t", &main, "serve"])?;
@@ -854,21 +895,60 @@ impl TmuxRuntime {
     }
 
     pub fn create_session(&self, spec: &TmuxSessionSpec) -> Result<()> {
-        if self.session_exists(&spec.tmux_session)? {
-            bail!("tmux session already exists: {}", spec.tmux_session);
-        }
+        let target_absent_before_launch = if spec.force_initial_prompt_stdin {
+            match self.probe_session_for_restore(&spec.tmux_session) {
+                RestoreTmuxLivenessOutcome::Live => {
+                    return Err(PreSubmissionLaunchError::wrap(
+                        false,
+                        None,
+                        anyhow::anyhow!("tmux session already exists: {}", spec.tmux_session),
+                    ));
+                }
+                RestoreTmuxLivenessOutcome::Absent => true,
+                RestoreTmuxLivenessOutcome::Inconclusive { .. } => {
+                    if self
+                        .session_exists(&spec.tmux_session)
+                        .map_err(|error| PreSubmissionLaunchError::wrap(false, None, error))?
+                    {
+                        return Err(PreSubmissionLaunchError::wrap(
+                            false,
+                            None,
+                            anyhow::anyhow!("tmux session already exists: {}", spec.tmux_session),
+                        ));
+                    }
+                    false
+                }
+            }
+        } else {
+            if self.session_exists(&spec.tmux_session)? {
+                bail!("tmux session already exists: {}", spec.tmux_session);
+            }
+            false
+        };
+        let pre_submit_never_started = |error: anyhow::Error| {
+            if spec.force_initial_prompt_stdin {
+                PreSubmissionLaunchError::wrap(target_absent_before_launch, None, error)
+            } else {
+                error
+            }
+        };
         if !Path::new(&spec.working_dir).is_dir() {
-            bail!("working dir does not exist: {}", spec.working_dir);
+            return Err(pre_submit_never_started(anyhow::anyhow!(
+                "working dir does not exist: {}",
+                spec.working_dir
+            )));
         }
         if let Some(parent) = spec.log_file.parent() {
             fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create log dir {}", parent.display()))?;
+                .with_context(|| format!("failed to create log dir {}", parent.display()))
+                .map_err(pre_submit_never_started)?;
         }
         fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&spec.log_file)
-            .with_context(|| format!("failed to prepare log file {}", spec.log_file.display()))?;
+            .with_context(|| format!("failed to prepare log file {}", spec.log_file.display()))
+            .map_err(pre_submit_never_started)?;
 
         let prompt_mode = if spec.force_initial_prompt_stdin {
             "stdin".to_owned()
@@ -876,11 +956,16 @@ impl TmuxRuntime {
             self.prompt_mode.to_ascii_lowercase()
         };
         if prompt_mode != "argv" && prompt_mode != "stdin" {
-            bail!("unsupported runtime prompt mode: {}", self.prompt_mode);
+            return Err(pre_submit_never_started(anyhow::anyhow!(
+                "unsupported runtime prompt mode: {}",
+                self.prompt_mode
+            )));
         }
         let has_initial_stdin_prompt = initial_stdin_prompt(spec, &prompt_mode).is_some();
 
-        let mut command = self.launch_command(spec, &prompt_mode)?;
+        let mut command = self
+            .launch_command(spec, &prompt_mode)
+            .map_err(pre_submit_never_started)?;
         let client_dir = self.session_client_dir();
         if spec.provider != "shell" {
             command = managed_session_command(
@@ -891,7 +976,8 @@ impl TmuxRuntime {
             );
         }
 
-        self.ensure_server_anchor()?;
+        self.ensure_server_anchor()
+            .map_err(pre_submit_never_started)?;
 
         let create_result = if self.tmux_history_limit.is_some()
             || (self.socket_name.is_some() && self.tmux_native_scrollback)
@@ -910,16 +996,28 @@ impl TmuxRuntime {
             if result.is_ok() {
                 self.ensure_server_options();
             }
-            result
+            result.map_err(|error| {
+                let confirmed_absent = matches!(
+                    self.probe_session_for_restore(&spec.tmux_session),
+                    RestoreTmuxLivenessOutcome::Absent
+                );
+                (error, confirmed_absent)
+            })
         };
-        if let Err(error) = create_result {
-            if has_initial_stdin_prompt && is_tmux_session_gone_error(&error) {
-                bail!("tmux session exited before initial prompt could be delivered");
-            }
-            return Err(error);
+        if let Err((error, teardown_confirmed)) = create_result {
+            let error = if has_initial_stdin_prompt && is_tmux_session_gone_error(&error) {
+                anyhow::anyhow!("tmux session exited before initial prompt could be delivered")
+            } else {
+                error
+            };
+            return Err(if spec.force_initial_prompt_stdin {
+                PreSubmissionLaunchError::wrap(teardown_confirmed, None, error)
+            } else {
+                error
+            });
         }
 
-        if let Err(error) = self.attach_session_log(spec, &prompt_mode) {
+        if let Err((error, pre_submission)) = self.attach_session_log(spec, &prompt_mode) {
             // Capture the rendered provider state before teardown; the pipe-pane
             // log alone is a stream of terminal repaint sequences.
             let snapshot = spec.log_file.with_extension("failed-spawn.txt");
@@ -942,17 +1040,32 @@ impl TmuxRuntime {
                     Some(InitialBriefDeliveryError::ProviderAcceptanceTimedOut { .. })
                 )
             });
-            if !acceptance_unknown {
-                let _ = self.kill_session(&spec.tmux_session);
-            }
-            return Err(if snapshot_saved {
-                error.context(format!(
-                    "initial brief launch failed; provider pane retained at {}",
-                    snapshot.display()
-                ))
+            let teardown_confirmed = if !acceptance_unknown {
+                matches!(
+                    self.teardown_session_for_restore(&spec.tmux_session),
+                    RestoreTmuxTeardownOutcome::Killed | RestoreTmuxTeardownOutcome::AlreadyAbsent
+                )
             } else {
-                error
-            });
+                false
+            };
+            return Err(
+                if spec.force_initial_prompt_stdin && pre_submission && !acceptance_unknown {
+                    let message = snapshot_saved.then(|| {
+                        format!(
+                            "initial brief launch failed; provider pane retained at {}",
+                            snapshot.display()
+                        )
+                    });
+                    PreSubmissionLaunchError::wrap(teardown_confirmed, message, error)
+                } else if snapshot_saved {
+                    error.context(format!(
+                        "initial brief launch failed; provider pane retained at {}",
+                        snapshot.display()
+                    ))
+                } else {
+                    error
+                },
+            );
         }
         Ok(())
     }
@@ -1341,7 +1454,11 @@ impl TmuxRuntime {
         Ok(output.status.success())
     }
 
-    fn create_session_with_bootstrap(&self, spec: &TmuxSessionSpec, command: &str) -> Result<()> {
+    fn create_session_with_bootstrap(
+        &self,
+        spec: &TmuxSessionSpec,
+        command: &str,
+    ) -> std::result::Result<(), (anyhow::Error, bool)> {
         self.run_tmux([
             "new-session",
             "-d",
@@ -1351,7 +1468,14 @@ impl TmuxRuntime {
             spec.working_dir.as_str(),
             "-n",
             "__sm_bootstrap",
-        ])?;
+        ])
+        .map_err(|error| {
+            let confirmed_absent = matches!(
+                self.probe_session_for_restore(&spec.tmux_session),
+                RestoreTmuxLivenessOutcome::Absent
+            );
+            (error, confirmed_absent)
+        })?;
 
         let result = (|| {
             self.ensure_server_options();
@@ -1383,10 +1507,14 @@ impl TmuxRuntime {
             Ok(())
         })();
 
-        if result.is_err() {
-            let _ = self.kill_session(&spec.tmux_session);
+        if let Err(error) = result {
+            let teardown_confirmed = matches!(
+                self.teardown_session_for_restore(&spec.tmux_session),
+                RestoreTmuxTeardownOutcome::Killed | RestoreTmuxTeardownOutcome::AlreadyAbsent
+            );
+            return Err((error, teardown_confirmed));
         }
-        result
+        Ok(())
     }
 
     fn ensure_server_options(&self) {
@@ -2190,7 +2318,11 @@ impl TmuxRuntime {
         }
     }
 
-    fn attach_session_log(&self, spec: &TmuxSessionSpec, prompt_mode: &str) -> Result<()> {
+    fn attach_session_log(
+        &self,
+        spec: &TmuxSessionSpec,
+        prompt_mode: &str,
+    ) -> std::result::Result<(), (anyhow::Error, bool)> {
         let initial_stdin_prompt = initial_stdin_prompt(spec, prompt_mode);
         let pipe_command = format!("cat >> {}", shell_quote_path(&spec.log_file));
         if let Err(error) = self.run_tmux([
@@ -2200,9 +2332,12 @@ impl TmuxRuntime {
             pipe_command.as_str(),
         ]) {
             if initial_stdin_prompt.is_some() && is_tmux_session_gone_error(&error) {
-                bail!("tmux session exited before initial prompt could be delivered");
+                return Err((
+                    anyhow::anyhow!("tmux session exited before initial prompt could be delivered"),
+                    true,
+                ));
             }
-            return Err(error);
+            return Err((error, true));
         }
 
         if let Some(initial_message) = initial_stdin_prompt {
@@ -2217,12 +2352,22 @@ impl TmuxRuntime {
                 ) {
                     Ok(true) => {}
                     Ok(false) => {
-                        bail!("tmux session exited before initial prompt could be delivered");
+                        return Err((
+                            anyhow::anyhow!(
+                                "tmux session exited before initial prompt could be delivered"
+                            ),
+                            false,
+                        ));
                     }
                     Err(error) if is_tmux_session_gone_error(&error) => {
-                        bail!("tmux session exited before initial prompt could be delivered");
+                        return Err((
+                            anyhow::anyhow!(
+                                "tmux session exited before initial prompt could be delivered"
+                            ),
+                            false,
+                        ));
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err((error, false)),
                 }
             }
         }
@@ -2235,23 +2380,40 @@ impl TmuxRuntime {
     /// This deliberately does not retry after submission: a missing event can
     /// mean the first submission was accepted, so another paste could run the
     /// brief twice.
-    fn deliver_verified_initial_brief(&self, spec: &TmuxSessionSpec, prompt: &str) -> Result<()> {
-        let _guard = self.lock_session_input(&spec.tmux_session)?;
+    ///
+    /// The `bool` in `Err((error, pre_submission))` is `true` only when the
+    /// failure occurred strictly before any byte of the brief was sent to tmux.
+    fn deliver_verified_initial_brief(
+        &self,
+        spec: &TmuxSessionSpec,
+        prompt: &str,
+    ) -> std::result::Result<(), (anyhow::Error, bool)> {
+        let _guard = self
+            .lock_session_input(&spec.tmux_session)
+            .map_err(|error| (error, true))?;
 
         match spec.provider.as_str() {
             "codex-fork" => {
-                self.wait_for_initial_brief_readiness(&spec.tmux_session, &spec.provider)?;
+                self.wait_for_initial_brief_readiness(&spec.tmux_session, &spec.provider)
+                    .map_err(|error| (error, true))?;
                 let artifacts = self
-                    .codex_fork_runtime_artifacts(spec)?
+                    .codex_fork_runtime_artifacts(spec)
+                    .map_err(|error| (error, true))?
                     .expect("codex-fork must have runtime artifacts");
                 let initial_event_offset = fs::metadata(&artifacts.event_stream_path)
                     .map(|metadata| metadata.len())
                     .unwrap_or(0);
-                if !self.session_exists(&spec.tmux_session)? {
-                    return Err(InitialBriefDeliveryError::SessionExited {
-                        provider: spec.provider.clone(),
-                    }
-                    .into());
+                if !self
+                    .session_exists(&spec.tmux_session)
+                    .map_err(|error| (error, true))?
+                {
+                    return Err((
+                        InitialBriefDeliveryError::SessionExited {
+                            provider: spec.provider.clone(),
+                        }
+                        .into(),
+                        true,
+                    ));
                 }
                 // An unframed burst lets Codex absorb Enter as a pasted newline.
                 // Delimit the paste so submission is a separate input event.
@@ -2262,7 +2424,8 @@ impl TmuxRuntime {
                     "-l",
                     "--",
                     "\x1b[200~",
-                ])?;
+                ])
+                .map_err(|error| (error, false))?;
                 // tmux parses a trailing semicolon in an argument as a command
                 // separator even with send-keys -l. Hex input preserves every
                 // byte, including semicolons at a chunk boundary.
@@ -2277,7 +2440,8 @@ impl TmuxRuntime {
                         "-H".to_owned(),
                     ];
                     args.extend(chunk.iter().map(|byte| format!("{byte:02x}")));
-                    self.run_tmux(args.iter().map(String::as_str))?;
+                    self.run_tmux(args.iter().map(String::as_str))
+                        .map_err(|error| (error, false))?;
                     thread::sleep(duration_from_millis(self.send_keys_chunk_gap_ms));
                 }
                 self.run_tmux([
@@ -2287,34 +2451,51 @@ impl TmuxRuntime {
                     "-l",
                     "--",
                     "\x1b[201~",
-                ])?;
+                ])
+                .map_err(|error| (error, false))?;
                 thread::sleep(self.compute_settle_delay(prompt));
-                self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])?;
+                self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])
+                    .map_err(|error| (error, false))?;
                 self.wait_for_codex_fork_initial_brief_acceptance(
                     &spec.tmux_session,
                     &artifacts.event_stream_path,
                     initial_event_offset,
                     prompt,
                 )
+                .map_err(|error| (error, false))
             }
             "claude" => {
-                if self.session_has_attached_clients(&spec.tmux_session)? {
-                    bail!("refusing to submit the initial Claude spawn brief while a tmux client is attached");
+                if self
+                    .session_has_attached_clients(&spec.tmux_session)
+                    .map_err(|error| (error, true))?
+                {
+                    return Err((
+                        anyhow::anyhow!(
+                            "refusing to submit the initial Claude spawn brief while a tmux client is attached"
+                        ),
+                        true,
+                    ));
                 }
                 let provider_session_id = spec.claude_session_id.as_deref().ok_or_else(|| {
-                    InitialBriefDeliveryError::ProviderAcknowledgementUnavailable {
-                        provider: "claude".to_owned(),
-                    }
-                })?;
-                if self.claude_projects_roots.is_empty() {
-                    return Err(
+                    (
                         InitialBriefDeliveryError::ProviderAcknowledgementUnavailable {
                             provider: "claude".to_owned(),
                         }
                         .into(),
-                    );
+                        true,
+                    )
+                })?;
+                if self.claude_projects_roots.is_empty() {
+                    return Err((
+                        InitialBriefDeliveryError::ProviderAcknowledgementUnavailable {
+                            provider: "claude".to_owned(),
+                        }
+                        .into(),
+                        true,
+                    ));
                 }
-                self.wait_for_initial_brief_readiness(&spec.tmux_session, "claude")?;
+                self.wait_for_initial_brief_readiness(&spec.tmux_session, "claude")
+                    .map_err(|error| (error, true))?;
                 // Claude 2.1.280 creates its transcript only when the first
                 // user turn is submitted, so the transcript cannot gate
                 // readiness. Record any transcript an older Claude already
@@ -2328,8 +2509,16 @@ impl TmuxRuntime {
                 // human tmux client can attach while waiting for Claude to
                 // finish startup. Check again at the send boundary so an
                 // immutable brief is never pasted into an observed session.
-                if self.session_has_attached_clients(&spec.tmux_session)? {
-                    bail!("refusing to submit the initial Claude spawn brief while a tmux client is attached");
+                if self
+                    .session_has_attached_clients(&spec.tmux_session)
+                    .map_err(|error| (error, true))?
+                {
+                    return Err((
+                        anyhow::anyhow!(
+                            "refusing to submit the initial Claude spawn brief while a tmux client is attached"
+                        ),
+                        true,
+                    ));
                 }
                 // Frame the entire brief as one paste. Unbracketed input can
                 // be split/dropped by Claude's paste detection, especially for
@@ -2341,8 +2530,10 @@ impl TmuxRuntime {
                     "-l",
                     "--",
                     "\u{1b}[200~",
-                ])?;
-                self.send_text(&spec.tmux_session, prompt)?;
+                ])
+                .map_err(|error| (error, false))?;
+                self.send_text(&spec.tmux_session, prompt)
+                    .map_err(|error| (error, false))?;
                 self.run_tmux([
                     "send-keys",
                     "-t",
@@ -2350,41 +2541,65 @@ impl TmuxRuntime {
                     "-l",
                     "--",
                     "\u{1b}[201~",
-                ])?;
+                ])
+                .map_err(|error| (error, false))?;
                 thread::sleep(self.compute_settle_delay(prompt));
                 // Submit with a literal carriage return so this path does not
                 // depend on tmux's negotiated encoding of the named Enter key.
-                self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])?;
+                self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])
+                    .map_err(|error| (error, false))?;
                 self.wait_for_claude_initial_brief_acceptance(
                     &spec.tmux_session,
                     &transcript,
                     prompt,
                 )
+                .map_err(|error| (error, false))
             }
             "agy" => {
-                if self.session_has_attached_clients(&spec.tmux_session)? {
-                    bail!("refusing to submit the initial agy spawn brief while a tmux client is attached");
+                if self
+                    .session_has_attached_clients(&spec.tmux_session)
+                    .map_err(|error| (error, true))?
+                {
+                    return Err((
+                        anyhow::anyhow!(
+                            "refusing to submit the initial agy spawn brief while a tmux client is attached"
+                        ),
+                        true,
+                    ));
                 }
-                self.wait_for_initial_brief_readiness(&spec.tmux_session, "agy")?;
-                if self.session_has_attached_clients(&spec.tmux_session)? {
-                    bail!("refusing to submit the initial agy spawn brief while a tmux client is attached");
+                self.wait_for_initial_brief_readiness(&spec.tmux_session, "agy")
+                    .map_err(|error| (error, true))?;
+                if self
+                    .session_has_attached_clients(&spec.tmux_session)
+                    .map_err(|error| (error, true))?
+                {
+                    return Err((
+                        anyhow::anyhow!(
+                            "refusing to submit the initial agy spawn brief while a tmux client is attached"
+                        ),
+                        true,
+                    ));
                 }
                 let monitor = AgyInitialBriefMonitor::before_submission(
                     &spec.session_id,
                     &self.agy_app_data_dir,
                     &spec.working_dir,
                 );
-                self.paste_bracketed_text(&spec.tmux_session, prompt)?;
+                self.paste_bracketed_text(&spec.tmux_session, prompt)
+                    .map_err(|error| (error, false))?;
                 thread::sleep(self.compute_settle_delay(prompt));
-                self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])?;
+                self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])
+                    .map_err(|error| (error, false))?;
                 self.wait_for_agy_initial_brief_acceptance(&spec.tmux_session, &monitor, prompt)
+                    .map_err(|error| (error, false))
             }
-            _ => Err(
+            _ => Err((
                 InitialBriefDeliveryError::ProviderAcknowledgementUnavailable {
                     provider: spec.provider.clone(),
                 }
                 .into(),
-            ),
+                true,
+            )),
         }
     }
 
@@ -4213,8 +4428,13 @@ pub(crate) fn agy_pane_shows_active_work(pane: &str) -> bool {
 /// lines (e.g. a multi-line user draft).
 fn agy_composer_single_line_index(pane: &str) -> Option<(usize, &str)> {
     let lines: Vec<&str> = pane.lines().collect();
-    let tail_start = lines.len().saturating_sub(24);
-    let rule_indices: Vec<usize> = (tail_start..lines.len())
+    let end = lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let tail_start = end.saturating_sub(24);
+    let rule_indices: Vec<usize> = (tail_start..end)
         .filter(|&idx| agy_line_is_composer_rule(lines[idx].trim()))
         .collect();
     if rule_indices.len() < 2 {
@@ -7167,6 +7387,103 @@ Gemini 4 Neon (High) · 4.0% ctx
 Gemini 4 Neon (High) · 4.0% ctx
 ";
         assert!(!agy_pane_composer_is_ready(multiline_draft, None));
+
+        // Tall viewport (e.g. 43–48 rows with 28+ trailing blank lines after
+        // startup) must still find the composer box and match styled line_idx (#2761).
+        let trailing_blanks = "\n".repeat(30);
+        let tall_plain = format!(
+            "\n\
+      ▄▀▀▄        Antigravity CLI 1.5.25\n\
+     ▀▀▀▀▀▀       rajeshgoli@gmail.com (Google AI Ultra)\n\
+    ▀▀▀▀▀▀▀▀      Gemini 4 Carbon (High)\n\
+   ▄▀▀    ▀▀▄     ~/projects/fractal-algo-rust\n\
+  ▄▀▀      ▀▀▄\n\
+\n\
+\n\
+ ┃ Auto is now the default agent mode\n\
+ ┃ Press Shift+Tab to switch agent modes, or change Agent Mode in /config.\n\
+ ┃ esc to dismiss\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+Gemini 4 Carbon (High) · 0% ctx\n\
+{trailing_blanks}"
+        );
+        let tall_styled = format!(
+            "\n\
+      ▄▀▀▄        Antigravity CLI 1.5.25\n\
+     ▀▀▀▀▀▀       rajeshgoli@gmail.com (Google AI Ultra)\n\
+    ▀▀▀▀▀▀▀▀      Gemini 4 Carbon (High)\n\
+   ▄▀▀    ▀▀▄     ~/projects/fractal-algo-rust\n\
+  ▄▀▀      ▀▀▄\n\
+\n\
+\n\
+ \x1b[33m┃\x1b[m \x1b[1mAuto is now the default agent mode\x1b[m\n\
+ \x1b[33m┃\x1b[m Press Shift+Tab to switch agent modes, or change Agent Mode in /config.\n\
+ \x1b[33m┃\x1b[m \x1b[90mesc to dismiss\x1b[m\n\
+\x1b[90m────────────────────────────────────────────────────────────────────────────────\x1b[m\n\
+\x1b[94m>\x1b[m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[m\n\
+\x1b[90m────────────────────────────────────────────────────────────────────────────────\x1b[m\n\
+Gemini 4 Carbon (High) · 0% ctx\n\
+{trailing_blanks}"
+        );
+        assert!(agy_pane_composer_needs_styled_check(&tall_plain));
+        assert!(!agy_pane_composer_is_ready(&tall_plain, None));
+        assert!(agy_pane_composer_is_ready(&tall_plain, Some(&tall_styled)));
+    }
+
+    #[test]
+    fn pre_submission_launch_requires_authoritative_absence_for_teardown_confirmed() {
+        let root = tempfile_path("pre-submission-absence");
+        fs::create_dir_all(&root).unwrap();
+        let make_stub = |name: &str, body: &str| {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            TmuxRuntime::from_config(&crate::config::RustCoreConfig::default())
+                .with_tmux_binary_for_test(path.display().to_string())
+        };
+        let spec = TmuxSessionSpec {
+            session_id: "sess2761".into(),
+            session_credential: None,
+            tmux_session: "sm-rust-agy-sess2761".into(),
+            working_dir: root.join("missing").display().to_string(),
+            log_file: root.join("sess2761.log"),
+            provider: "agy".into(),
+            initial_message: Some("brief".into()),
+            force_initial_prompt_stdin: true,
+            claude_session_id: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        // Live existing session must NEVER report teardown_confirmed = true.
+        let live = make_stub("live-tmux", "exit 0");
+        let err = live.create_session(&spec).unwrap_err();
+        assert!(!err.chain().any(|cause| {
+            cause
+                .downcast_ref::<PreSubmissionLaunchError>()
+                .is_some_and(|pre| pre.teardown_confirmed)
+        }));
+        // Inconclusive / missing socket probe must NEVER report teardown_confirmed = true.
+        let no_socket = make_stub(
+            "no-socket-tmux",
+            "echo 'error connecting to socket (No such file or directory)' >&2; exit 1",
+        );
+        let err = no_socket.create_session(&spec).unwrap_err();
+        assert!(!err.chain().any(|cause| {
+            cause
+                .downcast_ref::<PreSubmissionLaunchError>()
+                .is_some_and(|pre| pre.teardown_confirmed)
+        }));
+        // Authoritative absence ("can't find session") confirms teardown_confirmed = true.
+        let absent = make_stub("absent-tmux", "echo \"can't find session: x\" >&2; exit 1");
+        let err = absent.create_session(&spec).unwrap_err();
+        assert!(err.chain().any(|cause| {
+            cause
+                .downcast_ref::<PreSubmissionLaunchError>()
+                .is_some_and(|pre| pre.teardown_confirmed)
+        }));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
