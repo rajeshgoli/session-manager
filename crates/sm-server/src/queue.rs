@@ -3358,6 +3358,41 @@ impl RetainedQueueStore {
         })
     }
 
+    /// Return undelivered messages from an unsubmitted failed successor back
+    /// to its predecessor. Drops stale context/handoff alerts and self-claim
+    /// notices generated when the live predecessor re-claimed an item from the
+    /// stopped successor.
+    pub fn rollback_handoff_messages(
+        &self,
+        successor_id: &str,
+        predecessor_id: &str,
+    ) -> Result<usize> {
+        self.with_connection(|conn| {
+            with_immediate_transaction(conn, |conn| {
+                ensure_handoff_provider_bindings_resolved(conn, successor_id)?;
+                conn.execute(
+                    "DELETE FROM message_queue WHERE target_session_id = ?1
+                       AND delivered_at IS NULL
+                       AND message_category IN ('context_handoff', 'context_monitor')",
+                    params![successor_id],
+                )?;
+                let self_claim_pattern = format!("%({predecessor_id})%");
+                conn.execute(
+                    "DELETE FROM message_queue WHERE target_session_id = ?1
+                       AND delivered_at IS NULL
+                       AND message_category = 'work_claim'
+                       AND text LIKE ?2",
+                    params![successor_id, self_claim_pattern],
+                )?;
+                Ok(conn.execute(
+                    "UPDATE message_queue SET target_session_id = ?2
+                      WHERE target_session_id = ?1 AND delivered_at IS NULL",
+                    params![successor_id, predecessor_id],
+                )?)
+            })
+        })
+    }
+
     /// Sessions with undelivered messages: the sweep's candidates for
     /// messages that reached a predecessor after its handoff.
     pub fn undelivered_targets(&self) -> Result<BTreeSet<String>> {

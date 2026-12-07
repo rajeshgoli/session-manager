@@ -45,6 +45,37 @@ pub enum HandoffWork {
         predecessor_id: String,
         successor_id: String,
     },
+    /// Already-`failed` deferred handoff with a retained dead successor whose
+    /// failed launch has not yet been checked for provably-unsubmitted recovery.
+    RecoverFailed {
+        predecessor_id: String,
+        successor_id: String,
+    },
+}
+
+/// How to finalize a predecessor's `handoff` record after rolling back a
+/// provably-unsubmitted failed deferred launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackHandoffMode {
+    /// Bounded retries exhausted while the predecessor stayed idle: transition
+    /// to `failed` with `successor_session_id: None` and queue D.6 so the
+    /// predecessor can retry with its saved note.
+    FailAndNotify,
+    /// Predecessor took new turns (or an already-`failed` deferred handoff is
+    /// being auto-recovered): reset `handoff` to `None` and re-evaluate policy
+    /// so it is freshly asked for an up-to-date note.
+    ResetAndReask,
+}
+
+/// Snapshot of a predecessor's state needed when deciding how to handle a
+/// failed deferred launch (retry with backoff vs rollback vs fresh re-ask).
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffPredecessorRecoveryState {
+    pub record: HandoffRecord,
+    pub stopped: bool,
+    pub auto_retired: bool,
+    pub took_new_turn: bool,
+    pub superseded_count: usize,
 }
 
 /// The JSON-store facts the successor's brief needs.
@@ -81,6 +112,49 @@ pub(super) fn handoff_fences_delivery_raw(session: &Map<String, Value>) -> bool 
 
 fn raw_session_is_idle(session: &Map<String, Value>) -> bool {
     !raw_session_is_stopped(session) && effective_raw_session_status(session) == "idle"
+}
+
+pub(crate) fn raw_session_is_auto_retired(session: &Map<String, Value>) -> bool {
+    completion_status_is_retired(json_text(session.get("completion_status")).as_deref())
+        && session
+            .get("terminal_provenance")
+            .and_then(|provenance| provenance.get("source"))
+            .and_then(Value::as_str)
+            == Some(AUTO_RETIRE_SOURCE)
+}
+
+/// True when a live predecessor has resumed work since the handoff began
+/// spawning/transferring (making the previously accepted handoff note stale).
+pub(crate) fn predecessor_took_new_turn(
+    predecessor: &Map<String, Value>,
+    record: &HandoffRecord,
+    earliest_launch_created_at: Option<&str>,
+) -> bool {
+    if raw_session_is_stopped(predecessor) {
+        return false;
+    }
+    if !raw_session_is_idle(predecessor) {
+        return true;
+    }
+    let Some(baseline) = record
+        .transfer_started_at
+        .as_deref()
+        .or(earliest_launch_created_at)
+        .or(record.accepted_at.as_deref())
+    else {
+        return false;
+    };
+    [
+        "activity_turn_start_hook_at",
+        "last_activity",
+        "last_tool_call",
+    ]
+    .iter()
+    .any(|field| {
+        json_text(predecessor.get(*field))
+            .as_deref()
+            .is_some_and(|ts| timestamp_is_after(ts, baseline))
+    })
 }
 
 fn replace_text_field(object: &mut Map<String, Value>, key: &str, from: &str, to: &str) -> bool {
@@ -175,6 +249,10 @@ impl SessionStore {
         record.error = None;
         record.failed_at = None;
         record.completeness_warned_at = None;
+        record.transfer_started_at = None;
+        record.launch_retry_count = 0;
+        record.next_retry_at = None;
+        record.recovery_checked_launch_id = None;
         write_handoff_record(session, &record);
         let ready = raw_session_is_idle(session);
         // Verify custody before committing acceptance. A missing row must not launch.
@@ -296,6 +374,10 @@ impl SessionStore {
             note: Some(stored_note),
             accepted_at: Some(now),
             completeness_warned_at: None,
+            transfer_started_at: None,
+            launch_retry_count: 0,
+            next_retry_at: None,
+            recovery_checked_launch_id: None,
             ..record
         };
         session.remove("handoff_completeness_warned_at");
@@ -329,6 +411,10 @@ impl SessionStore {
             return Ok(None);
         }
         record.state = HandoffPhase::Spawning;
+        record.transfer_started_at = Some(now_rfc3339());
+        record.launch_retry_count = 0;
+        record.next_retry_at = None;
+        record.recovery_checked_launch_id = None;
         write_handoff_record(session, &record);
         let predecessor_name = raw_session_display_name(session, session_id);
         let text = |key: &str| json_text(session.get(key)).filter(|value| !value.is_empty());
@@ -389,7 +475,11 @@ impl SessionStore {
         );
         record.state = HandoffPhase::Spawning;
         record.note = Some(note.to_json());
-        record.accepted_at = Some(now);
+        record.accepted_at = Some(now.clone());
+        record.transfer_started_at = Some(now);
+        record.launch_retry_count = 0;
+        record.next_retry_at = None;
+        record.recovery_checked_launch_id = None;
         write_handoff_record(session, &record);
         let predecessor_name = raw_session_display_name(session, session_id);
         let text = |key: &str| json_text(session.get(key)).filter(|value| !value.is_empty());
@@ -484,15 +574,33 @@ impl SessionStore {
     }
 
     /// Reverse `transfer_handoff_json` when a deferred successor launch failed
-    /// strictly before any byte of the initial brief was submitted and its
-    /// runtime is confirmed absent. Returns every JSON-store obligation to the
-    /// predecessor, retires the dead successor, transitions the handoff to
-    /// `failed`, un-fences delivery, and notifies a live predecessor.
+    /// before any byte of the initial brief was accepted and its runtime is
+    /// confirmed absent. Returns every JSON-store obligation to the
+    /// predecessor, retires the dead successor, clears `successor_session_id`,
+    /// un-fences delivery, and either marks `failed` with D.6 or resets and
+    /// re-evaluates policy for a fresh handoff ask.
     pub fn rollback_handoff_json(
         &self,
         predecessor_id: &str,
         successor_id: &str,
         error: &str,
+    ) -> Result<()> {
+        self.rollback_handoff_json_with_mode(
+            predecessor_id,
+            successor_id,
+            error,
+            RollbackHandoffMode::FailAndNotify,
+            "the owner",
+        )
+    }
+
+    pub fn rollback_handoff_json_with_mode(
+        &self,
+        predecessor_id: &str,
+        successor_id: &str,
+        error: &str,
+        mode: RollbackHandoffMode,
+        owner_name: &str,
     ) -> Result<()> {
         let _guard = self.write_guard()?;
         let affected = self.cold_reference_ids(&REPOINTED_SESSION_FIELDS, successor_id)?;
@@ -506,8 +614,20 @@ impl SessionStore {
         })?;
         let mut state = self.load_raw_json_value()?;
         let now = now_rfc3339();
-        let (predecessor_live, has_stored_note) = {
+        let (predecessor_live, has_stored_note, previous_trigger) = {
             let sessions = ensure_sessions_array_mut(&mut state)?;
+            let predecessor_matches = session_object(sessions, predecessor_id)
+                .and_then(raw_handoff_record)
+                .is_some_and(|record| {
+                    matches!(
+                        record.state,
+                        HandoffPhase::Spawning | HandoffPhase::Transferring
+                    ) || (record.state == HandoffPhase::Failed
+                        && record.successor_session_id.as_deref() == Some(successor_id))
+                });
+            if !predecessor_matches {
+                return Ok(());
+            }
             for session in sessions.iter_mut().filter_map(Value::as_object_mut) {
                 if json_text(session.get("id")).as_deref() == Some(successor_id) {
                     continue;
@@ -558,19 +678,27 @@ impl SessionStore {
             let Some(mut record) = raw_handoff_record(predecessor) else {
                 return Ok(());
             };
-            if !matches!(
-                record.state,
-                HandoffPhase::Spawning | HandoffPhase::Transferring
-            ) {
-                return Ok(());
-            }
             let has_stored_note = record.note.as_ref().is_some_and(|n| n["kind"] == "stored");
-            record.state = HandoffPhase::Failed;
-            record.error = Some(error.to_owned());
-            record.failed_at = Some(now.clone());
-            record.successor_session_id = None;
-            write_handoff_record(predecessor, &record);
-            (!raw_session_is_stopped(predecessor), has_stored_note)
+            let previous_trigger = record.trigger;
+            match mode {
+                RollbackHandoffMode::FailAndNotify => {
+                    record.state = HandoffPhase::Failed;
+                    record.error = Some(error.to_owned());
+                    record.failed_at = Some(now.clone());
+                    record.successor_session_id = None;
+                    record.next_retry_at = None;
+                    record.recovery_checked_launch_id = None;
+                    write_handoff_record(predecessor, &record);
+                }
+                RollbackHandoffMode::ResetAndReask => {
+                    predecessor.remove(policy::STATE_KEY);
+                }
+            }
+            (
+                !raw_session_is_stopped(predecessor),
+                has_stored_note,
+                previous_trigger,
+            )
         };
         repoint_array_entries(
             &mut state,
@@ -579,6 +707,21 @@ impl SessionStore {
             successor_id,
             predecessor_id,
         );
+        if let Some(registrations) = state
+            .get_mut("agent_registrations")
+            .and_then(Value::as_array_mut)
+        {
+            let mut seen = BTreeSet::new();
+            registrations.retain(|entry| {
+                let Some(role) = json_text(entry.get("role")) else {
+                    return true;
+                };
+                let Some(session_id) = json_text(entry.get("session_id")) else {
+                    return true;
+                };
+                seen.insert((role, session_id))
+            });
+        }
         if let Some(object) = state.as_object_mut() {
             replace_text_field(
                 object,
@@ -627,23 +770,212 @@ impl SessionStore {
             successor_id,
             predecessor_id,
         );
+        if mode == RollbackHandoffMode::ResetAndReask {
+            if let Some(queue) = &self.queue_store {
+                queue.cancel_pending_messages_from_sender_category(
+                    predecessor_id,
+                    policy::MESSAGE_CATEGORY,
+                )?;
+            }
+            self.cleanup_handoff_draft(&state, predecessor_id, true);
+        }
         if predecessor_live {
             let runtime = self.delivery_runtime.clone();
-            let mut text = execute::failed_text(error);
-            if has_stored_note {
-                text.push_str(" Your note is saved; run `sm handoff` to retry with it.");
+            match mode {
+                RollbackHandoffMode::FailAndNotify => {
+                    let mut text = execute::failed_text(error);
+                    if has_stored_note {
+                        text.push_str(" Your note is saved; run `sm handoff` to retry with it.");
+                    }
+                    self.queue_parent_message(
+                        &mut state,
+                        predecessor_id,
+                        predecessor_id,
+                        &text,
+                        policy::DELIVERY_MODE,
+                        policy::MESSAGE_CATEGORY,
+                        runtime.as_ref(),
+                    )?;
+                }
+                RollbackHandoffMode::ResetAndReask => {
+                    let asked = self.recheck_handoff_policy(
+                        &mut state,
+                        predecessor_id,
+                        false,
+                        runtime.as_ref(),
+                    )?;
+                    if !asked {
+                        if previous_trigger == HandoffTrigger::Owner {
+                            self.ask_handoff(
+                                &mut state,
+                                predecessor_id,
+                                &policy::AskReason::Owner { owner_name },
+                                runtime.as_ref(),
+                            )?;
+                        } else {
+                            let text = format!(
+                                "[sm context management] sm could not start your successor: {error}. Your work was returned to you; run `sm handoff` whenever you are ready to hand off with a fresh note."
+                            );
+                            self.queue_parent_message(
+                                &mut state,
+                                predecessor_id,
+                                predecessor_id,
+                                &text,
+                                policy::DELIVERY_MODE,
+                                policy::MESSAGE_CATEGORY,
+                                runtime.as_ref(),
+                            )?;
+                        }
+                    }
+                }
             }
-            self.queue_parent_message(
-                &mut state,
-                predecessor_id,
-                predecessor_id,
-                &text,
-                policy::DELIVERY_MODE,
-                policy::MESSAGE_CATEGORY,
-                runtime.as_ref(),
-            )?;
         }
         self.write_raw_json_value(&state)
+    }
+
+    /// Schedule the next durable backoff retry for a provably-unsubmitted failed
+    /// deferred launch while the predecessor remains idle with no new turns
+    /// (or auto-retired) and under `MAX_DEFERRED_LAUNCH_RETRIES`.
+    pub fn schedule_deferred_handoff_retry(
+        &self,
+        predecessor_id: &str,
+        successor_id: &str,
+        error: &str,
+    ) -> Result<Option<String>> {
+        let _guard = self.write_guard()?;
+        self.thaw_lineage_locked(&_guard, &[predecessor_id, successor_id])?;
+        let mut state = self.load_raw_json_value()?;
+        let launches = session_runtime_launch_records(&state)?;
+        let earliest_launch_created_at = launches
+            .iter()
+            .filter(|record| record.session_id == successor_id && record.operation_kind == "create")
+            .map(|record| record.created_at.as_str())
+            .min()
+            .map(str::to_owned);
+        let superseded_count = launches
+            .iter()
+            .filter(|record| {
+                record.session_id == successor_id
+                    && record.operation_kind == "create"
+                    && record.status == SUPERSEDED_LAUNCH_STATUS
+            })
+            .count();
+        if superseded_count >= policy::MAX_DEFERRED_LAUNCH_RETRIES as usize {
+            return Ok(None);
+        }
+        let scheduled = {
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let Some(predecessor) = session_object_mut(sessions, predecessor_id) else {
+                return Ok(None);
+            };
+            let Some(mut record) = raw_handoff_record(predecessor) else {
+                return Ok(None);
+            };
+            if record.state != HandoffPhase::Transferring
+                || record.successor_session_id.as_deref() != Some(successor_id)
+            {
+                return Ok(None);
+            }
+            let auto_retired = raw_session_is_auto_retired(predecessor);
+            if !auto_retired
+                && (raw_session_is_stopped(predecessor)
+                    || predecessor_took_new_turn(
+                        predecessor,
+                        &record,
+                        earliest_launch_created_at.as_deref(),
+                    ))
+            {
+                return Ok(None);
+            }
+            let Some(backoff_secs) =
+                policy::deferred_launch_retry_backoff_secs(record.launch_retry_count)
+            else {
+                return Ok(None);
+            };
+            let next_retry_at = (OffsetDateTime::now_utc() + time::Duration::seconds(backoff_secs))
+                .format(&Rfc3339)?;
+            record.next_retry_at = Some(next_retry_at.clone());
+            record.error = Some(error.to_owned());
+            write_handoff_record(predecessor, &record);
+            next_retry_at
+        };
+        self.write_raw_json_value(&state)?;
+        Ok(Some(scheduled))
+    }
+
+    /// Record that a `failed` deferred handoff's failed launch was checked and
+    /// could not be proven unsubmitted, so the sweeper does not re-probe it.
+    pub fn mark_failed_handoff_recovery_checked(
+        &self,
+        predecessor_id: &str,
+        successor_id: &str,
+        launch_id: &str,
+    ) -> Result<()> {
+        let _guard = self.write_guard()?;
+        self.thaw_lineage_locked(&_guard, &[predecessor_id, successor_id])?;
+        let mut state = self.load_raw_json_value()?;
+        let changed = {
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let Some(predecessor) = session_object_mut(sessions, predecessor_id) else {
+                return Ok(());
+            };
+            let Some(mut record) = raw_handoff_record(predecessor) else {
+                return Ok(());
+            };
+            if record.state != HandoffPhase::Failed
+                || record.successor_session_id.as_deref() != Some(successor_id)
+            {
+                return Ok(());
+            }
+            record.recovery_checked_launch_id = Some(launch_id.to_owned());
+            write_handoff_record(predecessor, &record);
+            true
+        };
+        if changed {
+            self.write_raw_json_value(&state)?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot of a predecessor's state needed by the deferred handoff failure
+    /// recovery driver.
+    pub(crate) fn handoff_predecessor_recovery_state(
+        &self,
+        predecessor_id: &str,
+        successor_id: &str,
+    ) -> Result<Option<HandoffPredecessorRecoveryState>> {
+        let parsed = self.load_parsed_state()?;
+        let Some(predecessor) = raw_session_object(&parsed.raw, predecessor_id) else {
+            return Ok(None);
+        };
+        let Some(record) = raw_handoff_record(predecessor) else {
+            return Ok(None);
+        };
+        let launches = session_runtime_launch_records(&parsed.raw)?;
+        let earliest_launch_created_at = launches
+            .iter()
+            .filter(|launch| launch.session_id == successor_id && launch.operation_kind == "create")
+            .map(|launch| launch.created_at.as_str())
+            .min();
+        let superseded_count = launches
+            .iter()
+            .filter(|launch| {
+                launch.session_id == successor_id
+                    && launch.operation_kind == "create"
+                    && launch.status == SUPERSEDED_LAUNCH_STATUS
+            })
+            .count();
+        let stopped = raw_session_is_stopped(predecessor);
+        let auto_retired = raw_session_is_auto_retired(predecessor);
+        let took_new_turn =
+            !stopped && predecessor_took_new_turn(predecessor, &record, earliest_launch_created_at);
+        Ok(Some(HandoffPredecessorRecoveryState {
+            record,
+            stopped,
+            auto_retired,
+            took_new_turn,
+            superseded_count,
+        }))
     }
 
     /// Finalize a deferred handoff whose successor launch failed after brief
@@ -656,6 +988,7 @@ impl SessionStore {
         predecessor_id: &str,
         successor_id: &str,
         error: &str,
+        launch_id: Option<&str>,
     ) -> Result<()> {
         let _guard = self.write_guard()?;
         self.thaw_lineage_locked(&_guard, &[predecessor_id, successor_id])?;
@@ -678,6 +1011,8 @@ impl SessionStore {
             record.error = Some(error.to_owned());
             record.failed_at = Some(now_rfc3339());
             record.successor_session_id = Some(successor_id.to_owned());
+            record.next_retry_at = None;
+            record.recovery_checked_launch_id = launch_id.map(ToOwned::to_owned);
             write_handoff_record(predecessor, &record);
             !raw_session_is_stopped(predecessor)
         };
@@ -1075,6 +1410,9 @@ impl SessionStore {
         if let Some(session) = session_object_mut(sessions, predecessor_id) {
             if let Some(mut record) = raw_handoff_record(session) {
                 record.state = HandoffPhase::Done;
+                record.error = None;
+                record.next_retry_at = None;
+                record.recovery_checked_launch_id = None;
                 write_handoff_record(session, &record);
             }
         }
@@ -1082,9 +1420,12 @@ impl SessionStore {
     }
 
     /// Handoffs the driver should act on now: accepted ones whose turn has
-    /// ended, and transfers a restart interrupted.
+    /// ended, transfers a restart interrupted or whose retry backoff elapsed,
+    /// and unchecked `failed` deferred handoffs with retained dead successors.
     pub fn pending_handoff_work(&self) -> Result<Vec<HandoffWork>> {
         let parsed_state = self.load_parsed_state()?;
+        let launches = session_runtime_launch_records(&parsed_state.raw)?;
+        let now = OffsetDateTime::now_utc();
         let mut work = Vec::new();
         for session in parsed_state
             .raw
@@ -1106,8 +1447,28 @@ impl SessionStore {
                 HandoffPhase::Transferring => {
                     if let Some(successor_id) = record
                         .successor_session_id
+                        .clone()
                         .or_else(|| json_text(session.get("successor_session_id")))
                     {
+                        if let Some(retry_at) = record.next_retry_at.as_deref() {
+                            let earliest_launch = launches
+                                .iter()
+                                .filter(|launch| {
+                                    launch.session_id == successor_id
+                                        && launch.operation_kind == "create"
+                                })
+                                .map(|launch| launch.created_at.as_str())
+                                .min();
+                            let took_new_turn = !raw_session_is_auto_retired(session)
+                                && !raw_session_is_stopped(session)
+                                && predecessor_took_new_turn(session, &record, earliest_launch);
+                            if !took_new_turn
+                                && OffsetDateTime::parse(retry_at.trim(), &Rfc3339)
+                                    .is_ok_and(|at| now < at)
+                            {
+                                continue;
+                            }
+                        }
                         work.push(HandoffWork::Resume {
                             predecessor_id: id,
                             successor_id,
@@ -1123,6 +1484,31 @@ impl SessionStore {
                             predecessor_id: id,
                             successor_id,
                         });
+                    }
+                }
+                HandoffPhase::Failed
+                    if !raw_session_is_stopped(session) || raw_session_is_auto_retired(session) =>
+                {
+                    if let Some(successor_id) = record
+                        .successor_session_id
+                        .or_else(|| json_text(session.get("successor_session_id")))
+                    {
+                        if parsed_state.raw["handoff_deferred_sessions"][&successor_id] == true {
+                            if let Some(launch) = launches
+                                .iter()
+                                .find(|launch| is_current_create_launch(launch, &successor_id))
+                                .filter(|launch| launch.status == "failed")
+                            {
+                                if record.recovery_checked_launch_id.as_deref()
+                                    != Some(launch.id.as_str())
+                                {
+                                    work.push(HandoffWork::RecoverFailed {
+                                        predecessor_id: id,
+                                        successor_id,
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -2519,5 +2905,171 @@ exit 0
             record(&store, "pred0001").unwrap().state,
             HandoffPhase::Done
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retire_unsubmitted_handoff_launch_covers_codex_fork_and_agy_with_retry_cap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_path("retire-cf-agy");
+        fs::create_dir_all(&root).unwrap();
+        let agy_app = root.join("agy-app");
+        fs::create_dir_all(agy_app.join("brain")).unwrap();
+        let state_file = root.join("sessions.json");
+        let stub_runtime = |name: &str, body: &str| {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            TmuxRuntime::from_config(&crate::config::RustCoreConfig::default())
+                .with_tmux_binary_for_test(path.display().to_string())
+                .with_agy_app_data_dir(agy_app.clone())
+        };
+        let absent = stub_runtime("absent-tmux", "echo \"can't find session: x\" >&2; exit 1");
+        let live = stub_runtime("live-tmux", "exit 0");
+        let no_socket = stub_runtime(
+            "no-socket-tmux",
+            "echo 'error connecting to socket (No such file or directory)' >&2; exit 1",
+        );
+
+        let cf_log = root.join("cfsucc1-1234.log");
+        let cf_events = absent
+            .codex_fork_runtime_artifacts(&TmuxSessionSpec {
+                session_id: "cfsucc1".into(),
+                session_credential: None,
+                tmux_session: "cfsucc1".into(),
+                working_dir: root.display().to_string(),
+                log_file: cf_log.clone(),
+                provider: "codex-fork".into(),
+                initial_message: None,
+                force_initial_prompt_stdin: false,
+                claude_session_id: None,
+                model: None,
+                reasoning_effort: None,
+            })
+            .unwrap()
+            .unwrap()
+            .event_stream_path;
+        let base_cf = json!({
+            "sessions": [
+                session("cfsucc1", "stopped", json!({"provider": "codex-fork", "log_file": cf_log}))
+            ],
+            "handoff_deferred_sessions": {"cfsucc1": true},
+            "session_runtime_launches": [{
+                "id": "launch-cf-1",
+                "operation_kind": "create",
+                "session_id": "cfsucc1",
+                "tmux_session": "cfsucc1",
+                "working_dir": root,
+                "log_file": cf_log,
+                "provider": "codex-fork",
+                "initial_message": "[sm handoff] Continue work",
+                "force_initial_prompt_stdin": true,
+                "credential_sha256": "deadbeef",
+                "status": "failed",
+                "created_at": now_rfc3339(),
+                "updated_at": now_rfc3339(),
+                "failure_reason": "startup timed out"
+            }]
+        });
+        fs::write(&state_file, base_cf.to_string()).unwrap();
+        let store = SessionStore::new_with_queue(state_file.clone(), root.join("queue.db"));
+
+        // Live or inconclusive tmux fails closed.
+        assert!(!store
+            .retire_unsubmitted_handoff_launch("cfsucc1", &live)
+            .unwrap());
+        assert!(!store
+            .retire_unsubmitted_handoff_launch("cfsucc1", &no_socket)
+            .unwrap());
+        // Written user turn in event stream fails closed.
+        fs::write(
+            &cf_events,
+            "{\"schema_version\":2,\"event_type\":\"item/started\",\"payload\":{\"item\":{\"type\":\"userMessage\",\"content\":\"hi\"}}}\n",
+        )
+        .unwrap();
+        assert!(!store
+            .retire_unsubmitted_handoff_launch("cfsucc1", &absent)
+            .unwrap());
+        // Event stream with only session/configured + absent tmux -> supersedes!
+        fs::write(
+            &cf_events,
+            "{\"schema_version\":2,\"event_type\":\"session/configured\",\"payload\":{}}\n",
+        )
+        .unwrap();
+        assert!(store
+            .retire_unsubmitted_handoff_launch("cfsucc1", &absent)
+            .unwrap());
+
+        // Enforce MAX_DEFERRED_LAUNCH_RETRIES (2): second failed launch supersedes,
+        // third failed launch does not.
+        for (id, expected) in [("launch-cf-2", true), ("launch-cf-3", false)] {
+            let mut state = store.load_raw_json_value().unwrap();
+            let mut next = state["session_runtime_launches"][0].clone();
+            next["id"] = json!(id);
+            next["status"] = json!("failed");
+            state["session_runtime_launches"]
+                .as_array_mut()
+                .unwrap()
+                .push(next);
+            store.write_raw_json_value(&state).unwrap();
+            assert_eq!(
+                store
+                    .retire_unsubmitted_handoff_launch("cfsucc1", &absent)
+                    .unwrap(),
+                expected
+            );
+        }
+
+        // Agy: bound provider_resume_id or matching brain transcript fails closed;
+        // null resume id + empty brain + absent tmux supersedes.
+        let brief = "[sm handoff] You are taking over from worker (pred0001).";
+        let base_agy = json!({
+            "sessions": [
+                session("agysucc1", "stopped", json!({"provider": "agy", "provider_resume_id": null}))
+            ],
+            "handoff_deferred_sessions": {"agysucc1": true},
+            "session_runtime_launches": [{
+                "id": "launch-agy-1",
+                "operation_kind": "create",
+                "session_id": "agysucc1",
+                "tmux_session": "agysucc1",
+                "working_dir": root,
+                "log_file": root.join("agysucc1.log"),
+                "provider": "agy",
+                "provider_resume_id": null,
+                "initial_message": brief,
+                "force_initial_prompt_stdin": true,
+                "credential_sha256": "deadbeef",
+                "status": "failed",
+                "created_at": now_rfc3339(),
+                "updated_at": now_rfc3339(),
+                "failure_reason": "timed out waiting for agy"
+            }]
+        });
+        store.write_raw_json_value(&base_agy).unwrap();
+        let match_logs = agy_app
+            .join("brain")
+            .join("conv-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&match_logs).unwrap();
+        let match_file = match_logs.join("transcript.jsonl");
+        fs::write(
+            &match_file,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\n{brief}\\n</USER_REQUEST>\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(!store
+            .retire_unsubmitted_handoff_launch("agysucc1", &absent)
+            .unwrap());
+        fs::remove_file(&match_file).unwrap();
+        assert!(store
+            .retire_unsubmitted_handoff_launch("agysucc1", &absent)
+            .unwrap());
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

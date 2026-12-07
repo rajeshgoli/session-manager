@@ -2846,6 +2846,59 @@ fn codex_event_stream_has_user_turn(path: &Path, initial_offset: u64, prompt: &s
     })
 }
 
+/// True when a dead `codex-fork` launch provably never started a user turn in
+/// its event stream. Fails closed when the artifact directory or event stream
+/// cannot be read, contains a truncated/unparseable line, or records any user
+/// turn or turn-start event.
+pub(crate) fn codex_fork_provider_brief_unwritten(session_id: &str, log_file: &Path) -> bool {
+    let Some(artifact_dir) = log_file.parent().filter(|dir| !dir.as_os_str().is_empty()) else {
+        return false;
+    };
+    match fs::read_dir(artifact_dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    let mut candidates = vec![artifact_dir.join(format!(
+        "{}.codex-fork.events.jsonl",
+        safe_session_artifact_basename(session_id)
+    ))];
+    if let Some(legacy) =
+        crate::sessions::codex_fork_legacy_event_stream_path_from_log_file(log_file)
+    {
+        if !candidates.contains(&legacy) {
+            candidates.push(legacy);
+        }
+    }
+    for path in candidates {
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        for line in content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                return false;
+            };
+            let is_user_or_turn_start = event.get("payload").is_some_and(|payload| {
+                payload.get("UserTurn").is_some() || payload.get("TurnStarted").is_some()
+            }) || event.get("event_type").and_then(Value::as_str)
+                == Some("turn/started")
+                || (event.get("event_type").and_then(Value::as_str) == Some("item/started")
+                    && event.pointer("/payload/item/type").and_then(Value::as_str)
+                        == Some("userMessage"));
+            if is_user_or_turn_start {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Match a provider acknowledgement to the immutable submitted brief.
 ///
 /// Codex currently normalizes one terminal line-feed out of initial prompts.
@@ -4490,6 +4543,122 @@ fn agy_transcript_has_matching_user_input(path: &Path, start_offset: u64, prompt
         }
     }
     false
+}
+
+/// True when a dead `agy` launch provably never accepted `prompt`: no in-memory
+/// hook signal recorded it for `session_id` and no `agy` brain transcript
+/// created or modified around/after `launched_at` contains a matching
+/// `USER_INPUT`. Fails closed when `app_data_dir`, its `brain/` directory, or
+/// any candidate transcript cannot be listed or read.
+pub(crate) fn agy_provider_brief_unwritten(
+    app_data_dir: &Path,
+    session_id: &str,
+    prompt: &str,
+    launched_at: Option<std::time::SystemTime>,
+) -> bool {
+    if app_data_dir.as_os_str().is_empty() || prompt.trim().is_empty() {
+        return false;
+    }
+    if let Ok(map) = agy_hook_signals().lock() {
+        if let Some(signal) = map.get(session_id) {
+            if signal.conversation_id.is_some()
+                || signal.transcript_path.is_some()
+                || signal
+                    .last_pre_invocation
+                    .as_ref()
+                    .is_some_and(|(_, input)| agy_text_matches_brief_prefix(input, prompt))
+            {
+                return false;
+            }
+        }
+    } else {
+        return false;
+    }
+    let brain_dir = app_data_dir.join("brain");
+    let entries = match fs::read_dir(&brain_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match fs::metadata(app_data_dir) {
+                Ok(_) => true,
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+        }
+        Err(_) => return false,
+    };
+    let expected_prefix: String = agy_normalize_brief_text(prompt).chars().take(64).collect();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let logs_dir = entry.path().join(".system_generated").join("logs");
+        match fs::read_dir(&logs_dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+        for file_name in ["transcript.jsonl", "transcript_full.jsonl"] {
+            let transcript_path = logs_dir.join(file_name);
+            let meta = match fs::metadata(&transcript_path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            };
+            let Ok(modified) = meta.modified() else {
+                return false;
+            };
+            if launched_at.is_some_and(|at| {
+                modified
+                    .checked_add(Duration::from_secs(2))
+                    .is_some_and(|skewed| skewed < at)
+            }) {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&transcript_path) else {
+                return false;
+            };
+            let mut saw_valid_line = false;
+            for line in content
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                match serde_json::from_str::<serde_json::Value>(line) {
+                    Ok(value) => {
+                        saw_valid_line = true;
+                        if value.get("type").and_then(serde_json::Value::as_str)
+                            == Some("USER_INPUT")
+                            && value
+                                .get("content")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|text| agy_text_matches_brief_prefix(text, prompt))
+                        {
+                            return false;
+                        }
+                    }
+                    Err(_) => {
+                        // Fail closed if the initial line is truncated or a
+                        // corrupt line mentions USER_INPUT or the brief prefix.
+                        let normalized = agy_normalize_brief_text(line);
+                        if !saw_valid_line
+                            || line.contains("USER_INPUT")
+                            || (!expected_prefix.is_empty()
+                                && normalized.contains(&expected_prefix))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 struct AgyInitialBriefMonitor {
@@ -8264,5 +8433,161 @@ exit 0
             .skip(start)
             .find_map(|(index, line)| line.contains(needle).then_some(index))
             .unwrap_or_else(|| panic!("missing {needle:?} after line {start}; log: {lines:?}"))
+    }
+
+    #[test]
+    fn agy_provider_brief_unwritten_proves_absence_and_fails_closed() {
+        let root = env::temp_dir().join(format!(
+            "sm-agy-unwritten-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let brain = root.join("brain");
+        fs::create_dir_all(&brain).unwrap();
+        let brief = "[sm handoff] You are taking over from tsurugi-h2 (a2f9d4c1), which stopped at 40% context.";
+        let launched_at = Some(std::time::SystemTime::now() - Duration::from_secs(5));
+
+        // Empty brain dir -> unwritten.
+        assert!(agy_provider_brief_unwritten(
+            &root,
+            "succ-agy-1",
+            brief,
+            launched_at
+        ));
+
+        // Unrelated conversation transcript -> still unwritten.
+        let other_logs = brain
+            .join("conv-other")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&other_logs).unwrap();
+        fs::write(
+            other_logs.join("transcript.jsonl"),
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nUnrelated task\\n</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+        assert!(agy_provider_brief_unwritten(
+            &root,
+            "succ-agy-1",
+            brief,
+            launched_at
+        ));
+
+        // Matching USER_INPUT in brain transcript -> written (must return false).
+        let match_logs = brain
+            .join("conv-match")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&match_logs).unwrap();
+        let match_transcript = match_logs.join("transcript.jsonl");
+        fs::write(
+            &match_transcript,
+            format!(
+                "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\n{brief}\\n</USER_REQUEST>\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(!agy_provider_brief_unwritten(
+            &root,
+            "succ-agy-1",
+            brief,
+            launched_at
+        ));
+        fs::remove_file(&match_transcript).unwrap();
+
+        // Corrupt first line -> fail closed.
+        fs::write(&match_transcript, "{truncated").unwrap();
+        assert!(!agy_provider_brief_unwritten(
+            &root,
+            "succ-agy-1",
+            brief,
+            launched_at
+        ));
+        fs::remove_file(&match_transcript).unwrap();
+
+        // Unreadable logs dir -> fail closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&match_logs, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(!agy_provider_brief_unwritten(
+                &root,
+                "succ-agy-1",
+                brief,
+                launched_at
+            ));
+            fs::set_permissions(&match_logs, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // In-memory hook signal for this session -> fail closed.
+        record_agy_pre_invocation_signal("succ-agy-hook", Some("conv-99"), Some(brief));
+        assert!(!agy_provider_brief_unwritten(
+            &root,
+            "succ-agy-hook",
+            brief,
+            launched_at
+        ));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn codex_fork_provider_brief_unwritten_proves_absence_and_fails_closed() {
+        let root = env::temp_dir().join(format!(
+            "sm-codex-fork-unwritten-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log_file = root.join("cf2775-1234.log");
+        let events = root.join(format!(
+            "{}.codex-fork.events.jsonl",
+            safe_session_artifact_basename("cf2775")
+        ));
+
+        // No event stream yet -> unwritten.
+        assert!(codex_fork_provider_brief_unwritten("cf2775", &log_file));
+
+        // Only session_configured (no user turn) -> unwritten.
+        fs::write(
+            &events,
+            "{\"schema_version\":2,\"event_type\":\"session/configured\",\"payload\":{}}\n",
+        )
+        .unwrap();
+        assert!(codex_fork_provider_brief_unwritten("cf2775", &log_file));
+
+        // Schema-v2 userMessage -> written (fail closed).
+        fs::write(
+            &events,
+            "{\"schema_version\":2,\"event_type\":\"item/started\",\"payload\":{\"item\":{\"type\":\"userMessage\",\"content\":\"hi\"}}}\n",
+        )
+        .unwrap();
+        assert!(!codex_fork_provider_brief_unwritten("cf2775", &log_file));
+
+        // Legacy UserTurn -> written (fail closed).
+        fs::write(&events, "{\"payload\":{\"UserTurn\":{\"items\":[]}}}\n").unwrap();
+        assert!(!codex_fork_provider_brief_unwritten("cf2775", &log_file));
+
+        // Truncated/corrupt line -> fail closed.
+        fs::write(&events, "{\"payload\":").unwrap();
+        assert!(!codex_fork_provider_brief_unwritten("cf2775", &log_file));
+
+        // Unreadable event stream -> fail closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&events, "").unwrap();
+            fs::set_permissions(&events, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(!codex_fork_provider_brief_unwritten("cf2775", &log_file));
+            fs::set_permissions(&events, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

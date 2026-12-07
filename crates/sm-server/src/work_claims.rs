@@ -1429,12 +1429,31 @@ impl WorkClaimStore {
             params![predecessor_id],
         )?;
         let now = now_rfc3339();
+        let mut moved = 0usize;
         for claim in &claims {
+            let duplicate_on_target: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM work_claims
+                     WHERE repo = ?1 AND number = ?2 AND session_id = ?3 AND ended_at IS NULL
+                 )",
+                params![claim.repo, claim.number, successor_id],
+                |row| row.get(0),
+            )?;
+            if duplicate_on_target {
+                tx.execute(
+                    "UPDATE work_claims
+                        SET ended_at = ?2, end_reason = 'superseded', ended_by_session_id = ?3
+                      WHERE id = ?1 AND session_id = ?4 AND ended_at IS NULL",
+                    params![claim.id, now, successor_id, predecessor_id],
+                )?;
+                continue;
+            }
             tx.execute(
                 "UPDATE work_claims SET session_id = ?2, session_name = ?3
                   WHERE id = ?1 AND session_id = ?4 AND ended_at IS NULL",
                 params![claim.id, successor_id, successor_name, predecessor_id],
             )?;
+            moved += 1;
             let (ticket, pr) = item_keys(&tx, &claim.repo, claim.kind(), claim.number)?;
             write_event(
                 &tx,
@@ -1456,8 +1475,13 @@ impl WorkClaimStore {
             params![predecessor_id, successor_id],
         )?;
         // Open agent waits follow the work: the successor keeps waiting, and
-        // a wait on the predecessor now waits on the successor (#2477).
-        for column in ["waiter_session_id", "target_session_id"] {
+        // a wait on the predecessor now waits on the successor (#2477). Close
+        // any duplicate wait left behind by `UPDATE OR IGNORE` (e.g. during
+        // late rollback after the predecessor already opened an identical wait).
+        for (column, duplicate_reason) in [
+            ("waiter_session_id", "waiter_retired"),
+            ("target_session_id", "target_retired"),
+        ] {
             tx.execute(
                 &format!(
                     "UPDATE OR IGNORE agent_waits SET {column} = ?2
@@ -1465,9 +1489,17 @@ impl WorkClaimStore {
                 ),
                 params![predecessor_id, successor_id],
             )?;
+            tx.execute(
+                &format!(
+                    "UPDATE agent_waits
+                        SET ended_at = ?2, end_reason = ?3, updated_at = ?2
+                      WHERE {column} = ?1 AND ended_at IS NULL"
+                ),
+                params![predecessor_id, now, duplicate_reason],
+            )?;
         }
         tx.commit()?;
-        Ok(claims.len())
+        Ok(moved)
     }
 
     /// Spawn step 4: the session exists, so the claim becomes real and

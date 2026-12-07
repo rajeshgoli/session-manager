@@ -62,7 +62,9 @@ use crate::handoff::policy::HandoffDefaults;
 use handoff_store::{handoff_session_ref, handoff_view_for_record};
 pub use handoff_store::{HandoffPolicyOutcome, ReviewAsk};
 use handoff_transfer::handoff_fences_delivery_raw;
-pub use handoff_transfer::{HandoffAcceptOutcome, HandoffFacts, HandoffWork, SuccessorPlan};
+pub use handoff_transfer::{
+    HandoffAcceptOutcome, HandoffFacts, HandoffWork, RollbackHandoffMode, SuccessorPlan,
+};
 use session_cold::{ColdSegment, MergedRaw};
 
 /// The provider is live, but acceptance of its submitted initial turn is unknown.
@@ -5462,58 +5464,116 @@ impl SessionStore {
         )
     }
 
-    /// A failed Claude successor launch whose terminal is gone and whose
-    /// provider session was never written never received its brief, so
-    /// launching it again cannot duplicate work. Mark the attempt superseded
-    /// so the handoff launches afresh, once; true when it did (#2409).
+    #[cfg(test)]
+    pub(crate) fn write_raw_json_value_for_test(&self, value: &Value) -> Result<()> {
+        self.write_raw_json_value(value)
+    }
+
+    /// True when a failed deferred handoff create launch provably never
+    /// submitted its brief and no live tmux terminal remains.
+    ///
+    /// Fails closed on live or inconclusive tmux probes, unreadable provider
+    /// directories/files, or any provider evidence that a turn was written.
+    pub(crate) fn deferred_handoff_launch_provably_unsubmitted(
+        &self,
+        launch: &SessionRuntimeLaunchRecord,
+        session_provider_resume_id: Option<&str>,
+        runtime: &TmuxRuntime,
+    ) -> bool {
+        if launch.operation_kind != "create" || launch.status != "failed" {
+            return false;
+        }
+        let probe = runtime
+            .for_socket_name(launch.tmux_socket_name.as_deref())
+            .probe_session_for_restore(&launch.tmux_session);
+        if launch.unsubmitted_teardown_confirmed {
+            return !matches!(probe, crate::runtime::RestoreTmuxLivenessOutcome::Live);
+        }
+        // Only tmux's explicit "can't find session" proves the terminal gone;
+        // a missing socket or transport error can hide a live server.
+        if !matches!(probe, crate::runtime::RestoreTmuxLivenessOutcome::Absent) {
+            return false;
+        }
+        let launched_at = OffsetDateTime::parse(&launch.created_at, &Rfc3339)
+            .ok()
+            .map(std::time::SystemTime::from);
+        match launch.provider.as_str() {
+            "claude" => launch
+                .provider_resume_id
+                .as_deref()
+                .is_some_and(|provider_id| {
+                    crate::runtime::claude_provider_session_unwritten(
+                        &self.claude_projects_roots,
+                        &launch.working_dir,
+                        provider_id,
+                        launched_at,
+                    )
+                }),
+            "agy" => {
+                if launch.provider_resume_id.is_some()
+                    || session_provider_resume_id
+                        .map(str::trim)
+                        .is_some_and(|id| !id.is_empty())
+                {
+                    return false;
+                }
+                let Some(prompt) = launch.initial_message.as_deref() else {
+                    return false;
+                };
+                crate::runtime::agy_provider_brief_unwritten(
+                    runtime.agy_app_data_dir(),
+                    &launch.session_id,
+                    prompt,
+                    launched_at,
+                )
+            }
+            "codex-fork" => crate::runtime::codex_fork_provider_brief_unwritten(
+                &launch.session_id,
+                &expand_home(&launch.log_file),
+            ),
+            _ => false,
+        }
+    }
+
+    /// A failed deferred successor launch (`claude`, `codex-fork`, or `agy`)
+    /// whose terminal is gone and whose provider provably never accepted its
+    /// brief cannot duplicate work. Mark the attempt superseded so the handoff
+    /// can relaunch up to `MAX_DEFERRED_LAUNCH_RETRIES` times; true when it
+    /// did (#2409, #2775).
+    #[cfg(test)]
     pub(crate) fn retire_unsubmitted_handoff_launch(
         &self,
         id: &str,
         runtime: &TmuxRuntime,
     ) -> Result<bool> {
-        let unsubmitted = |launch: &SessionRuntimeLaunchRecord| {
-            launch.status == "failed"
-                && launch.provider == "claude"
-                && launch
-                    .provider_resume_id
-                    .as_deref()
-                    .is_some_and(|provider_id| {
-                        crate::runtime::claude_provider_session_unwritten(
-                            &self.claude_projects_roots,
-                            &launch.working_dir,
-                            provider_id,
-                            OffsetDateTime::parse(&launch.created_at, &Rfc3339)
-                                .ok()
-                                .map(std::time::SystemTime::from),
-                        )
-                    })
-        };
-        let launches = session_runtime_launch_records(&self.load_parsed_state()?.raw)?;
-        // One relaunch only: a cause that repeats (a missing worktree, say)
-        // would otherwise relaunch on every sweep.
-        if launches
+        let parsed = self.load_parsed_state()?;
+        let session_resume_id = raw_session_object(&parsed.raw, id)
+            .and_then(|session| json_text(session.get("provider_resume_id")));
+        let launches = session_runtime_launch_records(&parsed.raw)?;
+        let superseded_count = launches
             .iter()
-            .any(|launch| launch.session_id == id && launch.status == SUPERSEDED_LAUNCH_STATUS)
-        {
+            .filter(|launch| {
+                launch.session_id == id
+                    && launch.operation_kind == "create"
+                    && launch.status == SUPERSEDED_LAUNCH_STATUS
+            })
+            .count();
+        if superseded_count >= crate::handoff::policy::MAX_DEFERRED_LAUNCH_RETRIES as usize {
             return Ok(false);
         }
         let Some(launch) = launches
             .into_iter()
             .find(|launch| is_current_create_launch(launch, id))
-            .filter(|launch| unsubmitted(launch))
+            .filter(|launch| {
+                self.deferred_handoff_launch_provably_unsubmitted(
+                    launch,
+                    session_resume_id.as_deref(),
+                    runtime,
+                )
+            })
         else {
             return Ok(false);
         };
-        // Only tmux's explicit "can't find session" proves the terminal gone;
-        // a missing socket can hide a live server.
-        if !matches!(
-            runtime
-                .for_socket_name(launch.tmux_socket_name.as_deref())
-                .probe_session_for_restore(&launch.tmux_session),
-            crate::runtime::RestoreTmuxLivenessOutcome::Absent
-        ) {
-            return Ok(false);
-        }
         let _guard = self.write_guard()?;
         self.thaw_ids_locked(&_guard, &[id])?;
         let mut state = self.load_raw_json_value()?;
@@ -5521,10 +5581,20 @@ impl SessionStore {
             return Ok(false);
         }
         let mut records = session_runtime_launch_records(&state)?;
+        let superseded_count = records
+            .iter()
+            .filter(|record| {
+                record.session_id == id
+                    && record.operation_kind == "create"
+                    && record.status == SUPERSEDED_LAUNCH_STATUS
+            })
+            .count();
+        if superseded_count >= crate::handoff::policy::MAX_DEFERRED_LAUNCH_RETRIES as usize {
+            return Ok(false);
+        }
         let Some(record) = records
             .iter_mut()
-            .find(|record| record.id == launch.id)
-            .filter(|record| unsubmitted(record))
+            .find(|record| record.id == launch.id && record.status == "failed")
         else {
             return Ok(false);
         };
@@ -5535,6 +5605,105 @@ impl SessionStore {
         eprintln!(
             "handoff successor {id} never received its brief; relaunching after failed launch {}",
             launch.id
+        );
+        Ok(true)
+    }
+
+    /// Atomically supersede a provably-unsubmitted failed deferred launch and
+    /// advance the predecessor's durable retry counter, only if the predecessor
+    /// is still in `transferring`, eligible for retry (idle with no new turns
+    /// or auto-retired), and under `MAX_DEFERRED_LAUNCH_RETRIES`.
+    pub(crate) fn supersede_unsubmitted_handoff_launch_for_retry(
+        &self,
+        predecessor_id: &str,
+        successor_id: &str,
+        launch_id: &str,
+        runtime: &TmuxRuntime,
+    ) -> Result<bool> {
+        let parsed = self.load_parsed_state()?;
+        let session_resume_id = raw_session_object(&parsed.raw, successor_id)
+            .and_then(|session| json_text(session.get("provider_resume_id")));
+        let launches = session_runtime_launch_records(&parsed.raw)?;
+        let Some(launch) = launches.iter().find(|launch| {
+            launch.id == launch_id && is_current_create_launch(launch, successor_id)
+        }) else {
+            return Ok(false);
+        };
+        if !self.deferred_handoff_launch_provably_unsubmitted(
+            launch,
+            session_resume_id.as_deref(),
+            runtime,
+        ) {
+            return Ok(false);
+        }
+        let _guard = self.write_guard()?;
+        self.thaw_lineage_locked(&_guard, &[predecessor_id, successor_id])?;
+        let mut state = self.load_raw_json_value()?;
+        if state["handoff_deferred_sessions"][successor_id] != true {
+            return Ok(false);
+        }
+        let mut records = session_runtime_launch_records(&state)?;
+        let superseded_count = records
+            .iter()
+            .filter(|record| {
+                record.session_id == successor_id
+                    && record.operation_kind == "create"
+                    && record.status == SUPERSEDED_LAUNCH_STATUS
+            })
+            .count();
+        if superseded_count >= crate::handoff::policy::MAX_DEFERRED_LAUNCH_RETRIES as usize {
+            return Ok(false);
+        }
+        let earliest_launch_created_at = records
+            .iter()
+            .filter(|record| record.session_id == successor_id && record.operation_kind == "create")
+            .map(|record| record.created_at.as_str())
+            .min()
+            .map(str::to_owned);
+        let now = now_rfc3339();
+        {
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let Some(predecessor) = session_object_mut(sessions, predecessor_id) else {
+                return Ok(false);
+            };
+            let Some(mut handoff) = handoff_transfer::raw_handoff_record(predecessor) else {
+                return Ok(false);
+            };
+            if handoff.state != crate::handoff::policy::HandoffPhase::Transferring
+                || handoff.successor_session_id.as_deref() != Some(successor_id)
+                || handoff.launch_retry_count >= crate::handoff::policy::MAX_DEFERRED_LAUNCH_RETRIES
+            {
+                return Ok(false);
+            }
+            let auto_retired = handoff_transfer::raw_session_is_auto_retired(predecessor);
+            if !auto_retired
+                && (raw_session_is_stopped(predecessor)
+                    || handoff_transfer::predecessor_took_new_turn(
+                        predecessor,
+                        &handoff,
+                        earliest_launch_created_at.as_deref(),
+                    ))
+            {
+                return Ok(false);
+            }
+            let Some(record) = records
+                .iter_mut()
+                .find(|record| record.id == launch_id && record.status == "failed")
+            else {
+                return Ok(false);
+            };
+            record.status = SUPERSEDED_LAUNCH_STATUS.to_owned();
+            record.updated_at = now;
+            handoff.launch_retry_count = handoff.launch_retry_count.saturating_add(1);
+            handoff.next_retry_at = None;
+            handoff.error = None;
+            handoff.recovery_checked_launch_id = None;
+            handoff_transfer::write_handoff_record(predecessor, &handoff);
+        }
+        store_session_runtime_launch_records(&mut state, &records)?;
+        self.write_raw_json_value(&state)?;
+        eprintln!(
+            "handoff successor {successor_id} never received its brief; retrying after failed launch {launch_id}"
         );
         Ok(true)
     }

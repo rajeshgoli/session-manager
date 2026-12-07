@@ -5,10 +5,10 @@
 
 use super::*;
 use crate::handoff::execute::{self, Brief, HandoffNote};
-use crate::handoff::policy::PolicyUpdate;
+use crate::handoff::policy::{HandoffPhase, PolicyUpdate, MAX_DEFERRED_LAUNCH_RETRIES};
 use crate::sessions::{
-    HandoffAcceptOutcome, HandoffPolicyOutcome, HandoffWork, ReviewAsk, SessionRuntimeLaunchRecord,
-    SuccessorPlan,
+    HandoffAcceptOutcome, HandoffPolicyOutcome, HandoffWork, ReviewAsk, RollbackHandoffMode,
+    SessionRuntimeLaunchRecord, SuccessorPlan,
 };
 use crate::work_claims::HandoffScope;
 
@@ -599,6 +599,27 @@ pub(super) fn spawn_handoff_sweeper(state: Arc<AppState>) {
                             }
                         });
                     }
+                    HandoffWork::RecoverFailed {
+                        predecessor_id,
+                        successor_id,
+                    } => {
+                        tokio::spawn(async move {
+                            let Some(_running) = RunningHandoff::take(&predecessor_id) else {
+                                return;
+                            };
+                            if let Err(error) = recover_failed_deferred_handoff(
+                                &state,
+                                &predecessor_id,
+                                &successor_id,
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "recovering the failed handoff of {predecessor_id} -> {successor_id} failed: {error:#}"
+                                );
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -799,17 +820,7 @@ async fn deliver_successor_brief(
         if status == "applied" {
             return Ok(());
         }
-        let (store, runtime, id) = (
-            state.session_store.clone(),
-            state.runtime(),
-            successor_id.to_owned(),
-        );
-        let relaunch = tokio::task::spawn_blocking(move || {
-            store.retire_unsubmitted_handoff_launch(&id, &runtime)
-        })
-        .await??;
-        anyhow::ensure!(
-            relaunch,
+        anyhow::bail!(
             "handoff runtime launch is {status}; inspect retained diagnostics before recovery"
         );
     }
@@ -983,8 +994,9 @@ fn api_error_reason(error: &ApiError) -> String {
 
 /// Check whether a deferred handoff already has a non-applied launch record
 /// before touching any work stores. Returns `Ok(true)` when a failed launch was
-/// finalized (rolled back or marked failed), `Ok(false)` when `complete_handoff`
-/// should proceed, or `Err` when a launch is still in-flight.
+/// handled (scheduled for backoff retry, rolled back, or marked fail-closed),
+/// `Ok(false)` when `complete_handoff` should proceed (fresh launch or due
+/// retry superseded), or `Err` when a launch is still in-flight.
 async fn resolve_existing_deferred_launch(
     state: &Arc<AppState>,
     predecessor_id: &str,
@@ -1006,24 +1018,14 @@ async fn resolve_existing_deferred_launch(
         return Ok(false);
     }
     if launch.status == "failed" {
-        if launch.unsubmitted_teardown_confirmed {
-            finalize_failed_deferred_handoff(state, predecessor_id, successor_id, &launch).await?;
-            return Ok(true);
-        }
-        let (store, runtime, id) = (
-            state.session_store.clone(),
-            state.runtime(),
-            successor_id.to_owned(),
-        );
-        let relaunch = tokio::task::spawn_blocking(move || {
-            store.retire_unsubmitted_handoff_launch(&id, &runtime)
-        })
-        .await??;
-        if relaunch {
-            return Ok(false);
-        }
-        finalize_failed_deferred_handoff(state, predecessor_id, successor_id, &launch).await?;
-        return Ok(true);
+        return handle_failed_deferred_handoff_launch(
+            state,
+            predecessor_id,
+            successor_id,
+            &launch,
+            true,
+        )
+        .await;
     }
     anyhow::bail!(
         "handoff runtime launch is {}; inspect retained diagnostics before recovery",
@@ -1058,7 +1060,8 @@ async fn maybe_finalize_failed_deferred_handoff(
         }
     };
     if let Err(error) =
-        finalize_failed_deferred_handoff(state, predecessor_id, successor_id, &launch).await
+        handle_failed_deferred_handoff_launch(state, predecessor_id, successor_id, &launch, false)
+            .await
     {
         eprintln!(
             "finalizing failed handoff of {predecessor_id} -> {successor_id} failed: {error:#}"
@@ -1066,12 +1069,162 @@ async fn maybe_finalize_failed_deferred_handoff(
     }
 }
 
-async fn finalize_failed_deferred_handoff(
+/// Decide the next action for a `failed` deferred launch in `transferring`:
+/// - Not provably unsubmitted -> fail closed (retain successor & obligations).
+/// - Provably unsubmitted + predecessor took new turns -> rollback + fresh re-ask.
+/// - Provably unsubmitted + retries exhausted (or predecessor manually stopped)
+///   -> rollback + `failed` + D.6.
+/// - Provably unsubmitted + eligible for retry -> schedule durable backoff, or
+///   supersede & return `Ok(false)` once the backoff window has elapsed.
+async fn handle_failed_deferred_handoff_launch(
     state: &Arc<AppState>,
     predecessor_id: &str,
     successor_id: &str,
     launch: &SessionRuntimeLaunchRecord,
+    allow_immediate_supersede: bool,
+) -> anyhow::Result<bool> {
+    handle_failed_deferred_handoff_launch_with_runtime(
+        state,
+        predecessor_id,
+        successor_id,
+        launch,
+        allow_immediate_supersede,
+        state.runtime(),
+    )
+    .await
+}
+
+async fn handle_failed_deferred_handoff_launch_with_runtime(
+    state: &Arc<AppState>,
+    predecessor_id: &str,
+    successor_id: &str,
+    launch: &SessionRuntimeLaunchRecord,
+    allow_immediate_supersede: bool,
+    runtime: crate::runtime::TmuxRuntime,
+) -> anyhow::Result<bool> {
+    let reason = launch
+        .failure_reason
+        .as_deref()
+        .unwrap_or("successor runtime launch failed")
+        .to_owned();
+    let (task_state, pred, succ, launch) = (
+        state.clone(),
+        predecessor_id.to_owned(),
+        successor_id.to_owned(),
+        launch.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let store = &task_state.session_store;
+        let Some(pred_state) = store.handoff_predecessor_recovery_state(&pred, &succ)? else {
+            return Ok(true);
+        };
+        let succ_resume_id = store
+            .get_session(&succ)?
+            .and_then(|session| session.provider_resume_id);
+        let provably_unsubmitted = store.deferred_handoff_launch_provably_unsubmitted(
+            &launch,
+            succ_resume_id.as_deref(),
+            &runtime,
+        );
+        if !provably_unsubmitted {
+            store.fail_handoff_after_launch_failure(&pred, &succ, &reason, Some(&launch.id))?;
+            return Ok(true);
+        }
+        if !pred_state.stopped && pred_state.took_new_turn {
+            rollback_handoff_work_with_mode(
+                &task_state,
+                store,
+                &pred,
+                &succ,
+                &reason,
+                RollbackHandoffMode::ResetAndReask,
+            )?;
+            return Ok(true);
+        }
+        if (pred_state.stopped && !pred_state.auto_retired)
+            || pred_state.record.launch_retry_count >= MAX_DEFERRED_LAUNCH_RETRIES
+            || pred_state.superseded_count >= MAX_DEFERRED_LAUNCH_RETRIES as usize
+        {
+            rollback_handoff_work_with_mode(
+                &task_state,
+                store,
+                &pred,
+                &succ,
+                &reason,
+                RollbackHandoffMode::FailAndNotify,
+            )?;
+            return Ok(true);
+        }
+        if let Some(retry_at) = pred_state.record.next_retry_at.as_deref() {
+            let still_waiting = time::OffsetDateTime::parse(
+                retry_at.trim(),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .is_ok_and(|at| time::OffsetDateTime::now_utc() < at);
+            if !allow_immediate_supersede || still_waiting {
+                return Ok(true);
+            }
+            if store.supersede_unsubmitted_handoff_launch_for_retry(
+                &pred, &succ, &launch.id, &runtime,
+            )? {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if store
+            .schedule_deferred_handoff_retry(&pred, &succ, &reason)?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        // State changed (e.g. predecessor resumed or retries hit cap); let the
+        // next sweep observe the updated state cleanly.
+        Ok(true)
+    })
+    .await?
+}
+
+/// Auto-recover an already-`failed` deferred handoff that still retains a dead
+/// successor (for example, a stranded pre-fix failure like `tsurugi-h2 -> h3`).
+/// If the failed launch is provably unsubmitted, rolls back remaining
+/// obligations, retires the dead successor, clears `successor_session_id`, and
+/// resets/re-asks a live predecessor for a fresh handoff note. Otherwise marks
+/// the launch checked so the sweeper does not re-probe it.
+async fn recover_failed_deferred_handoff(
+    state: &Arc<AppState>,
+    predecessor_id: &str,
+    successor_id: &str,
 ) -> anyhow::Result<()> {
+    recover_failed_deferred_handoff_with_runtime(
+        state,
+        predecessor_id,
+        successor_id,
+        state.runtime(),
+    )
+    .await
+}
+
+async fn recover_failed_deferred_handoff_with_runtime(
+    state: &Arc<AppState>,
+    predecessor_id: &str,
+    successor_id: &str,
+    runtime: crate::runtime::TmuxRuntime,
+) -> anyhow::Result<()> {
+    if !state
+        .session_store
+        .handoff_uses_launch_prompt(successor_id)?
+    {
+        return Ok(());
+    }
+    let Some(launch) = state
+        .session_store
+        .handoff_runtime_launch_record(successor_id)?
+    else {
+        return Ok(());
+    };
+    if launch.status != "failed" {
+        return Ok(());
+    }
     let reason = launch
         .failure_reason
         .as_deref()
@@ -1082,36 +1235,52 @@ async fn finalize_failed_deferred_handoff(
         predecessor_id.to_owned(),
         successor_id.to_owned(),
     );
-    let rollback = launch.unsubmitted_teardown_confirmed;
     tokio::task::spawn_blocking(move || {
-        if rollback {
-            rollback_handoff_work(
-                &task_state,
-                &task_state.session_store,
-                &pred,
-                &succ,
-                &reason,
-            )
-        } else {
-            task_state
-                .session_store
-                .fail_handoff_after_launch_failure(&pred, &succ, &reason)
+        let store = &task_state.session_store;
+        let Some(pred_state) = store.handoff_predecessor_recovery_state(&pred, &succ)? else {
+            return Ok(());
+        };
+        if pred_state.record.state != HandoffPhase::Failed
+            || pred_state.record.successor_session_id.as_deref() != Some(succ.as_str())
+        {
+            return Ok(());
         }
+        if pred_state.stopped && !pred_state.auto_retired {
+            return Ok(());
+        }
+        let succ_resume_id = store
+            .get_session(&succ)?
+            .and_then(|session| session.provider_resume_id);
+        let provably_unsubmitted = store.deferred_handoff_launch_provably_unsubmitted(
+            &launch,
+            succ_resume_id.as_deref(),
+            &runtime,
+        );
+        if !provably_unsubmitted {
+            store.mark_failed_handoff_recovery_checked(&pred, &succ, &launch.id)?;
+            return Ok(());
+        }
+        let mode = if pred_state.auto_retired {
+            RollbackHandoffMode::FailAndNotify
+        } else {
+            RollbackHandoffMode::ResetAndReask
+        };
+        rollback_handoff_work_with_mode(&task_state, store, &pred, &succ, &reason, mode)
     })
-    .await??;
-    Ok(())
+    .await?
 }
 
 /// Reverse `move_work` for a deferred handoff whose launch failed strictly
-/// before brief submission with teardown confirmed. Every SQLite update is
-/// `WHERE <column> = successor`, so repeating after a crash is harmless; the
+/// before brief acceptance with teardown/absence confirmed. Every SQLite update
+/// is `WHERE <column> = successor`, so repeating after a crash is harmless; the
 /// JSON state flip runs last.
-fn rollback_handoff_work(
+fn rollback_handoff_work_with_mode(
     state: &AppState,
     store: &SessionStore,
     predecessor_id: &str,
     successor_id: &str,
     error: &str,
+    mode: RollbackHandoffMode,
 ) -> anyhow::Result<()> {
     let predecessor_name = store
         .get_session(predecessor_id)?
@@ -1133,12 +1302,22 @@ fn rollback_handoff_work(
     }
     let queue_dir = expand_home(&state.config.queue_runner_state_dir().to_string_lossy());
     RetainedQueueStore::hand_off_queue_jobs(&queue_dir, successor_id, predecessor_id)?;
-    docs::owner_doc_store(state).hand_off(successor_id, predecessor_id, &predecessor_name)?;
+    docs::owner_doc_store(state).rollback_hand_off(
+        successor_id,
+        predecessor_id,
+        &predecessor_name,
+    )?;
     messages::owner_message_store(state).hand_off_assignments(successor_id, predecessor_id)?;
     crate::owner_push::OwnerPushStore::new(crate::owner_push::push_db_path(&state.config))
         .hand_off_follows(successor_id, predecessor_id, &predecessor_name)?;
-    queue.hand_off_messages(successor_id, predecessor_id)?;
-    store.rollback_handoff_json(predecessor_id, successor_id, error)
+    queue.rollback_handoff_messages(successor_id, predecessor_id)?;
+    store.rollback_handoff_json_with_mode(
+        predecessor_id,
+        successor_id,
+        error,
+        mode,
+        &state.config.owner_name,
+    )
 }
 
 /// G steps 1-6. Every step is safe to repeat, so a restart resumes here.
@@ -1627,7 +1806,44 @@ mod tests {
             .unwrap();
         assert_eq!(launch.status, "failed");
         assert!(launch.unsubmitted_teardown_confirmed);
-        // Sweeper/driver finalizes by rolling every obligation back to pred2761rb.
+        // Attempt 1 failed while predecessor is idle with no new turns: the
+        // driver schedules durable backoff retry #1 (15s) instead of giving up
+        // immediately, and the sweeper waits while `next_retry_at` is in the future.
+        complete_handoff(&state, "pred2761rb", &successor.id)
+            .await
+            .unwrap();
+        let pred = state
+            .session_store
+            .get_session("pred2761rb")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pred.handoff.as_ref().unwrap()["state"], "transferring");
+        assert!(pred.handoff.as_ref().unwrap()["next_retry_at"]
+            .as_str()
+            .is_some());
+        assert!(state
+            .session_store
+            .pending_handoff_work()
+            .unwrap()
+            .is_empty());
+
+        // Simulate bounded retries exhausted (`launch_retry_count == 2`): the
+        // driver rolls every obligation and message back to `pred2761rb`,
+        // retires the dead successor, clears `successor_session_id`, and queues D.6.
+        {
+            let mut raw: Value =
+                serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+            raw["sessions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["id"] == "pred2761rb")
+                .unwrap()["handoff"]["launch_retry_count"] = json!(MAX_DEFERRED_LAUNCH_RETRIES);
+            state
+                .session_store
+                .write_raw_json_value_for_test(&raw)
+                .unwrap();
+        }
         complete_handoff(&state, "pred2761rb", &successor.id)
             .await
             .unwrap();
@@ -1824,6 +2040,668 @@ mod tests {
         let raw: Value =
             serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
         assert_eq!(raw["session_runtime_launches"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_retry_with_backoff_supersedes_up_to_cap_and_rolls_back_on_exhaustion() {
+        let root = std::env::temp_dir().join(format!(
+            "sm-handoff-bounded-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let state_file = root.join("sessions.json");
+        std::fs::write(
+            &state_file,
+            json!({
+                "sessions": [
+                    {
+                        "id": "pred2775br", "name": "worker", "provider": "agy",
+                        "working_dir": root, "tmux_session": "pred2775br", "status": "idle",
+                        "node": "primary", "created_at": "2026-12-07T00:00:00Z",
+                        "last_activity": "2026-12-07T00:00:00Z",
+                        "successor_session_id": "succ2775br",
+                        "handoff": {
+                            "state": "transferring",
+                            "trigger": "context",
+                            "asked_at": "2026-12-07T06:06:00Z",
+                            "accepted_at": "2026-12-07T06:11:00Z",
+                            "transfer_started_at": "2026-12-07T06:11:05Z",
+                            "note": {"kind": "stored", "value": "handoff_notes:pred2775br"},
+                            "successor_session_id": "succ2775br"
+                        }
+                    },
+                    {
+                        "id": "succ2775br", "name": "worker-h2", "provider": "agy",
+                        "working_dir": root, "tmux_session": "succ2775br", "status": "stopped",
+                        "stopped_at": "2026-12-07T06:12:00Z", "node": "primary",
+                        "predecessor_session_id": "pred2775br",
+                        "created_at": "2026-12-07T06:11:55Z",
+                        "last_activity": "2026-12-07T06:11:55Z"
+                    }
+                ],
+                "handoff_deferred_sessions": {"succ2775br": true},
+                "session_runtime_launches": [{
+                    "id": "launch-br-1",
+                    "operation_kind": "create",
+                    "session_id": "succ2775br",
+                    "tmux_session": "succ2775br",
+                    "tmux_socket_name": format!("sm-2775br-{}", std::process::id()),
+                    "working_dir": root,
+                    "log_file": root.join("succ2775br.log"),
+                    "provider": "agy",
+                    "initial_message": "[sm handoff] Taking over from worker",
+                    "force_initial_prompt_stdin": true,
+                    "credential_sha256": "deadbeef",
+                    "status": "failed",
+                    "unsubmitted_teardown_confirmed": true,
+                    "created_at": "2026-12-07T06:11:55Z",
+                    "updated_at": "2026-12-07T06:12:06Z",
+                    "failure_reason": "transient readiness timeout"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = root.join("queue.db").display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let state = Arc::new(AppState::new(config));
+
+        let stub_tmux = root.join("absent-tmux");
+        std::fs::write(
+            &stub_tmux,
+            "#!/bin/sh\necho \"can't find session: x\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = crate::runtime::TmuxRuntime::from_config(&state.config.rust_core)
+            .with_tmux_binary_for_test(stub_tmux.display().to_string())
+            .with_agy_app_data_dir(root.join("agy-app"));
+
+        // Retry #1: first encounter schedules 15s backoff and keeps transferring.
+        let launch1 = state
+            .session_store
+            .handoff_runtime_launch_record("succ2775br")
+            .unwrap()
+            .unwrap();
+        assert!(handle_failed_deferred_handoff_launch_with_runtime(
+            &state,
+            "pred2775br",
+            "succ2775br",
+            &launch1,
+            true,
+            runtime.clone(),
+        )
+        .await
+        .unwrap());
+        assert!(state
+            .session_store
+            .pending_handoff_work()
+            .unwrap()
+            .is_empty());
+
+        // Advance past next_retry_at: pending_handoff_work wakes up and
+        // handler supersedes launch-br-1 + increments launch_retry_count to 1.
+        let set_past_retry = || {
+            let mut raw: Value =
+                serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+            raw["sessions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["id"] == "pred2775br")
+                .unwrap()["handoff"]["next_retry_at"] = json!("2020-01-01T00:00:00Z");
+            state
+                .session_store
+                .write_raw_json_value_for_test(&raw)
+                .unwrap();
+        };
+        set_past_retry();
+        assert!(state
+            .session_store
+            .pending_handoff_work()
+            .unwrap()
+            .contains(&HandoffWork::Resume {
+                predecessor_id: "pred2775br".into(),
+                successor_id: "succ2775br".into(),
+            }));
+        assert!(!handle_failed_deferred_handoff_launch_with_runtime(
+            &state,
+            "pred2775br",
+            "succ2775br",
+            &launch1,
+            true,
+            runtime.clone(),
+        )
+        .await
+        .unwrap());
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(raw["session_runtime_launches"][0]["status"], "superseded");
+        assert_eq!(raw["sessions"][0]["handoff"]["launch_retry_count"], 1);
+        assert!(raw["sessions"][0]["handoff"].get("next_retry_at").is_none());
+
+        // Simulate attempt #2 failing -> schedules 45s backoff -> elapsed -> supersedes (count=2).
+        let push_failed_launch = |id: &str| {
+            let mut raw: Value =
+                serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+            let mut next = raw["session_runtime_launches"][0].clone();
+            next["id"] = json!(id);
+            next["status"] = json!("failed");
+            raw["session_runtime_launches"]
+                .as_array_mut()
+                .unwrap()
+                .push(next);
+            state
+                .session_store
+                .write_raw_json_value_for_test(&raw)
+                .unwrap();
+        };
+        push_failed_launch("launch-br-2");
+        let launch2 = state
+            .session_store
+            .handoff_runtime_launch_record("succ2775br")
+            .unwrap()
+            .unwrap();
+        assert!(handle_failed_deferred_handoff_launch_with_runtime(
+            &state,
+            "pred2775br",
+            "succ2775br",
+            &launch2,
+            false,
+            runtime.clone(),
+        )
+        .await
+        .unwrap());
+        set_past_retry();
+        assert!(!handle_failed_deferred_handoff_launch_with_runtime(
+            &state,
+            "pred2775br",
+            "succ2775br",
+            &launch2,
+            true,
+            runtime.clone(),
+        )
+        .await
+        .unwrap());
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(raw["session_runtime_launches"][1]["status"], "superseded");
+        assert_eq!(raw["sessions"][0]["handoff"]["launch_retry_count"], 2);
+
+        // Attempt #3 fails -> cap exhausted -> rolls back to `failed` with
+        // `successor_session_id: None`, retires dead successor, queues D.6.
+        push_failed_launch("launch-br-3");
+        let launch3 = state
+            .session_store
+            .handoff_runtime_launch_record("succ2775br")
+            .unwrap()
+            .unwrap();
+        assert!(handle_failed_deferred_handoff_launch_with_runtime(
+            &state,
+            "pred2775br",
+            "succ2775br",
+            &launch3,
+            false,
+            runtime,
+        )
+        .await
+        .unwrap());
+        let pred = state
+            .session_store
+            .get_session("pred2775br")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pred.handoff.as_ref().unwrap()["state"], "failed");
+        assert!(pred.successor_session_id.is_none());
+        let succ = state
+            .session_store
+            .get_session("succ2775br")
+            .unwrap()
+            .unwrap();
+        assert_eq!(succ.completion_status.as_deref(), Some("retired"));
+        let queue_store = RetainedQueueStore::new(expand_home(&state.config.sm_send.db_path));
+        assert!(queue_store
+            .pending_messages_for_target("pred2775br", 20)
+            .unwrap()
+            .iter()
+            .any(|msg| msg.text.contains("sm could not start your successor:")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_note_after_predecessor_resumed_work_rolls_back_and_reasks_fresh() {
+        let root = std::env::temp_dir().join(format!(
+            "sm-handoff-stale-reask-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let state_file = root.join("sessions.json");
+        std::fs::write(
+            &state_file,
+            json!({
+                "sessions": [
+                    {
+                        "id": "pred2775st", "name": "worker", "provider": "agy",
+                        "working_dir": root, "tmux_session": "pred2775st", "status": "idle",
+                        "node": "primary", "context_used_percentage": 42.0,
+                        "created_at": "2026-12-07T00:00:00Z",
+                        "last_activity": "2026-12-07T06:15:00Z",
+                        "activity_turn_start_hook_at": "2026-12-07T06:14:50Z",
+                        "successor_session_id": "succ2775st",
+                        "handoff": {
+                            "state": "transferring",
+                            "trigger": "context",
+                            "asked_at": "2026-12-07T06:06:00Z",
+                            "accepted_at": "2026-12-07T06:11:00Z",
+                            "transfer_started_at": "2026-12-07T06:11:05Z",
+                            "next_retry_at": "2099-01-01T00:00:00Z",
+                            "note": {"kind": "stored", "value": "handoff_notes:pred2775st"},
+                            "successor_session_id": "succ2775st"
+                        }
+                    },
+                    {
+                        "id": "succ2775st", "name": "worker-h2", "provider": "agy",
+                        "working_dir": root, "tmux_session": "succ2775st", "status": "stopped",
+                        "stopped_at": "2026-12-07T06:12:00Z", "node": "primary",
+                        "predecessor_session_id": "pred2775st",
+                        "created_at": "2026-12-07T06:11:55Z",
+                        "last_activity": "2026-12-07T06:11:55Z"
+                    }
+                ],
+                "handoff_deferred_sessions": {"succ2775st": true},
+                "session_runtime_launches": [{
+                    "id": "launch-st-1",
+                    "operation_kind": "create",
+                    "session_id": "succ2775st",
+                    "tmux_session": "succ2775st",
+                    "tmux_socket_name": format!("sm-2775st-{}", std::process::id()),
+                    "working_dir": root,
+                    "log_file": root.join("succ2775st.log"),
+                    "provider": "agy",
+                    "initial_message": "[sm handoff] Stale brief",
+                    "force_initial_prompt_stdin": true,
+                    "credential_sha256": "deadbeef",
+                    "status": "failed",
+                    "unsubmitted_teardown_confirmed": true,
+                    "created_at": "2026-12-07T06:11:55Z",
+                    "updated_at": "2026-12-07T06:12:06Z",
+                    "failure_reason": "timed out waiting for agy"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = root.join("queue.db").display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let state = Arc::new(AppState::new(config));
+
+        // Even though `next_retry_at` is in 2099, the predecessor took a new
+        // turn after `transfer_started_at`, so pending_handoff_work emits Resume
+        // immediately to un-fence and re-ask instead of waiting or relaunching.
+        assert!(state
+            .session_store
+            .pending_handoff_work()
+            .unwrap()
+            .contains(&HandoffWork::Resume {
+                predecessor_id: "pred2775st".into(),
+                successor_id: "succ2775st".into(),
+            }));
+
+        let stub_tmux = root.join("absent-tmux");
+        std::fs::write(
+            &stub_tmux,
+            "#!/bin/sh\necho \"can't find session: x\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = crate::runtime::TmuxRuntime::from_config(&state.config.rust_core)
+            .with_tmux_binary_for_test(stub_tmux.display().to_string())
+            .with_agy_app_data_dir(root.join("agy-app"));
+        let launch = state
+            .session_store
+            .handoff_runtime_launch_record("succ2775st")
+            .unwrap()
+            .unwrap();
+        assert!(handle_failed_deferred_handoff_launch_with_runtime(
+            &state,
+            "pred2775st",
+            "succ2775st",
+            &launch,
+            true,
+            runtime,
+        )
+        .await
+        .unwrap());
+
+        // Must NOT supersede/relaunch the stale note: launch remains failed,
+        // successor is retired, predecessor is freshly in `asked` with D.1 queued.
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(raw["session_runtime_launches"][0]["status"], "failed");
+        let pred = state
+            .session_store
+            .get_session("pred2775st")
+            .unwrap()
+            .unwrap();
+        assert!(pred.successor_session_id.is_none());
+        assert_eq!(pred.handoff.as_ref().unwrap()["state"], "asked");
+        let succ = state
+            .session_store
+            .get_session("succ2775st")
+            .unwrap()
+            .unwrap();
+        assert_eq!(succ.completion_status.as_deref(), Some("retired"));
+        let queue_store = RetainedQueueStore::new(expand_home(&state.config.sm_send.db_path));
+        assert!(queue_store
+            .pending_messages_for_target("pred2775st", 20)
+            .unwrap()
+            .iter()
+            .any(|msg| msg.text.contains("Your context is at 42%")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stranded_failed_agy_handoff_auto_recovers_reclaims_docs_and_reasks() {
+        let root = std::env::temp_dir().join(format!(
+            "sm-handoff-stranded-agy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let state_file = root.join("sessions.json");
+        let agy_app = root.join("agy-app");
+        std::fs::create_dir_all(agy_app.join("brain")).unwrap();
+        let brief = "[sm handoff] You are taking over from tsurugi-h2 (a2f9d4c1), which stopped at 40% context.";
+        std::fs::write(
+            &state_file,
+            json!({
+                "sessions": [
+                    {
+                        "id": "a2f9d4c1", "name": "tsurugi-h2", "friendly_name": "tsurugi-h2",
+                        "provider": "agy", "working_dir": root, "tmux_session": "pred-a2f9",
+                        "status": "idle", "node": "primary", "context_used_percentage": 44.3,
+                        "created_at": "2026-12-06T23:54:44Z",
+                        "last_activity": "2026-12-07T18:39:48Z",
+                        "activity_turn_start_hook_at": "2026-12-07T18:39:40Z",
+                        "successor_session_id": "c8a66606",
+                        "handoff": {
+                            "state": "failed",
+                            "trigger": "context",
+                            "asked_at": "2026-12-07T06:06:59Z",
+                            "accepted_at": "2026-12-07T06:11:48Z",
+                            "failed_at": "2026-12-07T18:34:52Z",
+                            "note": {"kind": "stored", "value": "handoff_notes:a2f9d4c1"},
+                            "successor_session_id": "c8a66606",
+                            "error": "timed out waiting for agy to become ready for the initial spawn brief"
+                        }
+                    },
+                    {
+                        "id": "c8a66606", "name": "tsurugi-h3", "friendly_name": "tsurugi-h3",
+                        "provider": "agy", "working_dir": root, "tmux_session": "succ-c8a6",
+                        "status": "stopped", "stopped_at": "2026-12-07T06:12:06Z",
+                        "node": "primary", "predecessor_session_id": "a2f9d4c1",
+                        "created_at": "2026-12-07T06:11:55Z",
+                        "last_activity": "2026-12-07T06:11:55Z"
+                    }
+                ],
+                "handoff_deferred_sessions": {"c8a66606": true},
+                "session_runtime_launches": [{
+                    "id": "36e7b17c",
+                    "operation_kind": "create",
+                    "session_id": "c8a66606",
+                    "tmux_session": "succ-c8a6",
+                    "tmux_socket_name": format!("sm-2775st-{}", std::process::id()),
+                    "working_dir": root,
+                    "log_file": root.join("c8a66606.log"),
+                    "provider": "agy",
+                    "provider_resume_id": null,
+                    "initial_message": brief,
+                    "force_initial_prompt_stdin": true,
+                    "credential_sha256": "deadbeef",
+                    "status": "failed",
+                    "created_at": "2026-12-07T06:11:55Z",
+                    "updated_at": "2026-12-07T06:12:06Z",
+                    "failure_reason": "timed out waiting for agy to become ready for the initial spawn brief"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = root.join("queue.db").display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let state = Arc::new(AppState::new(config));
+
+        // Seed obligations matching the live incident:
+        // 1) An owner doc still attributed to dead `c8a66606`.
+        let doc_store = docs::owner_doc_store(&state);
+        let published = doc_store
+            .publish(
+                crate::owner_docs::PublishOwnerDoc {
+                    repo: "rajeshgoli/fractal-algo-rust".into(),
+                    path: "docs/working/2950.html".into(),
+                    commit_sha: "abc1234".into(),
+                    blob_sha: "def5678".into(),
+                    title: "Lineage review".into(),
+                    note: None,
+                    pr_number: Some(2964),
+                    session_id: "c8a66606".into(),
+                    session_name: Some("tsurugi-h3".into()),
+                    review_requested: false,
+                    checkout_root: None,
+                },
+                |_| false,
+            )
+            .unwrap();
+        // 2) Duplicate active claim collision: BOTH c8a66606 and a2f9d4c1 hold
+        //    an active claim on PR #2964, plus a unique ticket claim on c8a66606.
+        let claims = claims::work_claim_store(&state);
+        claims.ensure_schema().unwrap();
+        {
+            let conn =
+                rusqlite::Connection::open(expand_home(&state.config.sm_send.db_path)).unwrap();
+            for (id, number, kind, sid, name) in [
+                ("claim-pr-succ", 2964, "pr", "c8a66606", "tsurugi-h3"),
+                ("claim-pr-pred", 2964, "pr", "a2f9d4c1", "tsurugi-h2"),
+                ("claim-tk-succ", 2950, "ticket", "c8a66606", "tsurugi-h3"),
+            ] {
+                conn.execute(
+                    "INSERT INTO work_claims (id, repo, number, kind, session_id, session_name, source, claimed_at)
+                     VALUES (?1, 'rajeshgoli/fractal-algo-rust', ?2, ?3, ?4, ?5, 'explicit', '2026-12-07T06:00:00Z')",
+                    rusqlite::params![id, number, kind, sid, name],
+                )
+                .unwrap();
+            }
+        }
+        // 3) Queue messages on dead c8a66606: one self-supersession work_claim
+        //    notice (must be dropped) + one real peer `sm send` (must move back).
+        let queue_store = RetainedQueueStore::new(expand_home(&state.config.sm_send.db_path));
+        queue_store
+            .enqueue_message_with_metadata(
+                "c8a66606",
+                "[sm claim] While you were stopped, tsurugi-h2 (a2f9d4c1) claimed PR #2964. Your claim on it ended.",
+                "important",
+                crate::queue::QueueMessageMetadata {
+                    message_category: Some("work_claim".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        queue_store
+            .enqueue_message_with_metadata(
+                "c8a66606",
+                "[Input from: far-2950-h4 (c948b25b) via sm send]\nAre you reachable?",
+                "sequential",
+                crate::queue::QueueMessageMetadata::default(),
+            )
+            .unwrap();
+
+        // First verify fail-closed when tmux is inconclusive: marks launch
+        // checked and stops sweeping without rolling back.
+        let inconclusive_tmux = root.join("inconclusive-tmux");
+        std::fs::write(
+            &inconclusive_tmux,
+            "#!/bin/sh\necho 'error connecting to socket (No such file or directory)' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let absent_tmux = root.join("absent-tmux");
+        std::fs::write(
+            &absent_tmux,
+            "#!/bin/sh\necho \"can't find session: x\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&inconclusive_tmux, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(&absent_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let inconclusive_runtime =
+            crate::runtime::TmuxRuntime::from_config(&state.config.rust_core)
+                .with_tmux_binary_for_test(inconclusive_tmux.display().to_string())
+                .with_agy_app_data_dir(agy_app.clone());
+        let absent_runtime = crate::runtime::TmuxRuntime::from_config(&state.config.rust_core)
+            .with_tmux_binary_for_test(absent_tmux.display().to_string())
+            .with_agy_app_data_dir(agy_app.clone());
+
+        assert!(state
+            .session_store
+            .pending_handoff_work()
+            .unwrap()
+            .contains(&HandoffWork::RecoverFailed {
+                predecessor_id: "a2f9d4c1".into(),
+                successor_id: "c8a66606".into(),
+            }));
+        recover_failed_deferred_handoff_with_runtime(
+            &state,
+            "a2f9d4c1",
+            "c8a66606",
+            inconclusive_runtime,
+        )
+        .await
+        .unwrap();
+        // Marked checked -> no longer re-probed on subsequent sweeps, and doc stays on c8a66606.
+        assert!(state
+            .session_store
+            .pending_handoff_work()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            doc_store
+                .get(&published.doc.id)
+                .unwrap()
+                .unwrap()
+                .author_session_id,
+            "c8a66606"
+        );
+
+        // Clear recovery_checked_launch_id and run with authoritative Absent
+        // tmux + unwritten agy brain -> full auto-recovery + fresh re-ask!
+        {
+            let mut raw: Value =
+                serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+            raw["sessions"][0]["handoff"]
+                .as_object_mut()
+                .unwrap()
+                .remove("recovery_checked_launch_id");
+            state
+                .session_store
+                .write_raw_json_value_for_test(&raw)
+                .unwrap();
+        }
+        assert!(state
+            .session_store
+            .pending_handoff_work()
+            .unwrap()
+            .contains(&HandoffWork::RecoverFailed {
+                predecessor_id: "a2f9d4c1".into(),
+                successor_id: "c8a66606".into(),
+            }));
+        recover_failed_deferred_handoff_with_runtime(
+            &state,
+            "a2f9d4c1",
+            "c8a66606",
+            absent_runtime,
+        )
+        .await
+        .unwrap();
+
+        // Owner doc returned to a2f9d4c1 even with review_requested=false.
+        assert_eq!(
+            doc_store
+                .get(&published.doc.id)
+                .unwrap()
+                .unwrap()
+                .author_session_id,
+            "a2f9d4c1"
+        );
+        // Claims: PR #2964 collision resolved cleanly, ticket #2950 moved back.
+        let pred_claims = claims.claims_for_session("a2f9d4c1", true).unwrap();
+        assert_eq!(pred_claims.len(), 2);
+        assert!(claims
+            .claims_for_session("c8a66606", true)
+            .unwrap()
+            .is_empty());
+        // Messages: peer sm send returned, self-supersession work_claim dropped, D.1 queued.
+        let pred_msgs = queue_store
+            .pending_messages_for_target("a2f9d4c1", 20)
+            .unwrap();
+        assert!(pred_msgs
+            .iter()
+            .any(|msg| msg.text.contains("Are you reachable?")));
+        assert!(!pred_msgs
+            .iter()
+            .any(|msg| msg.text.contains("While you were stopped, tsurugi-h2")));
+        assert!(pred_msgs
+            .iter()
+            .any(|msg| msg.text.contains("Your context is at 44%")));
+        assert!(queue_store
+            .pending_messages_for_target("c8a66606", 20)
+            .unwrap()
+            .is_empty());
+        // Predecessor cleared successor_session_id and transitioned to fresh `asked`.
+        let pred = state
+            .session_store
+            .get_session("a2f9d4c1")
+            .unwrap()
+            .unwrap();
+        assert!(pred.successor_session_id.is_none());
+        assert_eq!(pred.handoff.as_ref().unwrap()["state"], "asked");
+        let succ = state
+            .session_store
+            .get_session("c8a66606")
+            .unwrap()
+            .unwrap();
+        assert_eq!(succ.completion_status.as_deref(), Some("retired"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
