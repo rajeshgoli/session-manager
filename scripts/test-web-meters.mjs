@@ -1,4 +1,4 @@
-// Left-rail usage meters unit tests (spec agy_support_proposal G.3).
+// Left-rail usage meters unit tests (spec docs/specs/2743_agy_support.html G.3).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
