@@ -2130,6 +2130,18 @@ pub(super) async fn start(
     claims::finish_spawn_ticket(&state, &reservation, created.is_ok());
     let session = created?;
     if cycle_seat {
+        // The seat starts with no first message; its brief is a queued
+        // message typed by deliver(). Typed while Claude was still starting,
+        // the brief's Enter was read as a pasted newline and the seat sat at
+        // its prompt (sm#2752). Wait for the composer first.
+        if state.config.rust_core.runtime_enabled {
+            let ready = session.clone();
+            let _ = blocking(&state, move |state| {
+                super::auto_retire::wait_for_restored_input(state, &ready);
+                Ok(())
+            })
+            .await;
+        }
         super::autopm::cycles::deliver(&state, key.1)?;
     }
     if !auto {

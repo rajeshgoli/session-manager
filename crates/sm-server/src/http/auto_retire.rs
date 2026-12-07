@@ -472,7 +472,8 @@ pub(super) fn restore_session_with_work(
 /// the session live as soon as tmux starts the provider, and an ordinary
 /// send trusts that; typed while Claude was still loading its resumed
 /// conversation, an `sm send --restore` message sat unsent in the composer
-/// (sm#2658). A timeout is logged, not fatal: the restore itself succeeded.
+/// (sm#2658). A freshly started Auto PM cycle seat waits here too before its
+/// queued brief is typed (sm#2752). A timeout is logged, not fatal.
 pub(super) fn wait_for_restored_input(state: &AppState, session: &SessionRecord) {
     if !is_primary_node(&session.node) {
         return;
