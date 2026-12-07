@@ -1,6 +1,6 @@
 use super::*;
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
-use std::{fs, path::PathBuf, time::Duration};
+use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
 
 /// How long an ordinary connection waits for another artifacts.db writer.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,6 +58,150 @@ impl ArtifactStore {
         detail(&self.open()?, root, name)
     }
 }
+
+/// Read each root table once on the request connection. Temporary copies retain
+/// the source collations for the remaining cross-artifact detail checks; the
+/// ordered child rows are grouped in memory for the list.
+pub fn list_details_batched(
+    conn: &Connection,
+    root: &str,
+    state: Option<&str>,
+    epic: Option<&str>,
+    since: &str,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    conn.execute_batch("PRAGMA temp_store=MEMORY")?;
+    const TABLES: &[&str] = &[
+        "artifacts",
+        "artifact_consumers",
+        "artifact_signals",
+        "artifact_jobs",
+        "artifact_inputs",
+        "artifact_aliases",
+        "artifact_events",
+        "artifact_operations",
+        "artifact_meta",
+    ];
+    // A connection serves all configured roots. Drop the previous root's copy
+    // before installing the next one, including after an earlier failed call.
+    for table in TABLES {
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{table}"))?;
+    }
+    for table in TABLES {
+        let ddl: String = conn.query_row(
+            "SELECT sql FROM main.sqlite_master WHERE type='table' AND name=?1",
+            [table],
+            |row| row.get(0),
+        )?;
+        let ddl = ddl.replacen("CREATE TABLE", "CREATE TEMP TABLE", 1);
+        conn.execute_batch(&ddl)?;
+        if matches!(*table, "artifact_operations" | "artifact_meta") {
+            // The `ahead` field considers operations in every root.
+            conn.execute_batch(&format!(
+                "INSERT INTO temp.{table} SELECT * FROM main.{table}"
+            ))?;
+        } else {
+            conn.execute(
+                &format!("INSERT INTO temp.{table} SELECT * FROM main.{table} WHERE root=?1"),
+                [root],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX temp.batch_events_name ON artifact_events(root,name COLLATE NOCASE,id DESC);
+         CREATE INDEX temp.batch_signals_name ON artifact_signals(root,name);
+         CREATE INDEX temp.batch_aliases_target ON artifact_aliases(root,target_name);
+         CREATE INDEX temp.batch_operations_set ON artifact_operations(root,set_id,id DESC);",
+    )?;
+    let result = (|| {
+        let recent = query(conn, "SELECT kind,COUNT(*) count FROM artifact_events WHERE root=?1 AND kind IN ('frozen','thawed','deleted','moved') AND at>=?2 GROUP BY kind", &[&root,&since])?;
+        let mut children: HashMap<&str, HashMap<String, Vec<Value>>> = HashMap::new();
+        for (field, sql, name_field) in [
+            ("consumers", "SELECT *, repo || '#' || number AS ref, COALESCE(last_state,'UNKNOWN') AS state FROM artifact_consumers WHERE root=?1 ORDER BY name COLLATE NOCASE,repo,number", "name"),
+            ("signals", "SELECT * FROM artifact_signals WHERE root=?1 ORDER BY rowid", "name"),
+            ("jobs", "SELECT * FROM artifact_jobs WHERE root=?1 ORDER BY name COLLATE NOCASE,seq", "name"),
+            ("inputs", "SELECT * FROM artifact_inputs WHERE root=?1 ORDER BY name COLLATE NOCASE,input COLLATE NOCASE,job_id", "name"),
+            ("aliases", "SELECT * FROM artifact_aliases WHERE root=?1 ORDER BY alias COLLATE NOCASE", "target_name"),
+        ] {
+            let mut groups: HashMap<String, Vec<Value>> = HashMap::new();
+            for row in query(conn, sql, &[&root])? {
+                let key = row[name_field].as_str().unwrap_or_default().to_ascii_lowercase();
+                groups.entry(key).or_default().push(row);
+            }
+            children.insert(field, groups);
+        }
+        let mut events: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut reports: HashMap<String, Value> = HashMap::new();
+        for row in query(
+            conn,
+            "SELECT * FROM artifact_events WHERE root=?1 ORDER BY id DESC",
+            &[&root],
+        )? {
+            let key = row["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if row["kind"] == "report" && !reports.contains_key(&key) {
+                reports.insert(
+                    key.clone(),
+                    json!({"actor":row["actor"],"at":row["at"],"detail_json":row["detail_json"]}),
+                );
+            }
+            let group = events.entry(key).or_default();
+            if group.len() < 50 {
+                group.push(row);
+            }
+        }
+        let mut operations = HashMap::new();
+        for mut row in query(conn, "SELECT id,kind,phase,created_at,finished_at,error,set_id FROM artifact_operations WHERE root=?1 ORDER BY id DESC", &[&root])? {
+            let set_id = row["set_id"].as_str().unwrap_or_default().to_owned();
+            row.as_object_mut().unwrap().remove("set_id");
+            operations.entry(set_id).or_insert(row);
+        }
+        let rate = thaw_rate(conn, root)?;
+        let cold_days = meta(conn, &format!("cold_days:{root}"))?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(14);
+        let mut details = Vec::new();
+        for mut artifact in query(
+            conn,
+            "SELECT * FROM artifacts WHERE root=?1 ORDER BY name COLLATE NOCASE",
+            &[&root],
+        )? {
+            if state.is_some_and(|s| artifact["state"] != s)
+                || epic.is_some_and(|e| artifact["epic"] != e)
+            {
+                continue;
+            }
+            let name = artifact["name"].as_str().unwrap().to_owned();
+            let key = name.to_ascii_lowercase();
+            for field in ["consumers", "signals", "jobs", "inputs", "aliases"] {
+                artifact[field] = json!(children
+                    .get_mut(field)
+                    .unwrap()
+                    .remove(&key)
+                    .unwrap_or_default());
+            }
+            artifact["events"] = json!(events.remove(&key).unwrap_or_default());
+            let set_id = artifact["set_id"].as_str().unwrap_or(&name);
+            artifact["operation"] = operations.get(set_id).cloned().unwrap_or(Value::Null);
+            operation_ahead(conn, &mut artifact)?;
+            details.push(finish_detail(
+                conn,
+                root,
+                &name,
+                artifact,
+                Some(rate),
+                Some(cold_days),
+                Some(reports.remove(&key).unwrap_or(Value::Null)),
+            )?);
+        }
+        Ok((details, recent))
+    })();
+    for table in TABLES {
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS temp.{table}"))?;
+    }
+    result
+}
 /// Whether `error` is SQLite reporting another connection's lock.
 pub fn is_busy(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -112,6 +256,10 @@ pub fn detail(conn: &Connection, root: &str, name: &str) -> Result<Value> {
         ("events","SELECT * FROM artifact_events WHERE root=?1 AND name=?2 COLLATE NOCASE ORDER BY id DESC LIMIT 50"),
     ] {value[key]=json!(query(conn,sql,&[&root,&name])?);}
     value["operation"] = query(conn, "SELECT id,kind,phase,created_at,finished_at,error FROM artifact_operations WHERE root=?1 AND set_id=?2 ORDER BY id DESC LIMIT 1", &[&root, &value["set_id"].as_str().unwrap_or(name)])?.pop().unwrap_or(Value::Null);
+    operation_ahead(conn, &mut value)?;
+    finish_detail(conn, root, name, value, None, None, None)
+}
+fn operation_ahead(conn: &Connection, value: &mut Value) -> Result<()> {
     // Operations run one at a time across every root, oldest first.
     if let Some(id) = value["operation"]["id"].as_i64().filter(|_| {
         !matches!(
@@ -125,8 +273,21 @@ pub fn detail(conn: &Connection, root: &str, name: &str) -> Result<Value> {
             &[&id]
         )?);
     }
-    value["thaw_eta_seconds"] =
-        json!(value["data_bytes"].as_u64().unwrap_or(0) as f64 / thaw_rate(conn, root)?);
+    Ok(())
+}
+fn finish_detail(
+    conn: &Connection,
+    root: &str,
+    name: &str,
+    mut value: Value,
+    rate: Option<f64>,
+    cold_days: Option<i64>,
+    report: Option<Value>,
+) -> Result<Value> {
+    value["thaw_eta_seconds"] = json!(
+        value["data_bytes"].as_u64().unwrap_or(0) as f64
+            / rate.map_or_else(|| thaw_rate(conn, root), Ok)?
+    );
     let jobs = value["jobs"].as_array().unwrap();
     value["rebuild_seconds"] = json!(jobs
         .iter()
@@ -141,9 +302,12 @@ pub fn detail(conn: &Connection, root: &str, name: &str) -> Result<Value> {
         conn,
         root,
         name,
-        meta(conn, &format!("cold_days:{root}"))?
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(14),
+        match cold_days {
+            Some(days) => days,
+            None => meta(conn, &format!("cold_days:{root}"))?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(14),
+        },
         OffsetDateTime::now_utc()
     )?);
     value["consumer_unverifiable"] = json!(value["consumers"]
@@ -162,7 +326,10 @@ pub fn detail(conn: &Connection, root: &str, name: &str) -> Result<Value> {
     )?
     .filter(|s| !s.is_empty()));
     value["size_error"] = json!(meta(conn, &format!("size_error:{root}:{name}"))?);
-    value["report"] = query(conn, "SELECT actor,at,detail_json FROM artifact_events WHERE root=?1 AND name=?2 COLLATE NOCASE AND kind='report' ORDER BY id DESC LIMIT 1", &[&root,&name])?.pop().unwrap_or(Value::Null);
+    value["report"] = match report {
+        Some(report) => report,
+        None => query(conn, "SELECT actor,at,detail_json FROM artifact_events WHERE root=?1 AND name=?2 COLLATE NOCASE AND kind='report' ORDER BY id DESC LIMIT 1", &[&root,&name])?.pop().unwrap_or(Value::Null),
+    };
     Ok(value)
 }
 pub fn thaw_rate(conn: &Connection, root: &str) -> Result<f64> {
