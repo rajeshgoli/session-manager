@@ -1427,8 +1427,9 @@ mod tests {
         let launch = &raw["session_runtime_launches"][0];
         assert_eq!(launch["session_id"], successor.id);
         assert_eq!(launch["force_initial_prompt_stdin"], true);
-        assert_eq!(launch["unsubmitted_teardown_confirmed"], true);
-        // Work moved BEFORE launching so the atomic prompt reflects it.
+        // No tmux server answers on the private socket, so absence is unproven
+        // and the launch stays fail-closed (no rollback, no replay).
+        assert!(launch["unsubmitted_teardown_confirmed"].is_null());
         let prompt = launch["initial_message"].as_str().unwrap();
         assert!(prompt.contains("Children: child (child2342)"), "{prompt}");
         assert!(prompt.contains(&note.value));
@@ -1437,12 +1438,202 @@ mod tests {
             std::fs::read_to_string(artifact["path"].as_str().unwrap()).unwrap(),
             prompt
         );
-        // Because the launch failed strictly before brief submission and no
-        // tmux runtime exists, obligations and queued messages roll back to the
-        // predecessor, the dead successor is retired, and the sweep stops (#2761).
+        let queue_store = RetainedQueueStore::new(expand_home(&state.config.sm_send.db_path));
+        let queued = queue_store
+            .pending_messages_for_target(&successor.id, 20)
+            .unwrap();
+        assert!(queued
+            .iter()
+            .any(|message| message.text == "Inherited input"));
+        assert!(!queued
+            .iter()
+            .any(|message| message.id == execute::brief_message_id("pred2342")));
+        assert_eq!(
+            state
+                .session_store
+                .get_session("child2342")
+                .unwrap()
+                .unwrap()
+                .parent_session_id
+                .as_deref(),
+            Some(successor.id.as_str())
+        );
+        let pred = state
+            .session_store
+            .get_session("pred2342")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pred.handoff
+                .as_ref()
+                .and_then(|h| h.get("state"))
+                .and_then(Value::as_str),
+            Some("failed")
+        );
+        assert!(state
+            .session_store
+            .get_session(&successor.id)
+            .unwrap()
+            .unwrap()
+            .is_stopped());
+        assert!(state
+            .session_store
+            .pending_handoff_work()
+            .unwrap()
+            .is_empty());
+        assert_eq!(raw["session_runtime_launches"].as_array().unwrap().len(), 1);
+        assert_eq!(raw["spawn_launch_intents"].as_array().unwrap().len(), 1);
+        assert!(matches!(
+            state
+                .session_store
+                .resubmit_handoff("pred2342", "pred2342")
+                .unwrap(),
+            HandoffAcceptOutcome::Conflict(_)
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_submission_deferred_handoff_failure_with_confirmed_absence_rolls_back_work() {
+        let root = std::env::temp_dir().join(format!(
+            "sm-handoff-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let state_file = root.join("sessions.json");
+        std::fs::write(
+            &state_file,
+            json!({"sessions":[
+                {"id":"pred2761rb", "name":"worker", "provider":"agy", "working_dir":root,
+                 "tmux_session":"pred2761rb", "status":"idle", "node":"primary",
+                 "context_monitor_enabled": true, "context_monitor_notify": "pred2761rb",
+                 "created_at":"2026-12-07T00:00:00Z", "last_activity":"2026-12-07T00:00:00Z"},
+                {"id":"child2761rb", "name":"child", "provider":"agy", "working_dir":root,
+                 "tmux_session":"child2761rb", "status":"running", "parent_session_id":"pred2761rb",
+                 "created_at":"2026-12-07T00:00:00Z", "last_activity":"2026-12-07T00:00:00Z"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = root.join("queue.db").display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let state = Arc::new(AppState::new(config));
+        let note = HandoffNote {
+            kind: crate::handoff::execute::NoteKind::Text,
+            value: "Continue child2761rb.".into(),
+            source: Some("file".into()),
+            source_path: None,
+        };
+        state
+            .session_store
+            .accept_handoff("pred2761rb", "pred2761rb", &note)
+            .unwrap();
+        state
+            .session_store
+            .claim_handoff_start("pred2761rb")
+            .unwrap()
+            .unwrap();
+        let successor = state
+            .session_store
+            .create_handoff_session_record(
+                CreateCoreSessionRequest {
+                    provider: Some("agy".into()),
+                    working_dir: Some(root.join("missing").display().to_string()),
+                    ..Default::default()
+                },
+                Some(root.clone()),
+                "pred2761rb",
+                Some(&format!("sm-2761rb-{}", std::process::id())),
+            )
+            .unwrap();
+        state
+            .session_store
+            .queue_handoff_notice(
+                "pred2761rb",
+                "pred2761rb",
+                "Inherited input",
+                "pending2761rb",
+                &[],
+            )
+            .unwrap();
+        let brief = move_work(&state, &state.session_store, "pred2761rb", &successor.id).unwrap();
+        assert!(brief.ordinary.contains("child2761rb"));
+        // Verify transfer rewrote predecessor's self-directed context_monitor_notify.
+        let transferred: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        let pred_after_transfer = transferred["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "pred2761rb")
+            .unwrap();
+        assert_eq!(pred_after_transfer["context_monitor_notify"], successor.id);
+        // Launch fails pre-submission against an authoritative absent tmux reply.
+        let stub_tmux = root.join("absent-tmux");
+        std::fs::write(
+            &stub_tmux,
+            "#!/bin/sh\necho \"can't find session: x\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runtime = crate::runtime::TmuxRuntime::from_config(&state.config.rust_core)
+            .with_tmux_binary_for_test(stub_tmux.display().to_string());
+        let (prompt, intent_id, sha256) = accept_spawn_brief(
+            &state,
+            Some(&brief.ordinary),
+            SpawnBriefSource {
+                kind: "stdin".into(),
+                path: None,
+            },
+            "agy".into(),
+            None,
+            None,
+            None,
+            None,
+            Some("primary".into()),
+            Some(root.join("missing").display().to_string()),
+        )
+        .unwrap();
+        assert!(state
+            .session_store
+            .start_handoff_session_runtime(
+                &successor.id,
+                CreateCoreSessionRequest {
+                    provider: Some("agy".into()),
+                    working_dir: Some(root.join("missing").display().to_string()),
+                    initial_message: Some(prompt),
+                    spawn_brief: Some(SpawnBriefBinding { intent_id, sha256 }),
+                    started_by_sm: true,
+                    ..Default::default()
+                },
+                &runtime,
+            )
+            .is_err());
+        let launch = state
+            .session_store
+            .handoff_runtime_launch_record(&successor.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(launch.status, "failed");
+        assert!(launch.unsubmitted_teardown_confirmed);
+        // Sweeper/driver finalizes by rolling every obligation back to pred2761rb.
+        complete_handoff(&state, "pred2761rb", &successor.id)
+            .await
+            .unwrap();
         let queue_store = RetainedQueueStore::new(expand_home(&state.config.sm_send.db_path));
         let pred_queued = queue_store
-            .pending_messages_for_target("pred2342", 20)
+            .pending_messages_for_target("pred2761rb", 20)
             .unwrap();
         assert!(pred_queued
             .iter()
@@ -1457,25 +1648,28 @@ mod tests {
         assert_eq!(
             state
                 .session_store
-                .get_session("child2342")
+                .get_session("child2761rb")
                 .unwrap()
                 .unwrap()
                 .parent_session_id
                 .as_deref(),
-            Some("pred2342")
+            Some("pred2761rb")
         );
+        let rolled_back: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        let pred_raw = rolled_back["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "pred2761rb")
+            .unwrap();
+        assert_eq!(pred_raw["context_monitor_notify"], "pred2761rb");
         let pred = state
             .session_store
-            .get_session("pred2342")
+            .get_session("pred2761rb")
             .unwrap()
             .unwrap();
-        assert_eq!(
-            pred.handoff
-                .as_ref()
-                .and_then(|h| h.get("state"))
-                .and_then(Value::as_str),
-            Some("failed")
-        );
+        assert_eq!(pred.handoff.as_ref().unwrap()["state"], "failed");
         assert!(pred.successor_session_id.is_none());
         let succ = state
             .session_store
@@ -1489,13 +1683,10 @@ mod tests {
             .pending_handoff_work()
             .unwrap()
             .is_empty());
-        assert_eq!(raw["session_runtime_launches"].as_array().unwrap().len(), 1);
-        assert_eq!(raw["spawn_launch_intents"].as_array().unwrap().len(), 1);
-        // Predecessor can retry handoff cleanly with its stored note.
         assert_eq!(
             state
                 .session_store
-                .resubmit_handoff("pred2342", "pred2342")
+                .resubmit_handoff("pred2761rb", "pred2761rb")
                 .unwrap(),
             HandoffAcceptOutcome::Accepted { ready: true }
         );

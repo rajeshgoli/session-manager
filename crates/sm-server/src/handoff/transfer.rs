@@ -509,7 +509,7 @@ impl SessionStore {
         let (predecessor_live, has_stored_note) = {
             let sessions = ensure_sessions_array_mut(&mut state)?;
             for session in sessions.iter_mut().filter_map(Value::as_object_mut) {
-                if json_text(session.get("id")).as_deref() == Some(predecessor_id) {
+                if json_text(session.get("id")).as_deref() == Some(successor_id) {
                     continue;
                 }
                 for field in REPOINTED_SESSION_FIELDS {

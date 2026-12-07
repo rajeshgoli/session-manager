@@ -895,22 +895,43 @@ impl TmuxRuntime {
     }
 
     pub fn create_session(&self, spec: &TmuxSessionSpec) -> Result<()> {
+        let target_absent_before_launch = if spec.force_initial_prompt_stdin {
+            match self.probe_session_for_restore(&spec.tmux_session) {
+                RestoreTmuxLivenessOutcome::Live => {
+                    return Err(PreSubmissionLaunchError::wrap(
+                        false,
+                        None,
+                        anyhow::anyhow!("tmux session already exists: {}", spec.tmux_session),
+                    ));
+                }
+                RestoreTmuxLivenessOutcome::Absent => true,
+                RestoreTmuxLivenessOutcome::Inconclusive { .. } => {
+                    if self
+                        .session_exists(&spec.tmux_session)
+                        .map_err(|error| PreSubmissionLaunchError::wrap(false, None, error))?
+                    {
+                        return Err(PreSubmissionLaunchError::wrap(
+                            false,
+                            None,
+                            anyhow::anyhow!("tmux session already exists: {}", spec.tmux_session),
+                        ));
+                    }
+                    false
+                }
+            }
+        } else {
+            if self.session_exists(&spec.tmux_session)? {
+                bail!("tmux session already exists: {}", spec.tmux_session);
+            }
+            false
+        };
         let pre_submit_never_started = |error: anyhow::Error| {
             if spec.force_initial_prompt_stdin {
-                PreSubmissionLaunchError::wrap(true, None, error)
+                PreSubmissionLaunchError::wrap(target_absent_before_launch, None, error)
             } else {
                 error
             }
         };
-        if self
-            .session_exists(&spec.tmux_session)
-            .map_err(pre_submit_never_started)?
-        {
-            return Err(pre_submit_never_started(anyhow::anyhow!(
-                "tmux session already exists: {}",
-                spec.tmux_session
-            )));
-        }
         if !Path::new(&spec.working_dir).is_dir() {
             return Err(pre_submit_never_started(anyhow::anyhow!(
                 "working dir does not exist: {}",
@@ -975,7 +996,13 @@ impl TmuxRuntime {
             if result.is_ok() {
                 self.ensure_server_options();
             }
-            result.map_err(|error| (error, true))
+            result.map_err(|error| {
+                let confirmed_absent = matches!(
+                    self.probe_session_for_restore(&spec.tmux_session),
+                    RestoreTmuxLivenessOutcome::Absent
+                );
+                (error, confirmed_absent)
+            })
         };
         if let Err((error, teardown_confirmed)) = create_result {
             let error = if has_initial_stdin_prompt && is_tmux_session_gone_error(&error) {
@@ -1442,7 +1469,13 @@ impl TmuxRuntime {
             "-n",
             "__sm_bootstrap",
         ])
-        .map_err(|error| (error, true))?;
+        .map_err(|error| {
+            let confirmed_absent = matches!(
+                self.probe_session_for_restore(&spec.tmux_session),
+                RestoreTmuxLivenessOutcome::Absent
+            );
+            (error, confirmed_absent)
+        })?;
 
         let result = (|| {
             self.ensure_server_options();
@@ -7397,6 +7430,60 @@ Gemini 4 Carbon (High) · 0% ctx\n\
         assert!(agy_pane_composer_needs_styled_check(&tall_plain));
         assert!(!agy_pane_composer_is_ready(&tall_plain, None));
         assert!(agy_pane_composer_is_ready(&tall_plain, Some(&tall_styled)));
+    }
+
+    #[test]
+    fn pre_submission_launch_requires_authoritative_absence_for_teardown_confirmed() {
+        let root = tempfile_path("pre-submission-absence");
+        fs::create_dir_all(&root).unwrap();
+        let make_stub = |name: &str, body: &str| {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            TmuxRuntime::from_config(&crate::config::RustCoreConfig::default())
+                .with_tmux_binary_for_test(path.display().to_string())
+        };
+        let spec = TmuxSessionSpec {
+            session_id: "sess2761".into(),
+            session_credential: None,
+            tmux_session: "sm-rust-agy-sess2761".into(),
+            working_dir: root.join("missing").display().to_string(),
+            log_file: root.join("sess2761.log"),
+            provider: "agy".into(),
+            initial_message: Some("brief".into()),
+            force_initial_prompt_stdin: true,
+            claude_session_id: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        // Live existing session must NEVER report teardown_confirmed = true.
+        let live = make_stub("live-tmux", "exit 0");
+        let err = live.create_session(&spec).unwrap_err();
+        assert!(!err.chain().any(|cause| {
+            cause
+                .downcast_ref::<PreSubmissionLaunchError>()
+                .is_some_and(|pre| pre.teardown_confirmed)
+        }));
+        // Inconclusive / missing socket probe must NEVER report teardown_confirmed = true.
+        let no_socket = make_stub(
+            "no-socket-tmux",
+            "echo 'error connecting to socket (No such file or directory)' >&2; exit 1",
+        );
+        let err = no_socket.create_session(&spec).unwrap_err();
+        assert!(!err.chain().any(|cause| {
+            cause
+                .downcast_ref::<PreSubmissionLaunchError>()
+                .is_some_and(|pre| pre.teardown_confirmed)
+        }));
+        // Authoritative absence ("can't find session") confirms teardown_confirmed = true.
+        let absent = make_stub("absent-tmux", "echo \"can't find session: x\" >&2; exit 1");
+        let err = absent.create_session(&spec).unwrap_err();
+        assert!(err.chain().any(|cause| {
+            cause
+                .downcast_ref::<PreSubmissionLaunchError>()
+                .is_some_and(|pre| pre.teardown_confirmed)
+        }));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
