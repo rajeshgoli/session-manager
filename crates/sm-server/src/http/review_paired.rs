@@ -447,7 +447,7 @@ fn prepare_round(
             session_display_name(reviewer.clone()),
             row.repo,
             review::RUBRIC.trim_end(),
-            review_runs::prompt(state, r, &pr, base, &merge_base)?.trim_end(),
+            review_runs::prompt(state, r, &pr, base, &merge_base, false)?.trim_end(),
         );
         if at != head {
             text.push_str(&format!("\nThe checkout is at {}, not the PR head {}. Read the PR's diff with git this round, and do not build or run anything.", short7(&at), short7(head)));
@@ -458,9 +458,9 @@ fn prepare_round(
         if row.provider == "codex" {
             // Codex's sandbox blocks the local socket `sm` uses until the
             // agent asks for escalation, which sm agents are approved for.
-            text.push_str("\n\n`sm` talks to the local Session Manager server. If an `sm` command fails with \"Operation not permitted\", the sandbox blocked it: run the same command again with escalated permissions.");
+            text.push_str("\n\n`sm` talks to the local Session Manager server and `gh` to GitHub. If an `sm` or `gh` command fails with \"Operation not permitted\" or a network error, the sandbox blocked it: run the same command again with escalated permissions.");
         }
-        text.push_str(&format!("\n\nWhen done, write your review as JSON matching this schema, and run `sm review submit --file <path>`:\n{}\nThen stay idle. If the author pushes and asks again, sm sends you the next round.", review::SCHEMA.trim_end()));
+        text.push_str("\n\nWhen done, save your review as the JSON object described above to a file, and run `sm review submit --file <path>`. Then stay idle. If the author pushes and asks again, sm sends you the next round.");
         text
     } else {
         let at_head = if at == head {
@@ -657,7 +657,7 @@ pub(super) async fn submit(
     if let Some(problem) = review::submission_problem(&body.review) {
         return Err(ApiError::Status {
             status: StatusCode::BAD_REQUEST,
-            detail: format!("The review is not valid: {problem}. The schema is in the brief."),
+            detail: format!("The review is not valid: {problem}. The JSON shape is in your brief."),
         });
     }
     let head = r
@@ -1229,7 +1229,7 @@ mod tests {
             .await,
             (
                 StatusCode::BAD_REQUEST,
-                "The review is not valid: findings must be an array. The schema is in the brief."
+                "The review is not valid: findings must be an array. The JSON shape is in your brief."
                     .into()
             )
         );

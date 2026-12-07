@@ -2675,7 +2675,7 @@ fn run_review(client: &ApiClient, args: ReviewArgs) -> Result<()> {
         }
     };
     let review: Value = serde_json::from_str(&text).map_err(|error| {
-        anyhow!("The review is not valid: {error}. The schema is in the brief.")
+        anyhow!("The review is not valid: {error}. The JSON shape is in your brief.")
     })?;
     let requests = client.get_json("/review-requests")?["requests"]
         .as_array()

@@ -476,10 +476,188 @@ pub fn cut(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// GitHub text as a reviewer needs it: without HTML comments, `<details>`
+/// blocks (Codex's "About Codex in GitHub" footer), priority badge images
+/// and Codex's "Useful?" line.
+pub fn clean_github_text(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    static BADGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<sub><sub>!\[(P\d) Badge\]\([^)]*\)</sub></sub>\s*").unwrap()
+    });
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)<(/?)details\b[^>]*>").unwrap());
+    static BLANKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*(\n[ \t]*)+").unwrap());
+    // Codex writes a no-break space before the slash.
+    static USEFUL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^Useful\? React with .*$").unwrap());
+    let text = COMMENT.replace_all(text, "");
+    let mut kept = String::new();
+    let mut depth = 0usize;
+    let mut at = 0;
+    for tag in TAG.captures_iter(&text) {
+        let whole = tag.get(0).unwrap();
+        if depth == 0 {
+            kept.push_str(&text[at..whole.start()]);
+        }
+        depth = if tag[1].is_empty() {
+            depth + 1
+        } else {
+            depth.saturating_sub(1)
+        };
+        at = whole.end();
+    }
+    if depth == 0 {
+        kept.push_str(&text[at..]);
+    }
+    let kept = BADGE.replace_all(&kept, "[$1] ");
+    let kept = USEFUL.replace_all(&kept, "");
+    BLANKS
+        .replace_all(kept.trim(), "\n\n")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// E1's "Earlier reviews" block: each review by a reviewer (GitHub Codex or
+/// sm), newest first, with its line findings, the replies to each finding,
+/// and the PR comments posted before the next review. Requests for a review
+/// (`@codex review`) and comments by Codex itself are left out.
+pub fn earlier_reviews(
+    reviews: &[Value],
+    lines: &[Value],
+    replies: &[Value],
+    by_reviewer: impl Fn(&Value) -> bool,
+    limit: usize,
+) -> String {
+    let mut ours: Vec<&Value> = reviews
+        .iter()
+        .filter(|rev| {
+            by_reviewer(rev)
+                || rev["body"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("<!-- sm-review-request:")
+        })
+        .collect();
+    ours.sort_by(|a, b| a["submitted_at"].as_str().cmp(&b["submitted_at"].as_str()));
+    let text = |v: &Value| clean_github_text(v["body"].as_str().unwrap_or(""));
+    let login = |v: &Value| v["user"]["login"].as_str().unwrap_or("").to_owned();
+    let mut blocks = Vec::new();
+    for (i, rev) in ours.iter().enumerate() {
+        let mut block = format!("\n{}\n", rev["html_url"].as_str().unwrap_or(""));
+        let body = text(rev);
+        if !body.is_empty() {
+            block.push_str(&body);
+            block.push('\n');
+        }
+        for line in lines
+            .iter()
+            .filter(|l| l["pull_request_review_id"] == rev["id"] && l["in_reply_to_id"].is_null())
+        {
+            let at = match (line["line"].as_i64(), line["original_line"].as_i64()) {
+                (Some(n), _) => format!(":{n}"),
+                (None, Some(n)) => format!(":{n} (outdated)"),
+                _ => String::new(),
+            };
+            block.push_str(&format!(
+                "{}{at} {}\n",
+                line["path"].as_str().unwrap_or(""),
+                text(line)
+            ));
+            for reply in lines.iter().filter(|r| r["in_reply_to_id"] == line["id"]) {
+                block.push_str(&format!("  reply from {}: {}\n", login(reply), text(reply)));
+            }
+        }
+        let from = rev["submitted_at"].as_str();
+        let until = ours
+            .get(i + 1)
+            .and_then(|next| next["submitted_at"].as_str());
+        for reply in replies {
+            let at = reply["created_at"].as_str();
+            let body = text(reply);
+            if at < from
+                || until.is_some_and(|u| at >= Some(u))
+                || by_reviewer(reply)
+                || body.is_empty()
+                || body.starts_with("@codex review")
+            {
+                continue;
+            }
+            block.push_str(&format!("{}: {body}\n", login(reply)));
+        }
+        blocks.push(block);
+    }
+    let mut out = String::new();
+    for block in blocks.iter().rev() {
+        out.push_str(block);
+        if out.chars().count() >= limit {
+            break;
+        }
+    }
+    cut(&out, limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::queue::{CreateCodexReviewRequest, RetainedQueueStore};
+
+    const CODEX_REVIEW: &str = "<!-- codex-review-receipt:v1 -->\n\n\n### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `abc1234567`\n    \n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex](https://example.com). Reviews are triggered when you\n- Comment \"@codex review\".\n\n</details>";
+    const CODEX_FINDING: &str = "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Check the bound**\n\nThe index can pass the end.\n\nUseful? React with 👍\u{a0}/ 👎.\n\n<!-- codex-code-review-finding:v1 -->";
+
+    #[test]
+    fn clean_github_text_drops_codex_boilerplate() {
+        assert_eq!(
+            clean_github_text(CODEX_REVIEW),
+            "### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `abc1234567`"
+        );
+        assert_eq!(
+            clean_github_text(CODEX_FINDING),
+            "**[P2] Check the bound**\n\nThe index can pass the end."
+        );
+        // Nested blocks go whole; text after them stays.
+        assert_eq!(
+            clean_github_text("a\n<details><summary>x</summary><details>y</details>z</details>\nb"),
+            "a\n\nb"
+        );
+    }
+
+    #[test]
+    fn earlier_reviews_places_each_reply_once_and_skips_requests() {
+        let user = |login: &str| json!({"login": login});
+        let reviews = vec![
+            json!({"id": 1, "user": user("chatgpt-codex-connector[bot]"), "submitted_at": "2026-12-01T10:00:00Z", "html_url": "u1", "body": CODEX_REVIEW}),
+            json!({"id": 2, "user": user("author"), "submitted_at": "2026-12-01T10:30:00Z", "html_url": "inline-reply", "body": ""}),
+            json!({"id": 3, "user": user("chatgpt-codex-connector[bot]"), "submitted_at": "2026-12-01T11:00:00Z", "html_url": "u3", "body": CODEX_REVIEW}),
+        ];
+        let lines = vec![
+            json!({"id": 10, "pull_request_review_id": 1, "in_reply_to_id": null, "path": "src/a.rs", "line": null, "original_line": 117, "user": user("chatgpt-codex-connector[bot]"), "body": CODEX_FINDING}),
+            json!({"id": 11, "pull_request_review_id": 2, "in_reply_to_id": 10, "path": "src/a.rs", "line": null, "original_line": 117, "user": user("author"), "body": "Fixed in the next commit."}),
+            json!({"id": 12, "pull_request_review_id": 3, "in_reply_to_id": null, "path": "src/b.rs", "line": 4, "original_line": 4, "user": user("chatgpt-codex-connector[bot]"), "body": "Second finding."}),
+        ];
+        let replies = vec![
+            json!({"user": user("author"), "created_at": "2026-12-01T09:00:00Z", "body": "@codex review"}),
+            json!({"user": user("author"), "created_at": "2026-12-01T10:40:00Z", "body": "Round 1 answered."}),
+            json!({"user": user("author"), "created_at": "2026-12-01T10:41:00Z", "body": "@codex review\n\nSteer: look at a.rs"}),
+            json!({"user": user("chatgpt-codex-connector[bot]"), "created_at": "2026-12-01T11:00:05Z", "body": "<details>summary</details>"}),
+            json!({"user": user("author"), "created_at": "2026-12-01T11:10:00Z", "body": "Round 2 answered."}),
+        ];
+        let is_codex = |v: &Value| v["user"]["login"].as_str().unwrap_or("").contains("codex");
+        let summary = "### 💡 Codex Review\n\nHere are some automated review suggestions for this pull request.\n\n**Reviewed commit:** `abc1234567`";
+        assert_eq!(
+            earlier_reviews(&reviews, &lines, &replies, is_codex, 20000),
+            format!(
+                "\nu3\n{summary}\nsrc/b.rs:4 Second finding.\nauthor: Round 2 answered.\n\nu1\n{summary}\nsrc/a.rs:117 (outdated) **[P2] Check the bound**\n\nThe index can pass the end.\n  reply from author: Fixed in the next commit.\nauthor: Round 1 answered.\n"
+            )
+        );
+        // The newest review comes first, so a cut keeps it.
+        assert!(earlier_reviews(&reviews, &lines, &replies, is_codex, 30).starts_with("\nu3\n"));
+        assert_eq!(earlier_reviews(&[], &lines, &replies, is_codex, 20000), "");
+    }
+
     fn request() -> (
         scratch::Scratch,
         crate::queue::CodexReviewRequestRegistration,
