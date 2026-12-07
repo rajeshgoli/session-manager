@@ -11,7 +11,10 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use sm_server::{
     config::{AppConfig, PathsConfig, SmSendConfig},
-    http::{router, AppState, DocFetchError, DocPullRequest, OwnerDocSource},
+    http::{
+        router, AppState, DocFetchError, DocPullRequest, DocReviewOnGitHub, OwnerDocSource,
+        SubmittedDocReview,
+    },
     owner_docs::{git_blob_sha, OwnerDocStore, OwnerDocVerdict, PostedOwnerDocReview},
     owner_messages::{NewOwnerMessage, OwnerMessageStore},
 };
@@ -50,6 +53,7 @@ fn temp_dir() -> PathBuf {
 #[derive(Default)]
 struct Source {
     files: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    fail_submit: Mutex<bool>,
 }
 
 impl OwnerDocSource for Source {
@@ -80,6 +84,46 @@ impl OwnerDocSource for Source {
             head_sha: "a".repeat(40),
             url: format!("https://github.com/{repo}/pull/{pr_number}"),
         })
+    }
+
+    fn add_pending_review(
+        &self,
+        _pr_node_id: &str,
+        _commit_sha: &str,
+        _body: &str,
+    ) -> Result<String, String> {
+        Ok("PRR_pending_1".to_owned())
+    }
+
+    fn submit_pending_review(
+        &self,
+        _review_node_id: &str,
+        _body: &str,
+    ) -> Result<SubmittedDocReview, String> {
+        if *self.fail_submit.lock().unwrap() {
+            return Err("HTTP 422 validation failed".to_owned());
+        }
+        Ok(SubmittedDocReview {
+            database_id: Some(77),
+            url: "https://github.com/acme/widgets/pull/12#pullrequestreview-77".to_owned(),
+            submitted_at: Some(
+                time::OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+            ),
+        })
+    }
+
+    fn delete_pending_review(&self, _review_node_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn viewer_reviews(
+        &self,
+        _repo: &str,
+        _pr_number: i64,
+    ) -> Result<Vec<DocReviewOnGitHub>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -1043,5 +1087,182 @@ async fn browser_doc_page_injects_navigation_without_changing_metadata() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(meta["selected_commit_sha"], "a".repeat(40));
+    fs::remove_dir_all(f.dir).unwrap();
+}
+
+async fn wait_review_settled(app: &axum::Router, doc_id: &str, submission_id: &str) -> Value {
+    for _ in 0..200 {
+        let (status, head) = request(app, "GET", &format!("/docs/{doc_id}/head"), None).await;
+        assert_eq!(status, StatusCode::OK, "{head}");
+        let sub = &head["review_submission"];
+        if sub["submission_id"] == submission_id
+            && matches!(sub["status"].as_str(), Some("posted" | "failed"))
+        {
+            return sub.clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("{submission_id} did not settle");
+}
+
+#[tokio::test]
+async fn doc_review_submit_clears_blocked_and_prior_messages() {
+    let f = fixture();
+    let doc = publish(&f, "author01", "a", false, None).await;
+    let doc_id = doc["id"].as_str().unwrap().to_owned();
+    let sha = "a".repeat(40);
+    let messages = OwnerMessageStore::new(f.dir.join("message_queue.db"));
+    // Agent sends an ordinary message summarizing the doc, then marks itself blocked.
+    messages
+        .create(NewOwnerMessage {
+            human: "rajesh".into(),
+            sender_session_id: "author01".into(),
+            sender_session_name: "author01-writer".into(),
+            title: "Readout ready".into(),
+            body_markdown: "Readout ready for your sign-off.".into(),
+            blocking: false,
+            blocked: false,
+        })
+        .unwrap();
+    let blocked = match messages
+        .create(NewOwnerMessage {
+            human: "rajesh".into(),
+            sender_session_id: "author01".into(),
+            sender_session_name: "author01-writer".into(),
+            title: "Blocked: awaits sign-off".into(),
+            body_markdown: "Readout awaits Rajesh sign-off.".into(),
+            blocking: true,
+            blocked: true,
+        })
+        .unwrap()
+    {
+        sm_server::owner_messages::CreateOwnerMessage::Created(message) => message,
+        other => panic!("unexpected create outcome: {other:?}"),
+    };
+
+    let watch_author = |app: axum::Router| async move {
+        let (status, state) = request(&app, "GET", "/watch/state", None).await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        state["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "author01")
+            .unwrap()
+            .clone()
+    };
+
+    let before = watch_author(f.app.clone()).await;
+    assert_eq!(before["facts"]["you"]["kind"], "blocked", "{before}");
+    assert_eq!(before["attention"]["section"], "blocked", "{before}");
+
+    // A failed review submission must NOT clear the agent's blocked state.
+    *f.source.fail_submit.lock().unwrap() = true;
+    let (status, _) = request(
+        &f.app,
+        "POST",
+        &format!("/docs/{doc_id}/review"),
+        Some(json!({
+            "submission_id": "sub-fail-2756",
+            "sha": sha,
+            "verdict": "comment",
+            "body": "Needs edits."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let settled = wait_review_settled(&f.app, &doc_id, "sub-fail-2756").await;
+    assert_eq!(settled["status"], "failed", "{settled}");
+    let after_fail = watch_author(f.app.clone()).await;
+    assert_eq!(
+        after_fail["facts"]["you"]["kind"], "blocked",
+        "{after_fail}"
+    );
+
+    // Once the review posts and wakes author01, both blocked and prior ordinary messages clear.
+    *f.source.fail_submit.lock().unwrap() = false;
+    let (status, _) = request(
+        &f.app,
+        "POST",
+        &format!("/docs/{doc_id}/review"),
+        Some(json!({
+            "submission_id": "sub-pass-2756",
+            "sha": sha,
+            "verdict": "comment",
+            "body": "Looks good, proceed."
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let settled = wait_review_settled(&f.app, &doc_id, "sub-pass-2756").await;
+    assert_eq!(settled["status"], "posted", "{settled}");
+
+    let after = watch_author(f.app.clone()).await;
+    assert!(after["facts"]["you"].is_null(), "{after}");
+    assert_eq!(after["waiting_on"], json!([]), "{after}");
+    assert_ne!(after["attention"]["section"], "blocked", "{after}");
+    assert_ne!(after["attention"]["section"], "you", "{after}");
+
+    let stored = messages.get(&blocked.id).unwrap().unwrap();
+    assert!(stored.handled_at.is_some());
+    assert_eq!(stored.handled_via.as_deref(), Some("doc_review"));
+
+    let (status, inbox) = request(&f.app, "GET", "/inbox?format=json&layout=2", None).await;
+    assert_eq!(status, StatusCode::OK, "{inbox}");
+    assert!(
+        inbox["waiting"].as_array().unwrap().is_empty(),
+        "waiting list should clear after doc review: {inbox}"
+    );
+
+    let (status, thread) = request(
+        &f.app,
+        "GET",
+        "/inbox/thread/agent%3Aauthor01?format=json",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread}");
+    assert_ne!(
+        thread["waiting_item_id"],
+        json!(blocked.id),
+        "blocked message must not remain the waiting item: {thread}"
+    );
+    assert!(
+        thread["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"] == "You reviewed the doc"),
+        "{thread}"
+    );
+    // Once the unread ordinary message has been viewed, the thread has no waiting item left.
+    let (status, thread_after_read) = request(
+        &f.app,
+        "GET",
+        "/inbox/thread/agent%3Aauthor01?format=json",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread_after_read}");
+    assert!(
+        thread_after_read["waiting_item_id"].is_null(),
+        "{thread_after_read}"
+    );
+
+    // A new blocked message after the review still surfaces as blocked.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    messages
+        .create(NewOwnerMessage {
+            human: "rajesh".into(),
+            sender_session_id: "author01".into(),
+            sender_session_name: "author01-writer".into(),
+            title: "Blocked: follow-up".into(),
+            body_markdown: "Need your call on stage 3.".into(),
+            blocking: true,
+            blocked: true,
+        })
+        .unwrap();
+    let later = watch_author(f.app.clone()).await;
+    assert_eq!(later["facts"]["you"]["kind"], "blocked", "{later}");
     fs::remove_dir_all(f.dir).unwrap();
 }

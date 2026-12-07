@@ -42,10 +42,110 @@ export function needsYou(agent, now = Date.now()) {
   const since = age(you.since, now) || 'now';
   const doc = you.kind === 'doc_review' ? (agent.docs || []).find((d) => d.id === you.doc_id) : null;
   // The pill names the doc it opens, so an agent with several docs is not a guess (sm#2697).
-  if (doc?.reader_path) return { kind: 'doc', label: 'Review doc', since, title: doc.title || you.text, name: doc.title || '', reader: doc.reader_path, more: you.more || 0 };
+  if (doc?.reader_path) return { kind: 'doc', label: 'Review doc', shortLabel: 'Review', since, title: doc.title || you.text, name: doc.title || '', reader: doc.reader_path, more: you.more || 0 };
   // An opened but unanswered message keeps its pill (sm#2697).
   const label = you.kind === 'blocked' ? 'Blocked on you' : you.kind === 'doc_review' ? 'Review doc' : you.read ? 'Answer message' : 'Read message';
-  return { kind: 'thread', label, since, title: you.text, more: you.more || 0 };
+  const shortLabel = you.kind === 'blocked' ? 'Blocked' : you.kind === 'doc_review' ? 'Review' : you.read ? 'Answer' : 'Message';
+  return { kind: 'thread', label, shortLabel, since, title: you.text, more: you.more || 0 };
+}
+
+/**
+ * Decide which controls stay directly in the desktop terminal bar and which
+ * fold into ⋯ so the bar stays readable and never spills over an open panel
+ * (sm#2756). Every width is conservative in CSS pixels.
+ */
+export function desktopBarLayout(width, opts = {}) {
+  const {
+    shell = false,
+    hasPill = false,
+    hasPillName = false,
+    hasTicket = false,
+    hasDocs = false,
+    hasHide = false,
+    hasRetire = false,
+    linked = false,
+    hasHiddenShells = false,
+    disconnected = false,
+    panelOpen = false,
+  } = opts;
+
+  if (!Number.isFinite(width) || width <= 0) {
+    return {
+      tight: false,
+      shortPill: false,
+      pillExtras: hasPill && !panelOpen,
+      showTicket: hasTicket,
+      showTicketRepo: hasTicket,
+      showDocs: hasDocs,
+      showHide: hasHide,
+      showDetails: true,
+      showNotes: true,
+      notesShortcut: true,
+      showHandoff: !shell,
+      showRedraw: true,
+      showLinked: linked,
+    };
+  }
+
+  const tight = width < 820;
+  const gap = tight ? 6 : 10;
+  const pad = tight ? 16 : 24;
+  // Minimum space for always-visible controls: dot + readable name + ring,
+  // connection status when offline, ⋯ button, corner icons (Waiting + Moon + Bug), Retire.
+  const whoMin = tight ? 112 : 136;
+  const iconsMin = 112 + (hasHiddenShells ? 28 : 0);
+  const retireCost = hasRetire ? (shell ? 54 : 58) + gap : 0;
+  const connCost = disconnected ? 88 + gap : 0;
+  let used = pad + whoMin + 30 + iconsMin + retireCost + connCost + gap * 3;
+
+  // Compact pill vs ultra-short pill label ("Blocked" instead of "Blocked on you").
+  let shortPill = false;
+  if (hasPill) {
+    if (width - used < 150) {
+      shortPill = true;
+      used += 92 + gap;
+    } else {
+      used += 136 + gap;
+    }
+  }
+
+  let rem = width - used;
+  const take = (cost) => {
+    if (rem < cost) return false;
+    rem -= cost;
+    return true;
+  };
+
+  // Priority order for controls directly on the bar; anything dropped moves into ⋯.
+  const showDocs = hasDocs && take(66 + gap);
+  const showHide = hasHide && take(52 + gap);
+  const showDetails = take(62 + gap);
+  const showNotes = take(54 + gap);
+  const showHandoff = !shell && take(84 + gap);
+  const showRedraw = take(28);
+  const showLinked = linked && take(28);
+  const notesShortcut = showNotes && take(26);
+  // Only show the ticket when there is room for `#123` plus a readable slice of title.
+  const showTicket = hasTicket && take(130 + gap);
+  // Full pill extras (doc name, age, ⌘.) only when spacious and no panel is open.
+  const pillExtras = hasPill && !shortPill && !panelOpen && take(hasPillName ? 160 : 95);
+  const showTicketRepo = showTicket && rem >= 110;
+
+  return {
+    tight,
+    shortPill,
+    pillExtras,
+    showTicket,
+    showTicketRepo,
+    showDocs,
+    showHide,
+    showDetails,
+    showNotes,
+    notesShortcut,
+    showHandoff,
+    showRedraw,
+    showLinked,
+  };
 }
 
 /** The agent's docs for the bar's Docs menu (sm#2697): newest publish first, each marked when it waits on your review. */
@@ -188,6 +288,25 @@ function useWidth(test) {
   return on;
 }
 
+function useBarWidth(ref, active, visible) {
+  const [width, setWidth] = useState(null);
+  useLayoutEffect(() => {
+    if (!active || !visible) return;
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      const next = Math.round(el.getBoundingClientRect().width);
+      if (next > 0) setWidth((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [active, visible]);
+  return width;
+}
+
 /** Two-line session rows in attention sections (the sidebar's agents-first arrangement). */
 export function Switcher({ groups, currentId, idleOpen, toggleIdle, pick, reload, hover }) {
   const row = (section) => (agent) => {
@@ -220,6 +339,7 @@ export function Switcher({ groups, currentId, idleOpen, toggleIdle, pick, reload
 /** `watch` is the app's poll of GET /watch/state: `[doc, error, reload]`. `moon` is the app's overnight button. */
 export function TerminalPage({ id, watch, moon, open, visible = true, onEnded }) {
   const host = useRef(null);
+  const barRef = useRef(null);
   const control = useRef(null);
   const shown = useRef(visible);
   shown.current = visible;
@@ -234,6 +354,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
   const showKeys = useWidth(touchKeys);
   // Touch screens keep the phone bar and its keys, even a tablet held wide.
   const wide = !useWidth(narrow) && !showKeys;
+  const barWidth = useBarWidth(barRef, wide, visible);
   const [doc, watchError, reload] = watch;
   const agent = doc && (doc.sessions || []).find((s) => s.id === id);
   const shell = isShell(agent);
@@ -610,38 +731,60 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
     : html`<${RetireButton} key=${id} agent=${agent} onRetired=${retired} small />`;
   const details = html`<button type="button" class="btn sm" onClick=${() => openPanel(`agent:${id}`)}>Details</button>`;
   // Hand off… and ⋯ live here, not in the Details panel beside this terminal (#2277).
-  const menus = (compact) => !agent ? null
-    : shell ? html`<${ShellMenu} key=${id} shell=${agent} small align="right" onSaved=${reload} onRename=${() => setRenaming(true)} onHide=${hideShell} />`
-    : html`<${AgentMenus} key=${id} agent=${agent} onSaved=${reload} small compact=${compact} align="right" />`;
+  const menus = (compact, extra = [], foldedDocs = null) => !agent ? null
+    : shell ? html`<${ShellMenu} key=${id} shell=${agent} small align="right" onSaved=${reload} onRename=${() => setRenaming(true)} onHide=${hideShell} extra=${extra} />`
+    : html`<${AgentMenus} key=${id} agent=${agent} onSaved=${reload} small compact=${compact} align="right" extra=${extra} docs=${foldedDocs} />`;
   // A shell's name renames in place; Hide sits beside ⋯ so the tray is one click away.
   const name = shell ? html`<${ShellName} key=${id} shell=${agent} editing=${renaming} setEditing=${setRenaming} onSaved=${reload} />
       ${agent.hidden ? html`<span class="shell-hidden-pill">Hidden</span>` : null}`
-    : html`<span class="t">${agent ? agent.name : id}</span>`;
+    : html`<span class="t" title=${agent ? agent.name : id}>${agent ? agent.name : id}</span>`;
   const hide = shell && targetKind === 'shell' ? html`<button type="button" class="btn sm" title=${agent.hidden ? 'Put this shell back in the lists' : 'Hide this shell from the lists; it keeps running'}
     onClick=${() => hideShell(!agent.hidden)}>${agent.hidden ? 'Unhide' : 'Hide'}</button>` : null;
-  const notes = html`<button type="button" class="btn sm" onClick=${() => openPanel('notes:view')}>Notes ⌘J</button>`;
-  const pill = ask ? html`<button type="button" class=${`term-you${open === thread ? ' on' : ''}`} aria-pressed=${ask.kind === 'thread' ? open === thread : null}
-      title=${`${ask.title}${ask.more ? ` (+${ask.more} more)` : ''} · ⌘.`}
-      onClick=${(event) => { event.stopPropagation(); openAsk(); }}>
-      <i class="pulse" aria-hidden="true"></i><span class="lbl">${ask.label}</span>
-      ${wide && ask.name ? html`<span class="ttl">${ask.name}</span>` : null}
-      ${wide ? html`<span class="age">${ask.since}</span><kbd>⌘.</kbd>` : null}</button>` : null;
   const openDoc = (path) => { Object.assign(pillReturn, { id, path }); openReader(path); };
-  const docs = !shell && agent ? html`<${AgentDocs} key=${id} agent=${agent} onOpen=${openDoc} />` : null;
+  const docsList = !shell && agent ? agentDocs(agent) : [];
+  const docs = docsList.length ? html`<${AgentDocs} key=${id} agent=${agent} onOpen=${openDoc} />` : null;
   // The agent's ticket fills the bar's empty middle (2543 C): number, title, repo. After the agent
   // releases it, the last ticket stays, marked released (#2579). Number and title open it on GitHub.
   const held = !shell && agent ? ((agent.claims || []).find((c) => c.kind === 'ticket') || (agent.claims || [])[0]) : null;
   const claim = held || (!shell && agent?.last_ticket?.number ? agent.last_ticket : null);
   const claimUrl = claim && (claim.url || `https://github.com/${claim.repo}/${claim.kind === 'pr' ? 'pull' : 'issues'}/${claim.number}`);
-  const ticket = claim ? html`<a class="term-ticket" href=${claimUrl} target="_blank" rel="noopener"
+  const bar = desktopBarLayout(barWidth, {
+    shell,
+    hasPill: !!ask,
+    hasPillName: !!ask?.name,
+    hasTicket: !!claim,
+    hasDocs: docsList.length > 0,
+    hasHide: !!(shell && targetKind === 'shell'),
+    hasRetire: !!retire,
+    linked: !!linked,
+    hasHiddenShells: hidden.length > 0,
+    disconnected: !live && !shellAway,
+    panelOpen: !!open,
+  });
+  const notes = html`<button type="button" class="btn sm" title="Notes (⌘J)" onClick=${() => openPanel('notes:view')}>${wide && !bar.notesShortcut ? 'Notes' : 'Notes ⌘J'}</button>`;
+  const pill = ask ? html`<button type="button" class=${`term-you${open === thread ? ' on' : ''}${wide && !bar.pillExtras ? ' compact' : ''}`} aria-pressed=${ask.kind === 'thread' ? open === thread : null}
+      title=${`${ask.label}: ${ask.title}${ask.more ? ` (+${ask.more} more)` : ''} · ${ask.since} · ⌘.`}
+      onClick=${(event) => { event.stopPropagation(); openAsk(); }}>
+      <i class="pulse" aria-hidden="true"></i><span class="lbl">${wide && bar.shortPill ? ask.shortLabel : ask.label}</span>
+      ${wide && bar.pillExtras && ask.name ? html`<span class="ttl">${ask.name}</span>` : null}
+      ${wide && bar.pillExtras ? html`<span class="age">${ask.since}</span><kbd>⌘.</kbd>` : null}</button>` : null;
+  const ticket = claim && (!wide || bar.showTicket) ? html`<a class="term-ticket" href=${claimUrl} target="_blank" rel="noopener"
       title=${`Open ${claim.kind === 'pr' ? 'the PR' : 'the ticket'} on GitHub`} onClick=${(event) => event.stopPropagation()}>
       <span class="tk">#${claim.number}</span>
       ${claim.title ? html`<span class="ttl">${claim.title}</span>` : null}
-      ${claim.repo ? html`<span class="repo">${basename(claim.repo)}</span>` : null}
+      ${claim.repo && (!wide || bar.showTicketRepo) ? html`<span class="repo">${basename(claim.repo)}</span>` : null}
       ${held ? null : html`<span class="repo">released</span>`}</a>` : null;
-  // Desktop (#2242, 2543 C): who and how full on the left, then the ticket; connection words only when
-  // not live, with the route in the dot's tooltip; actions on the right, then Moon, Bug and Retire last.
-  const desktopBar = () => html`<div class="term-bar wide" onClick=${refocus}>
+  // Desktop (#2242, 2543 C, #2756): who and how full on the left, then the ask pill and ticket;
+  // as the bar narrows (for instance beside a side panel), secondary actions fold into ⋯ so
+  // nothing crowds or spills over the panel.
+  const desktopBar = () => {
+    const extra = [];
+    if (!bar.showNotes) extra.push({ label: 'Notes (⌘J)', onClick: () => openPanel('notes:view') });
+    if (!bar.showDetails) extra.push({ label: 'Details', onClick: () => openPanel(`agent:${id}`) });
+    if (linked && !bar.showLinked) extra.push({ label: 'Open in Claude', onClick: () => openInClaude(agent) });
+    if (!bar.showRedraw) extra.push({ label: 'Redraw screen', disabled: !live, onClick: () => control.current?.redraw() });
+    const foldedDocs = !bar.showDocs && docsList.length ? { items: docsList, onOpen: openDoc } : null;
+    return html`<div class=${`term-bar wide${bar.tight ? ' tight' : ''}`} ref=${barRef} onClick=${refocus}>
       <span class="term-who" title=${[agent?.state, connection, live && route.label ? routeText(route.label, route.samples) : ''].filter(Boolean).join(' · ')}>
         ${shell ? html`<span class="muted">▹</span>` : html`<i class=${`sw-dot ${SECTION_TONE[agent?.attention?.section] || 'muted'}`}></i>`}
         ${name}
@@ -651,18 +794,19 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       ${pill}
       ${ticket}
       <span class="sp"></span>
-      ${docs}${notes}${details}${hide}${menus(false)}
+      ${bar.showDocs ? docs : null}${bar.showNotes ? notes : null}${bar.showDetails ? details : null}${bar.showHide ? hide : null}${menus(!bar.showHandoff, extra, foldedDocs)}
       <span class="term-icons">
         <${HiddenShells} shells=${hidden} currentId=${id} onChanged=${reload} />
-        ${linked ? html`<button type="button" class="icon-btn" title="Open in Claude" aria-label="Open in Claude"
+        ${linked && bar.showLinked ? html`<button type="button" class="icon-btn" title="Open in Claude" aria-label="Open in Claude"
           onClick=${() => openInClaude(agent)}><${Icon} name="external" /></button>` : null}
-        <button type="button" class="icon-btn" disabled=${!live} title=${shell ? 'Redraw the screen' : "Redraw the agent's screen"} aria-label="Redraw"
-          onClick=${() => control.current?.redraw()}><${Icon} name="redraw" /></button>
+        ${bar.showRedraw ? html`<button type="button" class="icon-btn" disabled=${!live} title=${shell ? 'Redraw the screen' : "Redraw the agent's screen"} aria-label="Redraw"
+          onClick=${() => control.current?.redraw()}><${Icon} name="redraw" /></button>` : null}
         ${moon}
         <${BugButton} page="Terminal" />
       </span>
       ${retire}
     </div>`;
+  };
 
   return html`<div class="term-page" data-connection=${connection}>
     ${wide ? desktopBar() : html`<div class="term-bar" onClick=${refocus}>

@@ -1119,6 +1119,16 @@ fn finish(
         },
     )?;
     if changed {
+        if let Some(target) = posted.delivered_to_session_id.as_deref() {
+            if let Err(error) = super::super::messages::owner_message_store(state)
+                .answer_session(target, "doc_review")
+            {
+                eprintln!(
+                    "Owner doc review {}: could not clear open asks for {target}: {error:#}",
+                    review.id
+                );
+            }
+        }
         super::super::board::request_recompute(state);
     }
     if changed && state.config.rust_core.runtime_enabled {

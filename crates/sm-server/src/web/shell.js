@@ -163,7 +163,7 @@ async function copyCommand(command) {
 }
 
 /** ⋯ for a shell. `onRename` edits the name where it shows (the terminal bar); without it, Rename… opens an editor here. */
-export function ShellMenu({ shell, away = false, small = false, align, onSaved, onRename, onHide }) {
+export function ShellMenu({ shell, away = false, small = false, align, onSaved, onRename, onHide, extra = [] }) {
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -179,6 +179,9 @@ export function ShellMenu({ shell, away = false, small = false, align, onSaved, 
     onClick=${() => open ? close() : setOpen(true)}>⋯</button>
     ${open && renaming ? html`<${Popover} key="rename" align=${align} onClose=${close}><${RenameEditor} shell=${shell} onSaved=${onSaved} onClose=${close} /><//>` : null}
     ${open && !renaming ? html`<${Popover} align=${align} onClose=${close} className="menu">
+      ${extra.map((item) => html`<button type="button" key=${item.label} disabled=${!!item.disabled}
+        onClick=${() => { close(); item.onClick(); }}>${item.label}</button>`)}
+      ${extra.length ? html`<hr class="menu-sep" />` : null}
       ${live ? html`<button type="button" onClick=${() => { if (onRename) { close(); onRename(); } else setRenaming(true); }}>Rename…</button>
         <button type="button" disabled=${busy} onClick=${() => action(async () => {
           if (onHide) onHide(!shell.hidden);

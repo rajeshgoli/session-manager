@@ -565,12 +565,23 @@ fn outstanding_messages(
         return BTreeMap::new();
     };
     let since_ms = (oldest.unix_timestamp_nanos() / 1_000_000) as i64;
-    let typed = super::owner_events::store(state)
+    let mut typed = super::owner_events::store(state)
         .last_input_by_session(since_ms)
         .unwrap_or_else(|error| {
             eprintln!("owner input times for watch state failed: {error:#}");
             BTreeMap::new()
         });
+    match super::docs::owner_doc_store(state).last_delivered_review_by_session() {
+        Ok(reviewed) => {
+            for (session_id, at_ms) in reviewed {
+                typed
+                    .entry(session_id)
+                    .and_modify(|existing| *existing = (*existing).max(at_ms))
+                    .or_insert(at_ms);
+            }
+        }
+        Err(error) => eprintln!("owner review times for watch state failed: {error:#}"),
+    }
     let mut out: BTreeMap<String, Vec<crate::owner_messages::OwnerMessage>> = BTreeMap::new();
     for message in open {
         let created_ms = crate::owner_push::parse_ts(&message.created_at)
