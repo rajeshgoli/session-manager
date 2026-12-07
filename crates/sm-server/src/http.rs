@@ -3202,17 +3202,16 @@ async fn agy_hook(
             }
             "PreInvocation" => {
                 let last_user_input = payload.get("lastUserInput").and_then(Value::as_str);
+                let invocation_num = payload.get("invocationNum").and_then(Value::as_u64);
                 let applied = state.session_store.apply_agy_pre_invocation_hook(
                     &session_id,
                     conversation_id,
                     parent_conversation_id,
+                    invocation_num,
                     last_user_input,
                     emitted_at,
                 )?;
-                if applied
-                    && payload.get("invocationNum").and_then(Value::as_u64) == Some(1)
-                    && parent_conversation_id.is_none()
-                {
+                if applied && invocation_num.unwrap_or(0) == 0 && parent_conversation_id.is_none() {
                     if let Some(prompt) = payload
                         .get("lastUserInput")
                         .and_then(Value::as_str)
@@ -28868,6 +28867,382 @@ printf '%s' '{"models":[{"slug":"workspace-model","visibility":"list"}]}'
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["detail"], "provider agy does not support sm what");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agy_task_complete_survives_closing_pre_invocation_and_projects_finished() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-task-complete-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.to_string_lossy().into_owned();
+        config.sm_send.db_path = dir.join("queue.db").to_string_lossy().into_owned();
+        config.tool_logging.db_path = dir.join("tool_usage.db").to_string_lossy().into_owned();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let store = SessionStore::new(state_file);
+        store
+            .create_core_session(
+                CreateCoreSessionRequest {
+                    id: Some("agyfin1".to_owned()),
+                    name: Some("sm-2767-test".to_owned()),
+                    working_dir: Some(dir.to_string_lossy().into_owned()),
+                    provider: Some("agy".to_owned()),
+                    parent_session_id: None,
+                    node: None,
+                    initial_message: None,
+                    model: Some("gemini-4-neon-high".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                    wait: None,
+                    max_wait_seconds: None,
+                    spawn_prompt_source: None,
+                    spawn_brief: None,
+                    started_by_sm: true,
+                },
+                None,
+            )
+            .unwrap();
+
+        let app = router(AppState::new(config));
+        let post_json = |uri: &str, body: Value| {
+            let mut req = local_request(
+                Method::POST,
+                uri,
+                Body::from(serde_json::to_vec(&body).unwrap()),
+            );
+            req.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            req
+        };
+        let stamp = |delta_secs: i64| {
+            (OffsetDateTime::now_utc() + time::Duration::seconds(delta_secs))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+
+        // Bind root conversation and start Turn 1 (proto3 omits invocationNum=0).
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin1",
+                        "hookEventName": "SessionStart",
+                        "conversationId": "root-fin-1",
+                        "sm_hook_emitted_at": stamp(-10)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin1",
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "root-fin-1",
+                        "lastUserInput": "Finish the task",
+                        "sm_hook_emitted_at": stamp(-9)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Agent executes `sm task-complete`, PostToolUse fires, then agy runs its
+        // closing LLM invocation (invocationNum=1) before Stop(fullyIdle=true).
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/sessions/agyfin1/task-complete",
+                    json!({ "requester_session_id": "agyfin1" }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let completed_at = store
+            .get_session("agyfin1")
+            .unwrap()
+            .unwrap()
+            .agent_task_completed_at
+            .expect("task-complete must stamp agent_task_completed_at");
+
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/tool-use",
+                    json!({
+                        "session_manager_id": "agyfin1",
+                        "provider": "agy",
+                        "hook_event_name": "PostToolUse",
+                        "session_id": "root-fin-1",
+                        "tool_name": "run_command"
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin1",
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "root-fin-1",
+                        "invocationNum": 1,
+                        "lastUserInput": "Finish the task",
+                        "sm_hook_emitted_at": stamp(1)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let mid_turn = store.get_session("agyfin1").unwrap().unwrap();
+        assert_eq!(mid_turn.status, "running");
+        assert_eq!(
+            mid_turn.agent_task_completed_at.as_deref(),
+            Some(completed_at.as_str()),
+            "mid-turn PreInvocation after sm task-complete must preserve agent_task_completed_at"
+        );
+
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin1",
+                        "hookEventName": "Stop",
+                        "conversationId": "root-fin-1",
+                        "fullyIdle": true,
+                        "sm_last_message": "Task marked complete.",
+                        "sm_hook_emitted_at": stamp(2)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let finished_session = store.get_session("agyfin1").unwrap().unwrap();
+        assert_eq!(finished_session.status, "idle");
+        assert_eq!(
+            finished_session.agent_task_completed_at.as_deref(),
+            Some(completed_at.as_str())
+        );
+
+        // /watch/state must place the completed agy agent in "finished", not "idle".
+        let watch_resp = app
+            .clone()
+            .oneshot(local_request(Method::GET, "/watch/state", Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(watch_resp.status(), StatusCode::OK);
+        let watch_body: Value =
+            serde_json::from_slice(&to_bytes(watch_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let agent = watch_body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "agyfin1")
+            .expect("agyfin1 in /watch/state");
+        assert_eq!(agent["attention"]["section"], "finished");
+        assert_eq!(agent["facts"]["agent"]["state"], "idle");
+        assert_eq!(agent["facts"]["finished"]["text"], "Task marked complete.");
+        assert_eq!(agent["facts"]["finished"]["read"], false);
+
+        // Turn 1 uses timestamps in the past before task-complete, then Stop at +1s.
+        // Turn 2 starts at +2s and stops at +3s. For Turn 3 we create a fresh session
+        // below so timestamps stay strictly ordered around now_rfc3339().
+        // Turn 2: a follow-up prompt while idle starts a new turn and clears the old marker.
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin1",
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "root-fin-1",
+                        "lastUserInput": "One more question",
+                        "sm_hook_emitted_at": stamp(3)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(
+            store
+                .get_session("agyfin1")
+                .unwrap()
+                .unwrap()
+                .agent_task_completed_at
+                .is_none(),
+            "new turn from idle must clear previous agent_task_completed_at"
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin1",
+                        "hookEventName": "Stop",
+                        "conversationId": "root-fin-1",
+                        "fullyIdle": true,
+                        "sm_last_message": "Answered without task-complete.",
+                        "sm_hook_emitted_at": stamp(4)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let watch_resp = app
+            .clone()
+            .oneshot(local_request(Method::GET, "/watch/state", Body::empty()))
+            .await
+            .unwrap();
+        let watch_body: Value =
+            serde_json::from_slice(&to_bytes(watch_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let agent = watch_body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "agyfin1")
+            .expect("agyfin1 in /watch/state");
+        assert_eq!(agent["attention"]["section"], "idle");
+        assert!(agent["facts"]["finished"].is_null());
+
+        // Turn 3 on a fresh idle session: delayed PreInvocation(0) emitted after the
+        // previous Stop (-6s) but before this turn's task-complete (now) must not
+        // clobber agent_task_completed_at, and one-click conditional retire succeeds.
+        store
+            .create_core_session(
+                CreateCoreSessionRequest {
+                    id: Some("agyfin2".to_owned()),
+                    name: Some("sm-2767-race".to_owned()),
+                    working_dir: Some(dir.to_string_lossy().into_owned()),
+                    provider: Some("agy".to_owned()),
+                    parent_session_id: None,
+                    node: None,
+                    initial_message: None,
+                    model: Some("gemini-4-neon-high".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                    wait: None,
+                    max_wait_seconds: None,
+                    spawn_prompt_source: None,
+                    spawn_brief: None,
+                    started_by_sm: true,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin2",
+                        "hookEventName": "Stop",
+                        "conversationId": "root-fin-2",
+                        "fullyIdle": true,
+                        "sm_hook_emitted_at": stamp(-6)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/sessions/agyfin2/task-complete",
+                    json!({ "requester_session_id": "agyfin2" }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Delayed PreInvocation(0) from this turn arrives after task-complete; its
+        // emitted_at (-3s) is newer than the prior Stop (-6s) so it is NOT
+        // superseded, yet older than task-complete (now), so it must preserve it.
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin2",
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "root-fin-2",
+                        "sm_hook_emitted_at": stamp(-3)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let race_session = store.get_session("agyfin2").unwrap().unwrap();
+        assert_eq!(race_session.status, "running");
+        assert!(
+            race_session.agent_task_completed_at.is_some(),
+            "delayed PreInvocation(0) emitted before task-complete must not clear it"
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfin2",
+                        "hookEventName": "Stop",
+                        "conversationId": "root-fin-2",
+                        "fullyIdle": true,
+                        "sm_last_message": "All wrapped up.",
+                        "sm_hook_emitted_at": stamp(6)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let retire_resp = app
+            .oneshot(post_json(
+                "/sessions/agyfin2/retire",
+                json!({ "if_finished_idle": true }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(retire_resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

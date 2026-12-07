@@ -2880,6 +2880,7 @@ impl SessionStore {
         session_id: &str,
         conversation_id: Option<&str>,
         parent_conversation_id: Option<&str>,
+        invocation_num: Option<u64>,
         last_user_input: Option<&str>,
         emitted_at: Option<&str>,
     ) -> Result<bool> {
@@ -2931,6 +2932,23 @@ impl SessionStore {
         if superseded {
             return Ok(false);
         }
+        let was_idle =
+            normalized_status(&json_text(session.get("status")).unwrap_or_default()) == "idle";
+        let is_first_invocation = invocation_num.unwrap_or(0) == 0;
+        let is_turn_start = was_idle || is_first_invocation;
+        let is_primary = json_text(session.get("node"))
+            .as_deref()
+            .is_none_or(is_primary_node);
+        let emitted_before_task_complete = is_primary
+            && match (
+                emitted_at,
+                json_text(session.get("agent_task_completed_at")),
+            ) {
+                (Some(emitted_at), Some(completed_at)) => {
+                    timestamp_is_after(&completed_at, emitted_at)
+                }
+                _ => false,
+            };
         let now = now_rfc3339();
         session.insert("status".to_owned(), Value::String("running".to_owned()));
         session.insert("agy_background_active".to_owned(), Value::Bool(false));
@@ -2941,7 +2959,14 @@ impl SessionStore {
             "activity_hook_emitted_at".to_owned(),
             emitted_at.map_or(Value::Null, |at| Value::String(at.to_owned())),
         );
-        session.insert("agent_task_completed_at".to_owned(), Value::Null);
+        // `PreInvocation` fires before every LLM call in a turn: `invocationNum`
+        // is 0 (omitted in protojson) on the first call of a turn and >= 1 on
+        // follow-up calls after tool execution (including the closing reply right
+        // after `sm task-complete`). Only clear `agent_task_completed_at` when a
+        // new turn begins, never on a mid-turn invocation after `sm task-complete`.
+        if is_turn_start && !emitted_before_task_complete {
+            session.insert("agent_task_completed_at".to_owned(), Value::Null);
+        }
         self.write_raw_json_value(&state)?;
         crate::runtime::record_agy_pre_invocation_signal(
             session_id,
