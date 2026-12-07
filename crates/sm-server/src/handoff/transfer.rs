@@ -2220,4 +2220,71 @@ exit 0
         assert!(pending[1].starts_with("Reminder at "));
         assert!(pending[1].ends_with(": check CI"));
     }
+
+    #[test]
+    fn agy_predecessor_rotates_to_h2_preserving_provider_model_and_effort() {
+        let store = store("agy-rotate", "idle");
+        let mut state = store.load_raw_json_value().unwrap();
+        let sessions = ensure_sessions_array_mut(&mut state).unwrap();
+        let pred = session_object_mut(sessions, "pred0001").unwrap();
+        pred.insert("provider".to_owned(), json!("agy"));
+        pred.insert("model".to_owned(), json!("gemini-4-neon-high"));
+        pred.insert("reasoning_effort".to_owned(), json!("high"));
+        pred.insert("friendly_name".to_owned(), json!("ruapehu"));
+        store.write_raw_json_value(&state).unwrap();
+
+        assert_eq!(
+            store
+                .accept_handoff("pred0001", "pred0001", &note())
+                .unwrap(),
+            HandoffAcceptOutcome::Accepted { ready: true }
+        );
+        let plan = store.claim_handoff_start("pred0001").unwrap().unwrap();
+        assert_eq!(
+            plan,
+            SuccessorPlan {
+                predecessor_id: "pred0001".to_owned(),
+                predecessor_name: "ruapehu".to_owned(),
+                successor_name: "ruapehu-h2".to_owned(),
+                provider: "agy".to_owned(),
+                model: Some("gemini-4-neon-high".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+                working_dir: "/repo".to_owned(),
+                node: "primary".to_owned(),
+                parent_session_id: Some("lead0001".to_owned()),
+            }
+        );
+
+        let mut state = store.load_raw_json_value().unwrap();
+        ensure_sessions_array_mut(&mut state).unwrap().push(session(
+            "succagy1",
+            "idle",
+            json!({
+                "provider": plan.provider,
+                "model": plan.model,
+                "reasoning_effort": plan.reasoning_effort,
+                "friendly_name": plan.successor_name,
+                "parent_session_id": plan.parent_session_id,
+                "predecessor_session_id": plan.predecessor_id,
+            }),
+        ));
+        store.write_raw_json_value(&state).unwrap();
+
+        store.transfer_handoff_json("pred0001", "succagy1").unwrap();
+        store.finish_handoff("pred0001").unwrap();
+
+        let successor = store.get_session("succagy1").unwrap().unwrap();
+        assert_eq!(successor.provider, "agy");
+        assert_eq!(successor.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(successor.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(successor.friendly_name.as_deref(), Some("ruapehu-h2"));
+        assert_eq!(
+            successor.predecessor_session_id.as_deref(),
+            Some("pred0001")
+        );
+        assert_eq!(
+            record(&store, "pred0001").unwrap().state,
+            HandoffPhase::Done
+        );
+    }
 }

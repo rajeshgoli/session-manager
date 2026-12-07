@@ -946,7 +946,7 @@ impl SessionStore {
                 }
             }
             let provider = json_text(session.get("provider")).unwrap_or_default();
-            if !matches!(provider.as_str(), "claude" | "codex" | "codex-fork") {
+            if !matches!(provider.as_str(), "claude" | "codex" | "codex-fork" | "agy") {
                 continue;
             }
             if let Some(path) = json_text(session.get("transcript_path")) {
@@ -1032,7 +1032,9 @@ fn transcript_messages_reader(
         let event: Value = serde_json::from_str(&line)?;
         let kind = event["type"].as_str().unwrap_or_default();
         let queue = kind == "queue-operation" && event["operation"] == "enqueue";
+        let agy_user = kind == "USER_INPUT" && event["source"].as_str() == Some("USER_EXPLICIT");
         let user = kind == "user"
+            || agy_user
             || (kind == "response_item"
                 && event["payload"]["type"] == "message"
                 && event["payload"]["role"] == "user")
@@ -1040,7 +1042,7 @@ fn transcript_messages_reader(
         if !queue && !user {
             continue;
         }
-        let content = if queue {
+        let content = if queue || agy_user {
             &event["content"]
         } else if kind == "user" {
             &event["message"]["content"]
@@ -1049,7 +1051,7 @@ fn transcript_messages_reader(
         } else {
             &event["payload"]["content"]
         };
-        let text = if let Some(s) = content.as_str() {
+        let mut text = if let Some(s) = content.as_str() {
             s.to_owned()
         } else if let Some(parts) = content.as_array() {
             parts
@@ -1061,6 +1063,9 @@ fn transcript_messages_reader(
         } else {
             continue;
         };
+        if agy_user {
+            text = strip_agy_user_request(&text).to_owned();
+        }
         let trimmed = text.trim_start();
         let normalized = normalize(&text);
         if normalized.is_empty()
@@ -1103,11 +1108,27 @@ fn transcript_messages_reader(
             last_codex = Some((kind.into(), normalized));
         }
         result.push(Some((
-            event["timestamp"].as_str().unwrap_or_default().to_owned(),
+            event["timestamp"]
+                .as_str()
+                .or_else(|| event["created_at"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
             text,
         )));
     }
     Ok(result.into_iter().flatten().collect())
+}
+
+fn strip_agy_user_request(text: &str) -> &str {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    if let Some(start) = text.find(OPEN) {
+        let after_open = &text[start + OPEN.len()..];
+        if let Some(end) = after_open.find(CLOSE) {
+            return after_open[..end].trim();
+        }
+    }
+    text.trim()
 }
 
 pub fn render_notes(view: &Value) -> String {
@@ -2083,6 +2104,7 @@ mod tests {
         for fixture in [
             include_str!("fixtures/owner-claude.jsonl"),
             include_str!("fixtures/owner-codex.jsonl"),
+            include_str!("fixtures/owner-agy.jsonl"),
         ] {
             writeln!(file, "{fixture}").unwrap();
         }
@@ -2308,6 +2330,50 @@ sys.exit(p.returncode)
                     .get::<_, i64>(0))
                 .unwrap(),
             2
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn handoff_agy_owner_messages_strip_xml_wrapper_and_filter_sm_system_messages() {
+        let (store, root) = fixture();
+        let transcript = root.join("agy-transcript.jsonl");
+        fs::write(&transcript, include_str!("fixtures/owner-agy.jsonl")).unwrap();
+
+        let excluded = BTreeSet::from(["sm supplied brief".to_owned()]);
+        let inputs = transcript_messages(&transcript, &excluded).unwrap();
+        assert_eq!(
+            inputs,
+            vec![
+                (
+                    "2026-10-19T01:18:12Z".to_owned(),
+                    "You own #2744. Ship it cleanly.".to_owned()
+                ),
+                (
+                    "2026-10-19T01:19:00Z".to_owned(),
+                    "Plain trimmed owner note without wrapper".to_owned()
+                ),
+            ]
+        );
+
+        let mut state = store.load_raw_json_value().unwrap();
+        state["sessions"][0]["provider"] = json!("agy");
+        state["sessions"][0]["transcript_path"] = json!(transcript);
+        store.write_raw_json_value(&state).unwrap();
+        let view = store.handoff_note_view("agent001", false, false).unwrap();
+        let texts = view["owner_messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            vec![
+                "You own #2744. Ship it cleanly.",
+                "sm supplied brief",
+                "Plain trimmed owner note without wrapper",
+            ]
         );
         fs::remove_dir_all(root).unwrap();
     }

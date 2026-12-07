@@ -91,6 +91,7 @@ pub fn family_label(family: &str) -> &'static str {
         "sol" => "Sol",
         "terra" => "Terra",
         "luna" => "Luna",
+        "agy" => "Agy",
         "review" => "Cloud reviews",
         _ => "Other",
     }
@@ -100,6 +101,13 @@ pub fn pricing(provider: &str, model: &str) -> Pricing {
     if matches!(provider, "local" | "opencode") {
         return Pricing {
             family: "local",
+            rate: 0.0,
+            needs_note: false,
+        };
+    }
+    if provider == "agy" {
+        return Pricing {
+            family: "agy",
             rate: 0.0,
             needs_note: false,
         };
@@ -128,7 +136,7 @@ pub fn weighted_tokens(provider: &str, tokens: &Tokens) -> f64 {
     let input = tokens.input as f64;
     let output = tokens.output as f64;
     let cache_read = tokens.cache_read as f64;
-    if provider == "codex" {
+    if matches!(provider, "codex" | "agy") {
         input + 8.0 * output + 0.10 * cache_read
     } else {
         input
@@ -189,6 +197,15 @@ mod tests {
         assert!(close(weighted_tokens("claude", &tokens), 2_900.0));
         // 1000 + 800 + 1000; Codex has no cache writes.
         assert!(close(weighted_tokens("codex", &tokens), 2_800.0));
+        // Agy uses the same 1 / 8 / 0.10 formula until burn calibration fits per-model rates.
+        assert!(close(weighted_tokens("agy", &tokens), 2_800.0));
+        for model in ["gemini-4-neon-high", "claude-sonnet-5-5-medium"] {
+            let price = pricing("agy", model);
+            assert_eq!(price.family, "agy");
+            assert_eq!(price.rate, 0.0);
+            assert!(!price.needs_note);
+            assert_eq!(fitted_percent("agy", model, &tokens), 0.0);
+        }
     }
 
     #[test]

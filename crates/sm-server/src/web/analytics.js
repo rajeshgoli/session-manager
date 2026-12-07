@@ -45,7 +45,7 @@ function DrillReport({ section }) {
   const enter = (child) => setTrail([...crumbs.slice(1).map((n) => n.id), child.id]);
   return html`<div class="q-heading">
     <${Seg} label="Analytics range" value=${range} onChange=${(v) => { setRange(v); setTrail([]); }} options=${ranges.map(([value, label]) => ({ value, label }))} />
-    ${spend ? html`<${Seg} label="Provider" value=${provider || report?.provider || 'claude'} onChange=${(v) => { setProvider(v); setTrail([]); }} options=${[{ value: 'claude', label: 'Claude' }, { value: 'codex', label: 'Codex' }, { value: 'local', label: 'Local' }]} />` : null}
+    ${spend ? html`<${Seg} label="Provider" value=${provider || report?.provider || 'claude'} onChange=${(v) => { setProvider(v); setTrail([]); }} options=${[{ value: 'claude', label: 'Claude' }, { value: 'codex', label: 'Codex' }, { value: 'agy', label: 'Agy' }, { value: 'local', label: 'Local' }]} />` : null}
   </div>
   ${error ? html`<p class="err" role="alert">${error.message}</p>` : null}
   ${!report ? html`<p class="muted">Loading analytics…</p>` : report.provider === 'local' ? html`<${LocalSpend} report=${report} />` : html`

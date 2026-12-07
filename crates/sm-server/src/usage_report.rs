@@ -393,7 +393,7 @@ fn load_account_metadata(connection: &Connection) -> Result<BTreeMap<String, Acc
                    AND account_timeline.to_ts IS NULL
                )
         FROM accounts
-        WHERE accounts.provider IN ('claude', 'codex')
+        WHERE accounts.provider IN ('claude', 'codex', 'agy')
         ORDER BY accounts.account_key
         "#,
     )?;
@@ -805,6 +805,7 @@ fn build_window_report(
             .filter(|_| {
                 window.window_kind == "weekly_all"
                     || window.window_kind == "codex_10080"
+                    || window.window_kind == "agy_gemini_weekly"
                     || window.window_kind.contains("10080")
             })
             .map(|fraction| total_percent / fraction)
@@ -867,6 +868,8 @@ fn build_projection(
 ) -> Option<UsageProjection> {
     let weekly = window.window_kind == "weekly_all"
         || window.window_kind == "weekly_scoped"
+        || window.window_kind == "agy_gemini_weekly"
+        || window.window_kind == "agy_3p_weekly"
         || window.window_kind.contains("10080");
     if stale || !weekly {
         return None;
@@ -1081,6 +1084,7 @@ fn usage_decision_summary(accounts: &[UsageAccountReport]) -> UsageDecisionSumma
         refresh_guidance.insert(match account.provider.as_str() {
             "claude" => "Claude refreshes when its next status-line payload includes rate limits; sm usage cannot force an account refresh".to_owned(),
             "codex" => "Codex refreshes when an attached provider emits its next rate-limit event; sm usage cannot force an account refresh".to_owned(),
+            "agy" => "Agy refreshes every 5 minutes via `agy usage --json` while an agy seat was recently active".to_owned(),
             provider => format!(
                 "{provider} has no on-demand usage refresh path in Session Manager"
             ),
@@ -1119,6 +1123,8 @@ fn weighted_units(provider: &str, model: &str, tokens: &TokenCounts) -> (f64, bo
         } else {
             None
         }
+    } else if provider == "agy" {
+        Some((1.0, 8.0, 0.0, 0.0, 0.10))
     } else if model == "gpt-5.6-sol" || model == "gpt-5.5" {
         Some((5.0, 30.0, 5.0, 5.0, 0.5))
     } else if model.contains("gpt-5.6-terra") {

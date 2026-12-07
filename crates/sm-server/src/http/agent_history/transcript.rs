@@ -49,8 +49,14 @@ fn search_lines(
             continue;
         };
         let payload = &event["payload"];
+        let mut agy_user_input = false;
         let content = match event["type"].as_str() {
             Some("user" | "assistant") => &event["message"]["content"],
+            Some("USER_INPUT") => {
+                agy_user_input = true;
+                &event["content"]
+            }
+            Some("PLANNER_RESPONSE") => &event["content"],
             Some("response_item")
                 if payload["type"] == "message"
                     && matches!(payload["role"].as_str(), Some("user" | "assistant")) =>
@@ -82,6 +88,11 @@ fn search_lines(
             }
         };
         let snippet = |text: &str| {
+            let text = if agy_user_input {
+                strip_agy_user_request(text)
+            } else {
+                text
+            };
             let hit = pattern.find(text)?;
             let start = text[..hit.start()]
                 .char_indices()
@@ -116,4 +127,65 @@ fn search_lines(
         }
     }
     None
+}
+
+fn strip_agy_user_request(text: &str) -> &str {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    if let Some(start) = text.find(OPEN) {
+        let after_open = &text[start + OPEN.len()..];
+        if let Some(end) = after_open.find(CLOSE) {
+            return after_open[..end].trim();
+        }
+    }
+    text.trim()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_lines_matches_agy_user_input_and_planner_response_and_ignores_generic() {
+        let transcript = concat!(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:18:12Z\",\"content\":\"<USER_REQUEST>\\nFix the quota rail bug\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nsecret-metadata-token\\n</ADDITIONAL_METADATA>\"}\n",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:18:13Z\",\"content\":\"tool-stdout-noise\"}\n",
+            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:18:15Z\",\"content\":\"Updated meters.js and usage_burn.rs\"}\n"
+        );
+
+        let user_hit = search_lines(
+            transcript.as_bytes(),
+            &regex::Regex::new("quota rail").unwrap(),
+            None,
+        );
+        assert_eq!(user_hit.as_deref(), Some("Fix the quota rail bug"));
+
+        let planner_hit = search_lines(
+            transcript.as_bytes(),
+            &regex::Regex::new("meters\\.js").unwrap(),
+            None,
+        );
+        assert_eq!(
+            planner_hit.as_deref(),
+            Some("Updated meters.js and usage_burn.rs")
+        );
+
+        // Trailing metadata outside <USER_REQUEST> and GENERIC tool blocks must not match.
+        assert_eq!(
+            search_lines(
+                transcript.as_bytes(),
+                &regex::Regex::new("secret-metadata-token").unwrap(),
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            search_lines(
+                transcript.as_bytes(),
+                &regex::Regex::new("tool-stdout-noise").unwrap(),
+                None,
+            ),
+            None
+        );
+    }
 }

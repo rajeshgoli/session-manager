@@ -98,6 +98,8 @@ fn fixture() -> Fixture {
 fn kind_of(account: &str) -> &'static str {
     if account.starts_with("codex") {
         "codex_10080"
+    } else if account.starts_with("agy") {
+        "agy_gemini_weekly"
     } else {
         "weekly_all"
     }
@@ -685,4 +687,37 @@ fn local_tokens_use_calendar_ranges_without_hosted_meters_or_pricing() {
     assert_eq!(report.local.unwrap().days.len(), 2);
     assert_eq!(f.report("local", SpendRange::LastWeek).total.tokens, 400);
     assert_eq!(f.report("local", SpendRange::FourWeeks).total.tokens, 550);
+}
+
+#[test]
+fn agy_spend_reports_live_meter_and_exact_tokens_without_fabricated_rates() {
+    let f = fixture();
+    f.usage
+        .execute(
+            "INSERT INTO accounts VALUES ('agy:inst-1', 'agy', NULL)",
+            [],
+        )
+        .unwrap();
+    let start = at("2026-09-25T00:00:00Z");
+    let observed = at("2026-09-29T12:00:00Z");
+    f.sample("agy:inst-1", start, 12.5, observed);
+    f.turn(
+        "agy-seat",
+        "agy:inst-1",
+        observed,
+        "gemini-4-neon-high",
+        14_680,
+        993,
+        92_668,
+        Some(start),
+    );
+    let report = f.report("agy", SpendRange::Week);
+    assert_eq!(parse_provider("agy"), Some("agy"));
+    assert_eq!(report.provider, "agy");
+    assert_eq!(report.meters.len(), 1);
+    assert_eq!(report.meters[0].account_key, "agy:inst-1");
+    assert_eq!(report.meters[0].percent, 12.5);
+    assert_eq!(report.meters[0].fitted_percent, 0.0);
+    assert_eq!(report.total.tokens, 14_680 + 993 + 92_668);
+    assert!(report.notes.is_empty());
 }

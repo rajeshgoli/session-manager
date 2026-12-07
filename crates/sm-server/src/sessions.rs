@@ -611,6 +611,30 @@ impl SessionStore {
         Ok(Some(store.report(None, options)?))
     }
 
+    pub fn has_recently_active_agy_seat(&self, now: OffsetDateTime, window_secs: i64) -> bool {
+        let Ok(records) = self.list_sessions(true) else {
+            return false;
+        };
+        records.iter().any(|record| {
+            if record.provider != "agy" {
+                return false;
+            }
+            if !record.is_stopped() && record.lifecycle_status() == "running" {
+                return true;
+            }
+            [
+                record.activity_hook_at.as_deref(),
+                Some(record.last_activity.as_str()),
+                record.stopped_at.as_deref(),
+                Some(record.created_at.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(|timestamp| OffsetDateTime::parse(timestamp, &Rfc3339).ok())
+            .any(|timestamp| (now - timestamp).whole_seconds() <= window_secs)
+        })
+    }
+
     pub fn scan_usage_ledger(&self) -> Result<ScanSummary> {
         let Some(store) = self.usage_ledger_store.as_ref() else {
             return Ok(ScanSummary::default());
@@ -623,6 +647,7 @@ impl SessionStore {
             let provider = match record.provider.as_str() {
                 "claude" => UsageProvider::Claude,
                 "codex" | "codex-fork" => UsageProvider::Codex,
+                "agy" => UsageProvider::Agy,
                 "opencode" => UsageProvider::Local,
                 _ => continue,
             };
