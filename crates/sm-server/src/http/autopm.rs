@@ -782,6 +782,9 @@ pub(super) fn review_gate(
             .map(step_provider)
             .collect();
         let provider = step_provider(step);
+        if !crate::autopm::PROVIDERS.contains(&provider.as_str()) {
+            return Ok(ReviewGate::Proceed);
+        }
         budget::review_gate(
             &store,
             &settings,

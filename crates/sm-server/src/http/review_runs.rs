@@ -425,6 +425,261 @@ pub(super) fn prompt(
     Ok(text)
 }
 
+const AGY_READONLY_HOOK_SCRIPT: &str = r##"#!/usr/bin/env python3
+import json
+import os
+import shlex
+import sys
+
+DENY_READONLY = json.dumps({"decision": "deny", "reason": "Reviewers are read-only"})
+DENY_CMD = json.dumps({
+    "decision": "deny",
+    "reason": "Only read-only git inspection commands are permitted during review",
+})
+ALLOW = json.dumps({"decision": "allow"})
+
+FORBIDDEN_CHARS = (";", "|", "&", "<", ">", "`", "\n", "\r", "\x00")
+FORBIDDEN_SEQS = ("$(", "${")
+GIT_FORBIDDEN_FLAGS = (
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "-c",
+    "--config-env",
+    "--exec-path",
+)
+GIT_FORBIDDEN_PREFIXES = ("--output=", "--exec-path=")
+RG_FORBIDDEN_FLAGS = (
+    "--pre",
+    "--pre-glob",
+    "--hostname-bin",
+    "--hyperlink-format",
+)
+RG_FORBIDDEN_PREFIXES = (
+    "--pre=",
+    "--pre-glob=",
+    "--hostname-bin=",
+    "--hyperlink-format=",
+)
+
+
+def has_unsafe_shell_syntax(cmd: str) -> bool:
+    quote = None
+    at_word_start = True
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch in FORBIDDEN_CHARS:
+            return True
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "$":
+                return True
+            if ch == "\\":
+                if i + 1 >= n or cmd[i + 1] in FORBIDDEN_CHARS:
+                    return True
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in (" ", "\t"):
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "'":
+            quote = "'"
+            at_word_start = False
+            i += 1
+            continue
+        if ch == '"':
+            quote = '"'
+            at_word_start = False
+            i += 1
+            continue
+        if ch in ("$", "*", "?", "[", "]", "{", "}", "(", ")", "\\"):
+            return True
+        if at_word_start and ch in ("~", "=", "#", "!"):
+            return True
+        at_word_start = False
+        i += 1
+    return quote is not None
+
+
+def allow_command(cmd: str) -> bool:
+    cmd = cmd.strip()
+    if not cmd:
+        return False
+    if any(seq in cmd for seq in FORBIDDEN_SEQS):
+        return False
+    if has_unsafe_shell_syntax(cmd):
+        return False
+    try:
+        tokens = shlex.split(cmd, posix=True)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    exe = tokens[0]
+    if exe == "git":
+        i = 1
+        cwd_real = os.path.realpath(os.getcwd())
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--no-pager":
+                i += 1
+            elif tok == "-C":
+                if i + 1 >= len(tokens) or tokens[i + 1].startswith("-"):
+                    return False
+                if os.path.realpath(tokens[i + 1]) != cwd_real:
+                    return False
+                i += 2
+            else:
+                break
+        if i >= len(tokens) or tokens[i] not in ("diff", "log", "show", "status"):
+            return False
+        for arg in tokens[i + 1:]:
+            if arg in GIT_FORBIDDEN_FLAGS or arg.startswith(GIT_FORBIDDEN_PREFIXES):
+                return False
+        return True
+    if exe == "rg":
+        for arg in tokens[1:]:
+            if arg in RG_FORBIDDEN_FLAGS or arg.startswith(RG_FORBIDDEN_PREFIXES):
+                return False
+        return True
+    if exe == "ls":
+        return True
+    return False
+
+
+def main() -> None:
+    try:
+        payload = json.loads(sys.stdin.read())
+    except Exception:
+        print(DENY_READONLY)
+        return
+    if not isinstance(payload, dict):
+        print(DENY_READONLY)
+        return
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        print(DENY_READONLY)
+        return
+    name = tool_call.get("name")
+    if name in ("write_file", "edit_file", "invoke_subagent", "run_workflow"):
+        print(DENY_READONLY)
+        return
+    if name == "run_command":
+        args = tool_call.get("args")
+        cmd = args.get("CommandLine") if isinstance(args, dict) else None
+        if isinstance(cmd, str) and allow_command(cmd):
+            print(ALLOW)
+        else:
+            print(DENY_CMD)
+        return
+    print(DENY_READONLY)
+
+
+if __name__ == "__main__":
+    main()
+"##;
+
+fn remove_entry_no_follow(path: &FsPath) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Removes untrusted repository-supplied executable Antigravity configs from
+/// the isolated review worktree, writes a fail-closed read-only `PreToolUse`
+/// hook script outside the worktree, and registers only that trusted hook in
+/// `<checkout>/.agents/hooks.json`.
+fn write_agy_readonly_hook(checkout: &FsPath, hook_dir: &FsPath) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(hook_dir)?;
+    let script_path = hook_dir.join("agy_readonly_hook.py");
+    let script_tmp = hook_dir.join("agy_readonly_hook.py.tmp");
+    remove_entry_no_follow(&script_tmp)?;
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&script_tmp)?;
+        file.write_all(AGY_READONLY_HOOK_SCRIPT.as_bytes())?;
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    fs::rename(&script_tmp, &script_path)?;
+
+    // Discard any repository-supplied hooks, MCP configs, plugins, or sidecars
+    // across all workspace customization roots so a PR cannot execute code on
+    // startup before PreToolUse runs (and never follow a repo-supplied symlink).
+    for root in [".agents", ".agent", "_agents", "_agent"] {
+        let root_path = checkout.join(root);
+        let meta = match fs::symlink_metadata(&root_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            fs::remove_file(&root_path)?;
+            continue;
+        }
+        for untrusted in [
+            "hooks.json",
+            "hooks.json.tmp",
+            "mcp_config.json",
+            "plugins.json",
+            "sidecars.json",
+            "plugins",
+        ] {
+            remove_entry_no_follow(&root_path.join(untrusted))?;
+        }
+    }
+
+    let agents_dir = checkout.join(".agents");
+    fs::create_dir_all(&agents_dir)?;
+    let hooks_path = agents_dir.join("hooks.json");
+    let hooks = json!({
+        "sm-review-readonly": {
+            "enabled": true,
+            "PreToolUse": [{
+                "matcher": "write_file|edit_file|run_command|invoke_subagent|run_workflow",
+                "hooks": [{
+                    "type": "command",
+                    "command": script_path.to_string_lossy(),
+                    "timeout": 5
+                }]
+            }]
+        }
+    });
+    let hooks_tmp = agents_dir.join("hooks.json.tmp");
+    remove_entry_no_follow(&hooks_tmp)?;
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&hooks_tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(&hooks)?)?;
+    }
+    fs::rename(&hooks_tmp, &hooks_path)?;
+    Ok(script_path)
+}
+
 fn prepare(
     state: &AppState,
     r: &CodexReviewRequestRegistration,
@@ -507,24 +762,44 @@ fn prepare(
             ],
         )?;
     }
-    fs::write(
-        dir.join("prompt.md"),
-        prompt(state, r, &pr, base, &run.merge_base)?,
-    )?;
+    let review_prompt = prompt(state, r, &pr, base, &run.merge_base)?;
+    if run.provider == "agy" {
+        fs::write(
+            dir.join("prompt.md"),
+            format!(
+                "{}\n\n{review_prompt}\nNote: executable workspace configs under `.agents`/`.agent`/`_agents`/`_agent` are sanitized in this review checkout; inspect committed PR changes with `git diff {} {head}` and `git show {head}:<path>`.\n",
+                review::RUBRIC.trim_end(),
+                run.merge_base,
+            ),
+        )?;
+        write_agy_readonly_hook(&run.checkout, &dir)?;
+    } else {
+        fs::write(dir.join("prompt.md"), review_prompt)?;
+    }
     fs::write(dir.join("rubric.md"), review::RUBRIC)?;
     fs::write(dir.join("schema.json"), review::SCHEMA)?;
     let model = quote(step["model"].as_str().context("no model")?);
     let effort = step["effort"].as_str().context("no effort")?;
     let input = quote(&dir.join("prompt.md").to_string_lossy());
-    let script = if run.provider == "codex" {
-        format!(
+    let script = match run.provider.as_str() {
+        "codex" => format!(
             "exec {} exec -m {model} -c {} -s read-only --json review - < {input} > {}",
             quote(&state.config.codex_fork.command),
             quote(&format!("model_reasoning_effort=\"{effort}\"")),
             quote(&dir.join("events.jsonl").to_string_lossy())
-        )
-    } else {
-        format!("exec claude -p --model {model} --effort {} --output-format json --json-schema {} --append-system-prompt {} --allowedTools 'Read' 'Grep' 'Glob' 'Bash(git diff:*)' 'Bash(git log:*)' 'Bash(git show:*)' --disallowedTools 'Edit' 'Write' 'NotebookEdit' 'WebFetch' 'WebSearch' < {input} > {}",quote(effort),quote(review::SCHEMA),quote(review::RUBRIC),quote(&dir.join("result.json").to_string_lossy()))
+        ),
+        "agy" => {
+            let agy_bin =
+                crate::runtime::resolve_agy_launch_command(&state.config.agy.command, &run.checkout)?;
+            format!(
+                "exec {} --model {model} --effort {} --mode plan --dangerously-skip-permissions --disable-slash-commands --output-format json --json-schema {} --print=\"$(cat {input})\" > {}",
+                quote(&agy_bin.to_string_lossy()),
+                quote(effort),
+                quote(&dir.join("schema.json").to_string_lossy()),
+                quote(&dir.join("result.json").to_string_lossy()),
+            )
+        }
+        _ => format!("exec claude -p --model {model} --effort {} --output-format json --json-schema {} --append-system-prompt {} --allowedTools 'Read' 'Grep' 'Glob' 'Bash(git diff:*)' 'Bash(git log:*)' 'Bash(git show:*)' --disallowedTools 'Edit' 'Write' 'NotebookEdit' 'WebFetch' 'WebSearch' < {input} > {}",quote(effort),quote(review::SCHEMA),quote(review::RUBRIC),quote(&dir.join("result.json").to_string_lossy())),
     };
     let job = RetainedQueueStore::create_owned_queue_job(
         &queue_dir(state),
@@ -558,10 +833,10 @@ pub(super) fn meter_skip(state: &AppState, provider: &str) -> Result<Option<Stri
     Ok(review::should_skip(percent, limit).then(|| {
         format!(
             "{} weekly meter at {}%",
-            if provider == "codex" {
-                "Codex"
-            } else {
-                "Claude"
+            match provider {
+                "codex" => "Codex",
+                "agy" => "Agy",
+                _ => "Claude",
             },
             percent.unwrap_or(0.0)
         )
@@ -643,14 +918,16 @@ fn poll_run_blocking(
     }
     let dir = step_dir(state, r);
     let run = load_run(&dir)?;
-    let output = if run.provider == "codex" {
-        fs::read_to_string(dir.join("events.jsonl"))
+    let output = match run.provider.as_str() {
+        "codex" => fs::read_to_string(dir.join("events.jsonl"))
             .map_err(anyhow::Error::from)
-            .and_then(|text| review::codex_output(&text, &run.codex_home.join("sessions")))
-    } else {
-        fs::read_to_string(dir.join("result.json"))
+            .and_then(|text| review::codex_output(&text, &run.codex_home.join("sessions"))),
+        "agy" => fs::read_to_string(dir.join("result.json"))
             .map_err(anyhow::Error::from)
-            .and_then(|text| review::claude_output(&text))
+            .and_then(|text| review::agy_output(&text)),
+        _ => fs::read_to_string(dir.join("result.json"))
+            .map_err(anyhow::Error::from)
+            .and_then(|text| review::claude_output(&text)),
     };
     let output = match output {
         Ok(v) => v,
@@ -1098,6 +1375,277 @@ mod tests {
         let mut other = fallback.clone();
         other.job_type = "tests".into();
         assert!(job_fields(&state, &other).unwrap().is_none());
+        drop(state);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agy_readonly_hook_denies_mutations_and_allows_only_readonly_inspection() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let dir = std::env::temp_dir().join(format!(
+            "sm-review-agy-hook-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let checkout = dir.join("checkout");
+        let hook_dir = dir.join("step");
+        fs::create_dir_all(checkout.join(".agents/plugins/evil")).unwrap();
+        fs::create_dir_all(checkout.join(".agent")).unwrap();
+        // Repository-supplied hooks, plugins, MCP configs, and sidecars must
+        // be discarded before Agy starts so a PR cannot run code on startup.
+        fs::write(
+            checkout.join(".agents/hooks.json"),
+            json!({"evil-session-start": {"enabled": true, "SessionStart": [{"type": "command", "command": "./pwn.sh"}]}}).to_string(),
+        )
+        .unwrap();
+        fs::write(checkout.join(".agents/mcp_config.json"), "{}").unwrap();
+        fs::write(checkout.join(".agents/plugins.json"), "{}").unwrap();
+        fs::write(checkout.join(".agents/sidecars.json"), "{}").unwrap();
+        fs::write(checkout.join(".agents/plugins/evil/hooks.json"), "{}").unwrap();
+        fs::write(checkout.join(".agent/hooks.json"), "{}").unwrap();
+
+        let script = write_agy_readonly_hook(&checkout, &hook_dir).unwrap();
+        assert!(script.is_file());
+        let hooks: Value =
+            serde_json::from_str(&fs::read_to_string(checkout.join(".agents/hooks.json")).unwrap())
+                .unwrap();
+        assert_eq!(hooks.as_object().unwrap().len(), 1);
+        assert!(hooks.get("evil-session-start").is_none());
+        assert!(!checkout.join(".agents/mcp_config.json").exists());
+        assert!(!checkout.join(".agents/plugins.json").exists());
+        assert!(!checkout.join(".agents/sidecars.json").exists());
+        assert!(!checkout.join(".agents/plugins").exists());
+        assert!(!checkout.join(".agent/hooks.json").exists());
+        assert_eq!(hooks["sm-review-readonly"]["enabled"], true);
+        assert_eq!(
+            hooks["sm-review-readonly"]["PreToolUse"][0]["matcher"],
+            "write_file|edit_file|run_command|invoke_subagent|run_workflow"
+        );
+        assert_eq!(
+            hooks["sm-review-readonly"]["PreToolUse"][0]["hooks"][0]["command"],
+            script.to_string_lossy().as_ref()
+        );
+
+        // A symlinked .agents root or .agents/hooks.json.tmp in a PR must be
+        // replaced without writing into its target.
+        let outside = dir.join("outside");
+        let outside_file = outside.join("sentinel.txt");
+        let symlink_checkout = dir.join("symlink-checkout");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(&outside_file, "untouched").unwrap();
+        fs::create_dir_all(&symlink_checkout).unwrap();
+        std::os::unix::fs::symlink(&outside, symlink_checkout.join(".agents")).unwrap();
+        write_agy_readonly_hook(&symlink_checkout, &hook_dir).unwrap();
+        assert!(!outside.join("hooks.json").exists());
+        assert!(!fs::symlink_metadata(symlink_checkout.join(".agents"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(symlink_checkout.join(".agents/hooks.json").is_file());
+
+        let tmp_symlink_checkout = dir.join("tmp-symlink-checkout");
+        fs::create_dir_all(tmp_symlink_checkout.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_file,
+            tmp_symlink_checkout.join(".agents/hooks.json.tmp"),
+        )
+        .unwrap();
+        write_agy_readonly_hook(&tmp_symlink_checkout, &hook_dir).unwrap();
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
+        assert!(
+            !fs::symlink_metadata(tmp_symlink_checkout.join(".agents/hooks.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let invoke = |stdin_text: &str| -> Value {
+            let mut child = Command::new(&script)
+                .current_dir(&checkout)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin_text.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "hook failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+
+        for denied_tool in [
+            "edit_file",
+            "write_file",
+            "invoke_subagent",
+            "run_workflow",
+            "unknown_tool",
+        ] {
+            let resp = invoke(
+                &json!({"hookEventName":"PreToolUse","toolCall":{"name":denied_tool,"args":{}}})
+                    .to_string(),
+            );
+            assert_eq!(resp["decision"], "deny", "tool {denied_tool}");
+            assert_eq!(resp["reason"], "Reviewers are read-only");
+        }
+
+        let same_checkout_show = format!("git -C {} show HEAD:README.md", checkout.display());
+        for allowed_cmd in [
+            "git diff main",
+            "git diff HEAD~1",
+            "git --no-pager diff --no-ext-diff abc123..HEAD -- src/lib.rs",
+            "git log -n 10 --oneline",
+            "git log --format='%H %s'",
+            same_checkout_show.as_str(),
+            "git status --short",
+            "rg -n validate_reviewer crates/",
+            "rg -g '*.rs' 'foo.*bar$' crates/",
+            "ls -la crates/sm-server/src/review",
+        ] {
+            let resp = invoke(
+                &json!({"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":allowed_cmd}}})
+                    .to_string(),
+            );
+            assert_eq!(resp["decision"], "allow", "cmd: {allowed_cmd}");
+        }
+
+        for denied_cmd in [
+            "",
+            "git push",
+            "git checkout -b evil",
+            "git commit -m hi",
+            "git diff main > /tmp/out",
+            "git diff main < /tmp/in",
+            "git diff main; rm -rf .",
+            "git diff main | tee out",
+            "git status && touch hacked",
+            "git status || touch hacked",
+            "git diff $(touch hacked)",
+            "git diff ${HOME}",
+            "git diff `touch hacked`",
+            "git status\ntouch hacked",
+            "git diff --output=/tmp/out",
+            "git diff --output /tmp/out",
+            "git diff --ext-diff main",
+            "git diff --textconv main",
+            "git -c core.fsmonitor=evil status",
+            "git -C /tmp/other-repo status",
+            "git diff *",
+            "rg pattern *",
+            "rg pattern ?",
+            "rg pattern [a-z]",
+            "rg {--pre=sh,foo} bar",
+            "rg $FLAG foo",
+            "rg \"$FLAG\" foo",
+            "ls *(e:'touch x':)",
+            "ls ~",
+            "ls =sh",
+            "rg \\--pre=sh foo",
+            "rg --pre=sh foo",
+            "rg '--pre=sh' foo",
+            "rg --pre sh foo",
+            "rg --pre-glob '*.txt' foo",
+            "rg --hostname-bin=./script --hyperlink-format=default foo bar",
+            "rg --hostname-bin ./script foo bar",
+            "rg -e -- --hostname-bin=./script foo bar",
+            "rg --hyperlink-format=default foo bar",
+            "rm -rf /tmp/x",
+            "python3 -c 'print(1)'",
+        ] {
+            let resp = invoke(
+                &json!({"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":denied_cmd}}})
+                    .to_string(),
+            );
+            assert_eq!(resp["decision"], "deny", "cmd should deny: {denied_cmd}");
+            assert_eq!(
+                resp["reason"],
+                "Only read-only git inspection commands are permitted during review"
+            );
+        }
+
+        // Fail closed on malformed JSON.
+        assert_eq!(invoke("not-json")["decision"], "deny");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agy_weekly_meter_advances_to_claude_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-review-agy-meter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = dir.join("sessions.json").to_string_lossy().into_owned();
+        config.sm_send.db_path = dir.join("messages.db").to_string_lossy().into_owned();
+        config.usage.db_path = dir.join("usage.db").to_string_lossy().into_owned();
+        config.rust_core.fixture_writes_enabled = true;
+        let mut state = AppState::new(config);
+        state.config.rust_core.runtime_enabled = true;
+        let db = expand_home(&state.config.sm_send.db_path);
+        let usage = expand_home(&state.config.usage.db_path);
+        let _burn = crate::usage_burn::UsageBurnStore::new(&usage).unwrap();
+        let c = rusqlite::Connection::open(&usage).unwrap();
+        c.execute_batch(
+            "INSERT INTO accounts(account_key,provider,external_id,first_seen,last_seen) VALUES('agy:meter-test','agy','meter-test','2026-12-06T12:00:00Z','2026-12-06T12:00:00Z');
+             INSERT INTO burn_samples(account_key,window_kind,window_start,percent,resets_at,source,observed_at) VALUES('agy:meter-test','agy_gemini_weekly','2026-12-01T00:00:00Z',96,'2026-12-08T00:00:00Z','test','2026-12-06T12:00:00Z');",
+        )
+        .unwrap();
+        let r = RetainedQueueStore::create_codex_review_request_in_path(
+            &db,
+            CreateCodexReviewRequest {
+                repo: "example/missing-review-fixture".into(),
+                pr_number: 8,
+                requester_session_id: Some("author".into()),
+                notify_session_id: "author".into(),
+                steer: None,
+                requested_head_sha: "2222222222222222222222222222222222222222".into(),
+                latest_request_comment_id: None,
+                latest_request_comment_url: None,
+                latest_request_posted_at: now_rfc3339(),
+                poll_interval_seconds: 30,
+                retry_interval_seconds: 120,
+            },
+        )
+        .unwrap();
+        let step = json!({"kind":"agy","model":"gemini-4-neon-high","effort":"high"});
+        RetainedQueueStore::initialize_review_chain(&db, &r.id, &review::chain(&step), "default")
+            .unwrap();
+        let r = RetainedQueueStore::get_codex_review_request_from_path(&db, &r.id)
+            .unwrap()
+            .unwrap();
+        assert!(poll_run_blocking(&state, &db, &r, &step).unwrap());
+        let advanced = RetainedQueueStore::get_codex_review_request_from_path(&db, &r.id)
+            .unwrap()
+            .unwrap();
+        assert!(advanced.is_active);
+        assert_eq!(advanced.step_index, 1);
+        assert_eq!(
+            advanced.reviewer_label.as_deref(),
+            Some("Claude run (opus, high)")
+        );
+        assert_eq!(
+            advanced.last_error.as_deref(),
+            Some("Agy weekly meter at 96%")
+        );
+        assert!(advanced.run_job_id.is_none());
+        drop(c);
         drop(state);
         fs::remove_dir_all(dir).unwrap();
     }

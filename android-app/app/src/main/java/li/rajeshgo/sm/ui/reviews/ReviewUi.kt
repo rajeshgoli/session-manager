@@ -25,12 +25,15 @@ internal fun reviewModelOptions(catalog: List<String>, current: String?): List<S
 val REVIEW_EFFORTS = mapOf(
     "codex" to listOf("medium", "high", "xhigh"),
     "claude" to listOf("low", "medium", "high", "xhigh", "max"),
+    "agy" to listOf("low", "medium", "high", "xhigh", "max"),
 )
 
 /** What a switch to a run of [provider] starts on: the mid-tier model GitHub Codex falls back to. */
-fun defaultRun(provider: String): Reviewer =
-    if (provider == "claude") Reviewer("claude", model = "opus", effort = "high")
-    else Reviewer("codex", model = "gpt-6-sol", effort = "medium")
+fun defaultRun(provider: String): Reviewer = when (provider) {
+    "claude" -> Reviewer("claude", model = "opus", effort = "high")
+    "agy" -> Reviewer("agy", model = "gemini-4-neon-high", effort = "high")
+    else -> Reviewer("codex", model = "gpt-6-sol", effort = "medium")
+}
 
 private fun run(provider: String, model: String, effort: String) = Reviewer(provider, model = model, effort = effort)
 
@@ -58,6 +61,7 @@ fun reviewFallback(chosen: Reviewer): List<Reviewer> = when (chosen.kind) {
             else -> run("codex", "gpt-6-sol", "medium")
         },
     )
+    "agy" -> listOf(run("claude", "opus", "high"))
     "paired" -> {
         val sameModel = run(chosen.provider ?: "codex", chosen.model.orEmpty(), chosen.effort.orEmpty())
         listOf(sameModel) + reviewFallback(sameModel)
@@ -67,7 +71,11 @@ fun reviewFallback(chosen: Reviewer): List<Reviewer> = when (chosen.kind) {
 
 /** `GitHub Codex`, `Codex run · gpt-6-astra · high`, `Paired Codex · gpt-6-astra · high`. */
 fun reviewerLabel(reviewer: Reviewer): String {
-    fun provider(name: String?) = if (name == "claude") "Claude" else "Codex"
+    fun provider(name: String?) = when (name) {
+        "claude" -> "Claude"
+        "agy" -> "Agy"
+        else -> "Codex"
+    }
     return when (reviewer.kind) {
         "github_codex" -> "GitHub Codex"
         "paired" -> "Paired ${provider(reviewer.provider)} · ${reviewer.model} · ${reviewer.effort}"
@@ -115,7 +123,7 @@ fun ReviewerEditor(
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        val kinds = listOf("github_codex" to "GitHub", "codex" to "Codex", "claude" to "Claude") +
+        val kinds = listOf("github_codex" to "GitHub", "codex" to "Codex", "claude" to "Claude", "agy" to "Agy") +
             if (allowPaired) listOf("paired" to "Paired") else emptyList()
         SegmentedChoice(kinds, value.kind, enabled) { kind ->
             if (kind == value.kind) return@SegmentedChoice
@@ -132,7 +140,7 @@ fun ReviewerEditor(
         } else {
             val provider = requireNotNull(provider)
             if (value.kind == "paired") {
-                SegmentedChoice(listOf("codex" to "Codex agent", "claude" to "Claude agent"), provider, enabled) {
+                SegmentedChoice(listOf("codex" to "Codex", "claude" to "Claude", "agy" to "Agy"), provider, enabled) {
                     if (it != provider) onChange(defaultRun(it).copy(kind = "paired", provider = it))
                 }
             }
@@ -140,7 +148,7 @@ fun ReviewerEditor(
                 Dropdown("Model", value.model.orEmpty(), reviewModelOptions(catalog, value.model), enabled, Modifier.weight(1.4f)) {
                     onChange(value.copy(model = it))
                 }
-                val efforts = REVIEW_EFFORTS.getValue(provider)
+                val efforts = REVIEW_EFFORTS[provider].orEmpty()
                 Dropdown("Effort", value.effort.orEmpty(), efforts, enabled, Modifier.weight(1f)) {
                     onChange(value.copy(effort = it))
                 }

@@ -11,9 +11,10 @@ pub mod policy;
 pub const RUBRIC: &str = include_str!("rubric.md");
 pub const SCHEMA: &str = include_str!("schema.json");
 
-/// The shape check of C1. A Codex model only has to look like a model name
-/// here: whether the live Codex catalog lists it is checked where a reviewer
-/// is written ([`codex_model`]), because the catalog comes from a subprocess.
+/// The shape check of C1. Codex and Agy models only have to look like a model
+/// name here: whether the live catalog lists them is checked where a reviewer
+/// is written ([`codex_model`], [`agy_model`]), because the catalog comes from
+/// a subprocess.
 pub fn validate_reviewer(v: &Value) -> Result<(), String> {
     let kind = v["kind"].as_str().unwrap_or("");
     if kind == "github_codex" && v == &json!({"kind":"github_codex"}) {
@@ -21,14 +22,14 @@ pub fn validate_reviewer(v: &Value) -> Result<(), String> {
     }
     let model = v["model"].as_str().unwrap_or("");
     let supported = match kind {
-        "codex" => {
+        "codex" | "agy" => {
             (1..=64).contains(&model.len())
                 && model
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
         }
         "claude" => ["fable", "opus", "opus[1m]", "sonnet", "haiku"].contains(&model),
-        _ => return Err("reviews.reviewer.kind must be github_codex, codex or claude".into()),
+        _ => return Err("reviews.reviewer.kind must be github_codex, codex, claude or agy".into()),
     };
     if !supported {
         return Err("reviews.reviewer.model is not supported for this provider".into());
@@ -55,6 +56,18 @@ pub fn codex_model(reviewer: &Value) -> Option<&str> {
         kind => kind,
     };
     (provider == Some("codex"))
+        .then(|| reviewer["model"].as_str())
+        .flatten()
+}
+
+/// A reviewer's Agy model, when it runs on Agy (an Agy run or a paired
+/// Agy reviewer). Writers check it against the live Agy catalog.
+pub fn agy_model(reviewer: &Value) -> Option<&str> {
+    let provider = match reviewer["kind"].as_str() {
+        Some("paired") => reviewer["provider"].as_str(),
+        kind => kind,
+    };
+    (provider == Some("agy"))
         .then(|| reviewer["model"].as_str())
         .flatten()
 }
@@ -97,6 +110,7 @@ pub fn chain(chosen: &Value) -> Vec<Value> {
             Tier::Low => run("codex", "gpt-6-luna", "high"),
             Tier::Mid => run("codex", "gpt-6-sol", "medium"),
         }),
+        Some("agy") => result.push(run("claude", "opus", "high")),
         Some("paired") => {
             // A run of the same model takes over, then that run's own fallback.
             result.extend(chain(&run(
@@ -115,20 +129,20 @@ pub fn label(step: &Value) -> String {
         Some("github_codex") => "GitHub Codex".into(),
         Some("paired") => format!(
             "Paired {} reviewer ({}, {})",
-            if step["provider"] == "claude" {
-                "Claude"
-            } else {
-                "Codex"
+            match step["provider"].as_str() {
+                Some("claude") => "Claude",
+                Some("agy") => "Agy",
+                _ => "Codex",
             },
             step["model"].as_str().unwrap_or("?"),
             step["effort"].as_str().unwrap_or("?")
         ),
         kind => format!(
             "{} run ({}, {})",
-            if kind == Some("codex") {
-                "Codex"
-            } else {
-                "Claude"
+            match kind {
+                Some("codex") => "Codex",
+                Some("agy") => "Agy",
+                _ => "Claude",
             },
             step["model"].as_str().unwrap_or("?"),
             step["effort"].as_str().unwrap_or("?")
@@ -144,10 +158,10 @@ pub fn meter(db: &Path, provider: &str) -> Result<Option<f64>> {
     // Choose the account from its latest observation across all windows,
     // then that account's weekly sample. A different account's older weekly
     // sample must not make us skip the account in use now.
-    let window = if provider == "codex" {
-        "codex_10080"
-    } else {
-        "weekly_all"
+    let window = match provider {
+        "codex" => "codex_10080",
+        "agy" => "agy_gemini_weekly",
+        _ => "weekly_all",
     };
     let value=c.query_row("SELECT percent FROM burn_samples WHERE window_kind=?1 AND account_key=(SELECT account_key FROM accounts WHERE provider=?2 ORDER BY last_seen DESC,account_key LIMIT 1) ORDER BY observed_at DESC,id DESC LIMIT 1",rusqlite::params![window,provider],|r| r.get(0)).optional();
     match value {
@@ -285,6 +299,23 @@ pub fn codex_output(events: &str, sessions: &Path) -> Result<Value> {
 pub fn claude_output(text: &str) -> Result<Value> {
     let v: Value = serde_json::from_str(text)?;
     anyhow::ensure!(v["is_error"] != true, "Claude reported an error");
+    let output = v.get("structured_output").context("no structured output")?;
+    anyhow::ensure!(valid_output(output), "invalid review output");
+    Ok(output.clone())
+}
+
+pub fn agy_output(text: &str) -> Result<Value> {
+    let v: Value = serde_json::from_str(text)?;
+    anyhow::ensure!(v["is_error"] != true, "Agy reported an error");
+    if let Some(status) = v["status"].as_str() {
+        anyhow::ensure!(
+            status.eq_ignore_ascii_case("SUCCESS"),
+            "Agy reported status {status}"
+        );
+    }
+    if let Some(error) = v["error"].as_str().filter(|s| !s.trim().is_empty()) {
+        anyhow::bail!("Agy reported an error: {error}");
+    }
     let output = v.get("structured_output").context("no structured output")?;
     anyhow::ensure!(valid_output(output), "invalid review output");
     Ok(output.clone())
@@ -723,18 +754,142 @@ mod tests {
     fn recorded_native_provider_outputs_produce_inline_reviews() {
         let codex = rollout_output(include_str!("fixtures/codex-rollout.jsonl")).unwrap();
         let claude = claude_output(include_str!("fixtures/claude-result.json")).unwrap();
+        let agy = agy_output(include_str!("fixtures/agy-result.json")).unwrap();
         let (_dir, r) = request();
         let diffs = std::collections::BTreeMap::from([(
             "review_smoke_1777.py".into(),
             "@@ -0,0 +1,5 @@\n".into(),
         )]);
-        for output in [codex, claude] {
+        for output in [codex, claude, agy] {
             let p = payload(&r, Path::new("/fixture/checkout"), &output, &diffs, true);
             assert_eq!(p["comments"].as_array().unwrap().len(), 1);
             assert_eq!(p["comments"][0]["path"], "review_smoke_1777.py");
             assert_eq!(p["comments"][0]["line"], 5);
             assert!(p["body"].as_str().unwrap().contains("patch is incorrect"));
         }
+    }
+
+    #[test]
+    fn agy_output_rejects_errors_missing_structured_output_and_malformed_json() {
+        let valid = json!({"findings":[],"overall_correctness":"patch is correct"});
+        assert_eq!(
+            agy_output(&json!({"status":"SUCCESS","structured_output":valid}).to_string()).unwrap(),
+            valid
+        );
+        assert!(agy_output(
+            &json!({"status":"ERROR","error":"empty prompt","structured_output":valid}).to_string()
+        )
+        .is_err());
+        assert!(agy_output(
+            &json!({"status":"SUCCESS","is_error":true,"structured_output":valid}).to_string()
+        )
+        .is_err());
+        assert!(agy_output(
+            &json!({"status":"SUCCESS","error":"rate limited","structured_output":valid})
+                .to_string()
+        )
+        .is_err());
+        assert!(agy_output(
+            &json!({"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]})
+                .to_string()
+        )
+        .is_err());
+        assert!(agy_output(
+            &json!({"status":"SUCCESS","structured_output":{"findings":[],"overall_correctness":" "}})
+                .to_string()
+        )
+        .is_err());
+        assert!(agy_output("not-json{").is_err());
+    }
+
+    #[test]
+    fn agy_reviewer_validation_fallback_chain_labels_and_meter() {
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let v = json!({"kind":"agy","model":"gemini-4-neon-high","effort":effort});
+            assert_eq!(validate_reviewer(&v), Ok(()), "{effort}");
+        }
+        for bad_model in ["", "gemini 4", "gemini;rm", &"a".repeat(65)] {
+            let v = json!({"kind":"agy","model":bad_model,"effort":"high"});
+            assert!(validate_reviewer(&v).is_err(), "{bad_model}");
+        }
+        assert!(validate_reviewer(
+            &json!({"kind":"agy","model":"gemini-4-neon-high","effort":"extreme"})
+        )
+        .is_err());
+        assert!(validate_reviewer(
+            &json!({"kind":"agy","model":"gemini-4-neon-high","effort":"high","extra":1})
+        )
+        .is_err());
+
+        let agy_run = json!({"kind":"agy","model":"gemini-4-neon-high","effort":"high"});
+        let agy_paired =
+            json!({"kind":"paired","provider":"agy","model":"gemini-4-neon-high","effort":"high"});
+        assert_eq!(agy_model(&agy_run), Some("gemini-4-neon-high"));
+        assert_eq!(agy_model(&agy_paired), Some("gemini-4-neon-high"));
+        assert_eq!(
+            agy_model(&json!({"kind":"codex","model":"gpt-6-sol","effort":"medium"})),
+            None
+        );
+        assert_eq!(
+            agy_model(&json!({"kind":"paired","provider":"claude","model":"opus","effort":"high"})),
+            None
+        );
+        assert_eq!(label(&agy_run), "Agy run (gemini-4-neon-high, high)");
+        assert_eq!(
+            label(&agy_paired),
+            "Paired Agy reviewer (gemini-4-neon-high, high)"
+        );
+
+        // Opt-in fallback chain: [chosen_agy, claude(opus, high)].
+        let agy_chain = chain(&agy_run);
+        assert_eq!(
+            agy_chain,
+            vec![
+                agy_run.clone(),
+                json!({"kind":"claude","model":"opus","effort":"high"}),
+            ]
+        );
+        let paired_chain = chain(&agy_paired);
+        assert_eq!(
+            paired_chain,
+            vec![
+                agy_paired,
+                agy_run,
+                json!({"kind":"claude","model":"opus","effort":"high"}),
+            ]
+        );
+        // Existing default chains never add agy.
+        for chosen in [
+            json!({"kind":"github_codex"}),
+            json!({"kind":"codex","model":"gpt-6-sol","effort":"medium"}),
+            json!({"kind":"claude","model":"opus","effort":"high"}),
+        ] {
+            assert!(
+                chain(&chosen)
+                    .iter()
+                    .all(|step| step["kind"].as_str() != Some("agy")),
+                "default chain for {chosen} must not include agy"
+            );
+        }
+
+        // Agy meter reads agy_gemini_weekly for the latest active agy account.
+        let dir = scratch::Scratch::new();
+        let db = dir.0.join("usage.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE accounts(account_key TEXT,provider TEXT,last_seen TEXT);
+             INSERT INTO accounts VALUES('agy:old','agy','2026-12-01'),('agy:new','agy','2026-12-06');
+             CREATE TABLE burn_samples(id INTEGER PRIMARY KEY,account_key TEXT,window_kind TEXT,percent REAL,observed_at TEXT);
+             INSERT INTO burn_samples VALUES(1,'agy:old','agy_gemini_weekly',99,'2026-12-01'),(2,'agy:new','agy_gemini_5h',80,'2026-12-06');",
+        )
+        .unwrap();
+        assert_eq!(meter(&db, "agy").unwrap(), None);
+        c.execute(
+            "INSERT INTO burn_samples VALUES(3,'agy:new','agy_gemini_weekly',37.5,'2026-12-06')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(meter(&db, "agy").unwrap(), Some(37.5));
     }
 
     #[test]

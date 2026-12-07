@@ -341,7 +341,7 @@ function Reviews({ data, write }) {
   const github = status.data?.github_codex;
   const day = status.data?.last_24h;
   const rows = policyRows(listing.data, (board.data?.repos || []).map(r => r.repo));
-  const reviewed = day ? day.github_codex + day.codex_runs + day.claude_runs : 0;
+  const reviewed = day ? day.github_codex + day.codex_runs + day.claude_runs + (day.agy_runs || 0) : 0;
   const total = day ? reviewed + day.no_reviewer : 0;
   return html`<h2>Reviews</h2><p class="sub">Shared with the phone. Agents run sm request-review; sm picks the reviewer below and moves to its fallback when it can't review.</p>
     ${github?.state === 'paused' ? html`<div class="review-banner" role="status"><span class="chip amber">Paused</span>
@@ -365,12 +365,12 @@ function Reviews({ data, write }) {
       <${Field} label="Review runs at once" type="number" min="0" max="16" initial=${data.queue_limits.review} placeholder="4" reset=${true}
         hint='Queue type "review"; another run waits for a slot.' save=${value => write('/client/settings', { queue_limits: { review: integerLimit(value) } })} />
       <${Field} label="Skip a provider at (% of its weekly meter)" type="number" min="50" max="100" initial=${data.reviews.skip_meter_percent}
-        hint=${status.data ? `Codex ${meterText(status.data.meters.codex)} · Claude ${meterText(status.data.meters.claude)} now. 100 never skips.` : '100 never skips.'}
+        hint=${status.data ? `Codex ${meterText(status.data.meters.codex)} · Claude ${meterText(status.data.meters.claude)}${status.data.meters.agy != null ? ` · Agy ${meterText(status.data.meters.agy)}` : ''} now. 100 never skips.` : '100 never skips.'}
         save=${value => write('/client/settings', { reviews: { skip_meter_percent: meterPercent(value) } })} />
     </div>
     <${Resource} state=${status} retry=${reloadStatus}>${() => html`<div class="review-day">
-      <p><b>Last 24 hours: ${total}</b> <span class="sub">· GitHub Codex ${day.github_codex} · Codex runs ${day.codex_runs} · Claude runs ${day.claude_runs} · ${day.no_reviewer ? html`<span class="magenta">${day.no_reviewer} left unreviewed</span>` : 'none left unreviewed'}</span></p>
-      <div class="review-bar" aria-hidden="true">${[['github_codex', 'cyan'], ['codex_runs', 'green'], ['claude_runs', 'amber'], ['no_reviewer', 'magenta']].map(([key, color]) => day[key]
+      <p><b>Last 24 hours: ${total}</b> <span class="sub">· GitHub Codex ${day.github_codex} · Codex runs ${day.codex_runs} · Claude runs ${day.claude_runs}${day.agy_runs ? ` · Agy runs ${day.agy_runs}` : ''} · ${day.no_reviewer ? html`<span class="magenta">${day.no_reviewer} left unreviewed</span>` : 'none left unreviewed'}</span></p>
+      <div class="review-bar" aria-hidden="true">${[['github_codex', 'cyan'], ['codex_runs', 'green'], ['claude_runs', 'amber'], ['agy_runs', 'green'], ['no_reviewer', 'magenta']].map(([key, color]) => day[key]
         ? html`<i style=${`flex:${day[key]};background:var(--${color})`} title=${`${key.replace('_', ' ')}: ${day[key]}`}></i>` : null)}</div>
       ${status.data.running.length ? html`<p class="sub">Now: ${status.data.running.map(r => `${r.repo.split('/').pop()} #${r.pr_number} · ${r.reviewer_label || 'starting'}`).join('; ')}</p>` : null}
     </div>`}</${Resource}>`;
