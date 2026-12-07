@@ -62,6 +62,7 @@ pub struct UsageModelDefaults {
     pub claude: Option<String>,
     pub codex: Option<String>,
     pub codex_fork: Option<String>,
+    pub agy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -634,6 +635,7 @@ impl UsageLedgerStore {
             .iter()
             .map(|seat| (seat.seat_id.clone(), seat.clone()))
             .collect::<BTreeMap<_, _>>();
+        let agy_root_by_seat = self.agy_root_sessions_by_seat()?;
         let mut windows = self.burn_windows.lock().unwrap_or_else(|p| p.into_inner());
         self.rebind_provisional_messages(&bindings, &seat_meta, &mut windows)?;
         self.reconcile_unknown_models(&seat_meta, &mut windows)?;
@@ -648,14 +650,19 @@ impl UsageLedgerStore {
         let mut summary = ScanSummary::default();
         let mut errors = Vec::new();
         for artifact in artifacts {
-            let artifact_summary =
-                match self.scan_artifact(&artifact, &seat_by_source, &seat_meta, &mut windows) {
-                    Ok(summary) => summary,
-                    Err(error) => {
-                        errors.push(format!("{}: {error:#}", artifact.path.display()));
-                        continue;
-                    }
-                };
+            let artifact_summary = match self.scan_artifact(
+                &artifact,
+                &seat_by_source,
+                &seat_meta,
+                &agy_root_by_seat,
+                &mut windows,
+            ) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    errors.push(format!("{}: {error:#}", artifact.path.display()));
+                    continue;
+                }
+            };
             summary.artifacts_scanned += artifact_summary.artifacts_scanned;
             summary.messages_inserted += artifact_summary.messages_inserted;
             summary.messages_replaced += artifact_summary.messages_replaced;
@@ -864,6 +871,7 @@ impl UsageLedgerStore {
             let account_prefix = match binding.provider.as_str() {
                 "claude" => "claude:%",
                 "codex" | "codex-fork" => "codex:%",
+                "agy" => "agy:%",
                 "opencode" => "local",
                 _ => continue,
             };
@@ -1087,11 +1095,34 @@ impl UsageLedgerStore {
         Ok(bindings)
     }
 
+    fn agy_root_sessions_by_seat(&self) -> Result<BTreeMap<String, String>> {
+        let connection = self.open()?;
+        let mut statement = connection.prepare(
+            r#"
+            SELECT seat_id, provider_session_id
+            FROM seat_sessions
+            WHERE provider = 'agy'
+            ORDER BY seat_id, first_seen ASC, provider_session_id ASC
+            "#,
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut roots = BTreeMap::new();
+        for (seat_id, provider_session_id) in rows {
+            roots.entry(seat_id).or_insert(provider_session_id);
+        }
+        Ok(roots)
+    }
+
     fn scan_artifact(
         &self,
         artifact: &Artifact,
         seat_by_source: &BTreeMap<(String, String), String>,
         seat_meta: &BTreeMap<String, UsageSeatMetadata>,
+        agy_root_by_seat: &BTreeMap<String, String>,
         windows: &mut BurnWindows,
     ) -> Result<ScanSummary> {
         let metadata = match fs::metadata(&artifact.path) {
@@ -1122,6 +1153,9 @@ impl UsageLedgerStore {
         self.ensure_bootstrap_for_artifact(artifact, offset)?;
         let artifact_project_key = matches!(artifact.provider.as_str(), "codex" | "codex-fork")
             .then(|| codex_artifact_project_key(&artifact.path))
+            .flatten();
+        let agy_header_sidechain = (artifact.provider == "agy")
+            .then(|| agy_transcript_header_is_subagent(&artifact.path))
             .flatten();
 
         let mut connection = self.open()?;
@@ -1185,6 +1219,29 @@ impl UsageLedgerStore {
                         seat_by_source,
                         seat_meta,
                         artifact_project_key.as_deref(),
+                    )
+                })
+                .transpose()?
+                .flatten(),
+                "agy" => parse_agy_line(
+                    &line,
+                    &artifact.path,
+                    artifact
+                        .provider_session_ids
+                        .iter()
+                        .next()
+                        .map(String::as_str),
+                )?
+                .map(|parsed| {
+                    self.resolve_agy_contribution(
+                        &tx,
+                        windows,
+                        artifact,
+                        parsed,
+                        agy_header_sidechain,
+                        agy_root_by_seat,
+                        seat_by_source,
+                        seat_meta,
                     )
                 })
                 .transpose()?
@@ -1283,6 +1340,7 @@ impl UsageLedgerStore {
         let provider = match artifact.provider.as_str() {
             "claude" => Provider::Claude,
             "codex" | "codex-fork" => Provider::Codex,
+            "agy" => Provider::Agy,
             _ => return Ok(()),
         };
         let now = format_timestamp(OffsetDateTime::now_utc())?;
@@ -1359,6 +1417,77 @@ impl UsageLedgerStore {
             effort: None,
             tokens: parsed.tokens,
             credit_metered,
+        };
+        Ok(Some(ingest_contribution(tx, windows, &contribution)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_agy_contribution(
+        &self,
+        tx: &Transaction<'_>,
+        windows: &mut BurnWindows,
+        artifact: &Artifact,
+        parsed: ParsedMessage,
+        header_sidechain: Option<bool>,
+        agy_root_by_seat: &BTreeMap<String, String>,
+        seat_by_source: &BTreeMap<(String, String), String>,
+        seat_meta: &BTreeMap<String, UsageSeatMetadata>,
+    ) -> Result<Option<IngestOutcome>> {
+        let Some(account_key) = account_at(tx, Provider::Agy, parsed.timestamp)? else {
+            if predates_first_account_interval(tx, Provider::Agy, parsed.timestamp)? {
+                return Ok(None);
+            }
+            bail!(
+                "Agy message {} has no account timeline attribution",
+                parsed.message_id
+            );
+        };
+        let seat_id = artifact
+            .seat_by_session
+            .get(&parsed.source_ref)
+            .or_else(|| seat_by_source.get(&("agy".to_owned(), parsed.source_ref.clone())))
+            .or_else(|| {
+                artifact
+                    .provider_session_ids
+                    .iter()
+                    .find_map(|source| seat_by_source.get(&("agy".to_owned(), source.clone())))
+            })
+            .cloned()
+            .unwrap_or_else(|| "unassigned".to_owned());
+        let seat = seat_meta.get(&seat_id);
+        let project_key = seat
+            .map(|seat| seat.project_key.clone())
+            .unwrap_or_else(|| "unassigned".to_owned());
+        let model = if parsed.model.is_empty() {
+            seat.and_then(|seat| normalized_model(seat.model.as_deref()))
+                .or_else(|| self.default_model("agy"))
+                .unwrap_or_else(|| "unknown".to_owned())
+        } else {
+            parsed.model
+        };
+        let effort = seat.and_then(|seat| seat.effort.clone());
+        let is_sidechain = header_sidechain.unwrap_or_else(|| {
+            agy_root_by_seat
+                .get(&seat_id)
+                .is_some_and(|root_id| root_id != &parsed.source_ref)
+        });
+        let contribution = Contribution {
+            message_id: parsed.message_id,
+            request_id: parsed.request_id,
+            is_sidechain,
+            has_speed: false,
+            total_tokens: parsed.tokens.total(),
+            seat_id,
+            account_key,
+            project_key,
+            source_ref: parsed.source_ref,
+            source_seq: None,
+            bucket_ts: minute_timestamp(parsed.timestamp)?,
+            timestamp: parsed.timestamp,
+            model,
+            effort,
+            tokens: parsed.tokens,
+            credit_metered: false,
         };
         Ok(Some(ingest_contribution(tx, windows, &contribution)?))
     }
@@ -1495,6 +1624,7 @@ impl UsageLedgerStore {
             "claude" => self.model_defaults.claude.as_deref(),
             "codex" => self.model_defaults.codex.as_deref(),
             "codex-fork" => self.model_defaults.codex_fork.as_deref(),
+            "agy" => self.model_defaults.agy.as_deref(),
             _ => None,
         };
         normalized_model(value)
@@ -2091,6 +2221,116 @@ fn parse_claude_line(line: &[u8], path: &Path) -> Result<Option<ParsedMessage>> 
         timestamp,
         source_ref,
         cwd,
+        model,
+        tokens,
+    }))
+}
+
+fn agy_conversation_id_from_path(path: &Path) -> Option<String> {
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        if component.as_os_str() == "brain" {
+            if let Some(conv) = components.next() {
+                let value = conv.as_os_str().to_string_lossy();
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(str::trim)
+        .filter(|stem| !stem.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn agy_transcript_header_is_subagent(path: &Path) -> Option<bool> {
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(5).map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(trimmed).ok()?;
+        let source = value.get("source").and_then(Value::as_str);
+        let kind = value.get("type").and_then(Value::as_str);
+        if source == Some("SYSTEM") || kind == Some("SYSTEM_MESSAGE") {
+            return Some(true);
+        }
+        if source == Some("USER_EXPLICIT") || kind == Some("USER_INPUT") {
+            return Some(false);
+        }
+        return None;
+    }
+    None
+}
+
+fn parse_agy_line(
+    line: &[u8],
+    path: &Path,
+    provider_session_id: Option<&str>,
+) -> Result<Option<ParsedMessage>> {
+    if !line
+        .windows(b"PLANNER_RESPONSE".len())
+        .any(|bytes| bytes == b"PLANNER_RESPONSE")
+    {
+        return Ok(None);
+    }
+    let value: Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    let Some(root) = value.as_object() else {
+        return Ok(None);
+    };
+    if root.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE")
+        || root.get("status").and_then(Value::as_str) != Some("DONE")
+    {
+        return Ok(None);
+    }
+    let Some(step_index) = json_i64(root.get("step_index")) else {
+        return Ok(None);
+    };
+    let Some(timestamp) = json_text(root, "created_at")
+        .and_then(|value| OffsetDateTime::parse(&value, &Rfc3339).ok())
+    else {
+        return Ok(None);
+    };
+    let input = json_i64(root.get("input_tokens"));
+    let output = json_i64(root.get("output_tokens"));
+    let cache_read = json_i64(root.get("cache_read_tokens"));
+    if input.is_none() && output.is_none() && cache_read.is_none() {
+        return Ok(None);
+    }
+    let tokens = TokenBuckets {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+        reasoning: 0,
+        cache_write_5m: 0,
+        cache_write_1h: 0,
+        cache_read: cache_read.unwrap_or(0),
+    };
+    tokens.validate()?;
+    let Some(conversation_id) = provider_session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| agy_conversation_id_from_path(path))
+    else {
+        return Ok(None);
+    };
+    let model = json_text(root, "model").unwrap_or_default();
+    Ok(Some(ParsedMessage {
+        message_id: format!("agy:{conversation_id}:{step_index}"),
+        request_id: None,
+        is_sidechain: false,
+        has_speed: false,
+        timestamp,
+        source_ref: conversation_id,
+        cwd: String::new(),
         model,
         tokens,
     }))
@@ -3375,6 +3615,16 @@ fn earliest_message_at_or_after(
                 CodexEvent::Cumulative { timestamp, .. } => Some(timestamp),
                 CodexEvent::Settings { .. } => None,
             }),
+            "agy" => parse_agy_line(
+                &line,
+                &artifact.path,
+                artifact
+                    .provider_session_ids
+                    .iter()
+                    .next()
+                    .map(String::as_str),
+            )?
+            .map(|line| line.timestamp),
             _ => None,
         };
         if timestamp.is_some_and(|timestamp| timestamp >= open_from) {
@@ -6364,6 +6614,7 @@ mod tests {
                 claude: Some("claude-sonnet-5".to_owned()),
                 codex: Some("gpt-5.1-codex".to_owned()),
                 codex_fork: Some("gpt-5.1-codex".to_owned()),
+                agy: None,
             },
         )
         .unwrap();
@@ -7276,5 +7527,164 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(offsets, vec![codex_path.display().to_string()]);
+    }
+
+    #[test]
+    fn agy_transcript_and_subagent_attribute_strictly_to_agy_and_dedupe_rescans() {
+        let dir = TestDir::new("agy-ledger");
+        let db_path = dir.0.join("usage.db");
+        let identities = UsageIdentityStore::new(&db_path).unwrap();
+        let observed = at("2026-12-06T19:00:00Z");
+        identities
+            .record_observation(
+                Provider::Agy,
+                Some(&identity(
+                    Provider::Agy,
+                    "62400aa5-ee14-4219-94b4-4e6b32317133",
+                    "default",
+                )),
+                observed,
+                None,
+                None,
+            )
+            .unwrap();
+        identities
+            .record_observation(
+                Provider::Claude,
+                Some(&identity(Provider::Claude, "claude-acct", "max")),
+                observed,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let root_path = dir.0.join("root/transcript.jsonl");
+        let sub_path = dir.0.join("sub/transcript.jsonl");
+        fs::create_dir_all(root_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(sub_path.parent().unwrap()).unwrap();
+        fs::write(
+            &root_path,
+            concat!(
+                "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:18:12Z\",\"content\":\"<USER_REQUEST>\\nBegin\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"RUNNING\",\"created_at\":\"2026-12-06T19:18:12Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":999,\"output_tokens\":10}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:18:13Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":14680,\"cache_read_tokens\":0,\"output_tokens\":993}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:18:15Z\",\"content\":\"tool output\"}\n",
+                "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:20:07Z\",\"model\":\"claude-sonnet-5-5-medium\",\"input_tokens\":2242,\"cache_read_tokens\":92668,\"output_tokens\":263,\"content\":\"Done\"}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &sub_path,
+            concat!(
+                "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:19:00Z\",\"content\":\"subagent prompt\"}\n",
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-06T19:19:10Z\",\"model\":\"claude-opus-5-5-high\",\"input_tokens\":500,\"cache_read_tokens\":1000,\"output_tokens\":100}\n"
+            ),
+        )
+        .unwrap();
+
+        let sessions = SeatSessionStore::new(&db_path);
+        sessions
+            .append("agy-seat-1", "agy", "conv-root-1", root_path.to_str())
+            .unwrap();
+        sessions
+            .append("agy-seat-1", "agy", "conv-sub-1", sub_path.to_str())
+            .unwrap();
+
+        let seats = [UsageSeatMetadata {
+            seat_id: "agy-seat-1".to_owned(),
+            friendly_name: Some("ruapehu".to_owned()),
+            provider: "agy".to_owned(),
+            model: Some("gemini-4-neon-high".to_owned()),
+            effort: Some("high".to_owned()),
+            working_dir: "/repo".to_owned(),
+            parent_seat_id: None,
+            root_seat_id: Some("agy-seat-1".to_owned()),
+            project_key: "/repo".to_owned(),
+        }];
+
+        let store = UsageLedgerStore::new(&db_path).unwrap();
+        let first = store.scan(&seats).unwrap();
+        assert_eq!(first.messages_inserted, 3);
+
+        // Forced rescan from offset 0 must deduplicate cleanly with zero double-counting.
+        Connection::open(&db_path)
+            .unwrap()
+            .execute("DELETE FROM scan_offsets", [])
+            .unwrap();
+        let rescan = store.scan(&seats).unwrap();
+        assert_eq!(rescan.messages_inserted, 0);
+        assert_eq!(rescan.messages_ignored, 3);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let rows = conn
+            .prepare(
+                "SELECT message_id, account_key, model, is_sidechain, input_tokens, output_tokens, cache_read_tokens, cache_write_5m, cache_write_1h
+                 FROM message_ledger ORDER BY message_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "agy:conv-root-1:1".to_owned(),
+                    "agy:62400aa5-ee14-4219-94b4-4e6b32317133".to_owned(),
+                    "gemini-4-neon-high".to_owned(),
+                    false,
+                    14680,
+                    993,
+                    0,
+                    0,
+                    0,
+                ),
+                (
+                    "agy:conv-root-1:3".to_owned(),
+                    "agy:62400aa5-ee14-4219-94b4-4e6b32317133".to_owned(),
+                    "claude-sonnet-5-5-medium".to_owned(),
+                    false,
+                    2242,
+                    263,
+                    92668,
+                    0,
+                    0,
+                ),
+                (
+                    "agy:conv-sub-1:1".to_owned(),
+                    "agy:62400aa5-ee14-4219-94b4-4e6b32317133".to_owned(),
+                    "claude-opus-5-5-high".to_owned(),
+                    true,
+                    500,
+                    100,
+                    1000,
+                    0,
+                    0,
+                ),
+            ]
+        );
+
+        // Zero leakage into Claude accounts even when model names start with "claude-".
+        let claude_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM message_ledger WHERE account_key LIKE 'claude:%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(claude_count, 0);
     }
 }

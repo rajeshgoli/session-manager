@@ -15,12 +15,16 @@ use crate::work_attribution::nanos;
 
 /// Burn window kinds in dash order, per provider, with the dash window each
 /// is. A scoped kind (a model's own week, such as Fable) keeps its scope.
-const KINDS: [(&str, &str, Window); 5] = [
+const KINDS: [(&str, &str, Window); 9] = [
     ("claude", "session_5h", Window::FiveHour),
     ("claude", "weekly_all", Window::Week),
     ("claude", "weekly_scoped", Window::Week),
     ("codex", "codex_300", Window::FiveHour),
     ("codex", "codex_10080", Window::Week),
+    ("agy", "agy_gemini_5h", Window::FiveHour),
+    ("agy", "agy_gemini_weekly", Window::Week),
+    ("agy", "agy_3p_5h", Window::FiveHour),
+    ("agy", "agy_3p_weekly", Window::Week),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -77,7 +81,7 @@ pub fn meters(
           ORDER BY observed_at DESC, id DESC LIMIT 1",
     )?;
     let now = now.unix_timestamp_nanos();
-    for provider in ["claude", "codex"] {
+    for provider in ["claude", "codex", "agy"] {
         let provider_accounts = accounts
             .query_map([provider], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
@@ -112,6 +116,10 @@ pub fn meters(
                         continue;
                     };
                     if resets_at <= now {
+                        continue;
+                    }
+                    // Suppress untouched 0% third-party Agy buckets until 3P models are used.
+                    if provider == "agy" && scope.as_deref() == Some("3P") && percent <= 0.0 {
                         continue;
                     }
                     meters.push(UsageMeter {
@@ -289,5 +297,93 @@ mod tests {
         assert!(
             matches!(report.meters[0].pace, Some(Pace::OnPace { percent }) if (percent - 39.2).abs() < 0.5)
         );
+    }
+
+    #[test]
+    fn reports_agy_gemini_windows_and_suppresses_untouched_3p_buckets() {
+        let db =
+            std::env::temp_dir().join(format!("sm-usage-meters-agy-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let store = UsageBurnStore::new(&db).unwrap();
+        let identities = UsageIdentityStore::new(&db).unwrap();
+        let observed = datetime!(2026-12-06 19:20 UTC);
+        let agy = AccountIdentity {
+            provider: Provider::Agy,
+            external_id: "62400aa5-ee14-4219-94b4-4e6b32317133".to_owned(),
+            label: None,
+            plan_tier: None,
+            extra_usage_enabled: None,
+        };
+        identities.ensure_account(&agy, observed).unwrap();
+        let key = agy.account_key();
+
+        store
+            .record_for_account(
+                &key,
+                &[
+                    window(
+                        "agy_gemini_weekly",
+                        None,
+                        10_080,
+                        12.5,
+                        datetime!(2026-12-13 19:18 UTC),
+                    ),
+                    window(
+                        "agy_gemini_5h",
+                        None,
+                        300,
+                        65.0,
+                        datetime!(2026-12-07 00:18 UTC),
+                    ),
+                    window(
+                        "agy_3p_weekly",
+                        Some("3P"),
+                        10_080,
+                        0.0,
+                        datetime!(2026-12-13 19:18 UTC),
+                    ),
+                ],
+                "agy_usage",
+                observed,
+            )
+            .unwrap();
+
+        let report = meters(&db, &BTreeMap::new(), datetime!(2026-12-06 19:21 UTC)).unwrap();
+        let rows: Vec<_> = report
+            .meters
+            .iter()
+            .map(|m| (m.provider, m.window, m.scope.as_deref(), m.percent))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("agy", Window::FiveHour, None, 65.0),
+                ("agy", Window::Week, None, 12.5),
+            ]
+        );
+
+        // Once 3P quota is actually used, scoped 3P buckets appear.
+        store
+            .record_for_account(
+                &key,
+                &[window(
+                    "agy_3p_weekly",
+                    Some("3P"),
+                    10_080,
+                    8.0,
+                    datetime!(2026-12-13 19:18 UTC),
+                )],
+                "agy_usage",
+                datetime!(2026-12-06 19:25 UTC),
+            )
+            .unwrap();
+        let updated = meters(&db, &BTreeMap::new(), datetime!(2026-12-06 19:26 UTC)).unwrap();
+        assert!(updated.meters.iter().any(|m| {
+            m.provider == "agy"
+                && m.window == Window::Week
+                && m.scope.as_deref() == Some("3P")
+                && (m.percent - 8.0).abs() < 1e-9
+        }));
+        let _ = std::fs::remove_file(&db);
     }
 }

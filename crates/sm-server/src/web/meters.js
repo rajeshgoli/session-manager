@@ -28,21 +28,27 @@ function day(iso, now) {
   return date.toLocaleDateString([], { day: 'numeric', month: 'short' });
 }
 
-/** A five-hour window shows only when it runs out before reset or is at 60% or more. */
-const shown = (m) => m.window !== 'five_hour' || m.pace?.kind === 'runs_out' || m.percent >= 60;
+/** A five-hour window shows only when it runs out before reset or is at 60% or more; untouched 0% Agy 3P buckets stay hidden. */
+const shown = (m) => !(m.provider === 'agy' && m.scope === '3P' && !(m.percent > 0))
+  && (m.window !== 'five_hour' || m.pace?.kind === 'runs_out' || m.percent >= 60);
 
 /**
  * Each provider's compact row: `windows` ({ key, short, percent, text, band, title }) and
  * `notes` ({ text, tone }). Claude always shows a week window; a provider with no
- * current week window shows "wk –".
+ * current week window shows "wk –". Agy appears below Claude and Codex whenever
+ * an `agy` meter reading is present.
  */
 export function usageRows(usage, now = Date.now()) {
   if (!usage) return [];
-  return ['claude', 'codex'].map((provider) => {
+  const providers = ['claude', 'codex'];
+  if ((usage.meters || []).some((m) => m.provider === 'agy')) {
+    providers.push('agy');
+  }
+  return providers.map((provider) => {
     const mine = (usage.meters || []).filter((m) => m.provider === provider);
     // Several accounts with current windows each name theirs.
     const several = new Set(mine.map((m) => m.account_key)).size > 1;
-    const order = (m) => (m.window === 'five_hour' ? 0 : m.scope ? 2 : 1);
+    const order = (m) => (m.scope ? 2 : 0) + (m.window === 'five_hour' ? 0 : 1);
     const meters = [...mine].sort((a, b) => order(a) - order(b));
     const named = (m) => {
       const [long, short] = WINDOW[m.window] || [m.window, m.window];
@@ -77,7 +83,8 @@ export function usageRows(usage, now = Date.now()) {
         const lead = all.length > 1 || m.scope || several ? `${named(m).long}: on pace` : 'On pace';
         return { text: `${lead} for ${p}% · about ${100 - p}% unused at reset ${day(m.resets_at, now)}`, tone: 'cyan' };
       });
-    return { provider, label: provider === 'claude' ? 'Claude' : 'Codex', windows, notes };
+    const label = provider === 'claude' ? 'Claude' : provider === 'codex' ? 'Codex' : 'Agy';
+    return { provider, label, windows, notes };
   });
 }
 

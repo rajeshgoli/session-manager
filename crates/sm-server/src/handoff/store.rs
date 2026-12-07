@@ -69,15 +69,15 @@ fn raw_handoff_context(
     })
 }
 
-/// The work a handoff would kill, as sm sees it (sm#2650). Claude subagents
-/// come from the start hook and the `Stop` hook's `background_tasks`; sm
-/// tracks no other provider's subagents. Commands come from the agent memory
+/// The work a handoff would kill, as sm sees it (sm#2650). Claude and Agy
+/// subagents come from their start/stop hooks (and Claude's `background_tasks`);
+/// sm tracks no other provider's subagents. Commands come from the agent memory
 /// guard's process snapshot, less shell jobs the queue adopted, which survive.
 fn running_work(state: &Value, session_id: &str) -> RunningWork {
     let Some(session) = raw_session_object(state, session_id) else {
         return RunningWork::unknown();
     };
-    let subagents = (raw_session_provider(session) == "claude").then(|| {
+    let subagents = matches!(raw_session_provider(session).as_str(), "claude" | "agy").then(|| {
         session
             .get("subagents")
             .and_then(Value::as_array)
@@ -1549,6 +1549,37 @@ mod tests {
                 "successor": null, "predecessor": null,
                 "ask_on_codex_review": true, "ask_on_doc_review": true
             })
+        );
+    }
+
+    #[test]
+    fn running_work_reports_active_agy_subagents() {
+        let state = json!({
+            "sessions": [{
+                "id": "agy001",
+                "provider": "agy",
+                "status": "running",
+                "subagents": [
+                    {
+                        "agent_id": "sub-1",
+                        "agent_type": "agy-subagent",
+                        "description": "research",
+                        "status": "running",
+                        "started_at": "2026-12-06T19:00:00Z"
+                    },
+                    {
+                        "agent_id": "sub-2",
+                        "agent_type": "agy-subagent",
+                        "status": "completed",
+                        "completed_at": "2026-12-06T19:01:00Z"
+                    }
+                ]
+            }]
+        });
+        let work = running_work(&state, "agy001");
+        assert_eq!(
+            work.subagents,
+            Some(vec!["agy-subagent (research)".to_owned()])
         );
     }
 }

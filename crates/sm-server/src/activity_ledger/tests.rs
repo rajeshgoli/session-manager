@@ -676,3 +676,154 @@ fn a_subagent_binding_reads_the_main_transcript_once() {
     assert_eq!(artifacts[0].path, main);
     assert_eq!(fixture.scan().turns, 1);
 }
+
+#[test]
+fn agy_transcript_records_turns_tool_spans_and_recent_tool_calls() {
+    let mut fixture = Fixture::new("agy");
+    let path = fixture.bind("agy-seat", "agy", "conv-1", "agy.jsonl");
+    append(
+        &path,
+        &[
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": ts(0),
+                "content": "<USER_REQUEST>\nFix bug\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": ts(1_000),
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/repo/a.rs"}},
+                    {"name": "run_command", "args": {"CommandLine": "git status"}}
+                ]
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": ts(3_000),
+                "content": "file contents"
+            }),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": ts(5_000),
+                "content": "git status ok"
+            }),
+            json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": ts(6_000),
+                "tool_calls": [
+                    {"name": "edit_file", "args": {}},
+                    {"name": "write_file", "args": {}},
+                    {"name": "search_web", "args": {}},
+                    {"name": "invoke_subagent", "args": {}},
+                    {"name": "run_workflow", "args": {}},
+                    {"name": "custom_tool", "args": {}}
+                ]
+            }),
+            json!({
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": ts(10_000),
+                "content": "All done."
+            }),
+            // Second turn interrupted by a third user input before a closing PLANNER_RESPONSE.
+            json!({
+                "step_index": 6,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": ts(20_000),
+                "content": "<USER_REQUEST>\nNext\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 7,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": ts(22_000),
+                "tool_calls": [{"name": "read_file", "args": {}}]
+            }),
+            json!({
+                "step_index": 8,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": ts(25_000),
+                "content": "<USER_REQUEST>\nFollowup\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 9,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": ts(30_000),
+                "content": "Finished."
+            }),
+        ],
+    );
+
+    let summary = fixture.scan();
+    assert_eq!(summary.turns, 3);
+    assert_eq!(summary.spans, 9);
+    assert_eq!(
+        fixture.turns(),
+        vec![
+            ("agy-seat".to_owned(), 0, 10_000, Some(0)),
+            ("agy-seat".to_owned(), 20_000, 22_000, Some(20_000)),
+            ("agy-seat".to_owned(), 25_000, 30_000, Some(25_000)),
+        ]
+    );
+
+    let spans = fixture.spans();
+    assert_eq!(spans.len(), 9);
+    assert_eq!(
+        spans[0],
+        (
+            "agy:1:0000".to_owned(),
+            1_000,
+            3_000,
+            "read".to_owned(),
+            Some("read_file".to_owned())
+        )
+    );
+    assert_eq!(
+        spans[1],
+        (
+            "agy:1:0001".to_owned(),
+            1_000,
+            5_000,
+            "shell".to_owned(),
+            Some("run_command".to_owned())
+        )
+    );
+    assert_eq!(spans[2].3, "edit");
+    assert_eq!(spans[3].3, "edit");
+    assert_eq!(spans[4].3, "web");
+    assert_eq!(spans[5].3, "subagent");
+    assert_eq!(spans[6].3, "subagent");
+    assert_eq!(spans[7].3, "other");
+    assert_eq!(spans[8].3, "read");
+
+    // Verify sm tail reads recent spans via list_recent_tool_calls_from_path.
+    let recent =
+        list_recent_tool_calls_from_path(&fixture.root.join("activity.db"), "agy-seat", 3).unwrap();
+    assert_eq!(recent.len(), 3);
+    assert_eq!(recent[0].tool_name, "read_file");
+    assert_eq!(recent[0].hook_type, "ActivitySpan");
+}

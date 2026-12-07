@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
@@ -15,11 +16,22 @@ use crate::{
 };
 
 const USAGE_DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_USAGE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_WINDOW_MINUTES: i64 = 300;
 const WEEKLY_WINDOW_MINUTES: i64 = 10_080;
 const DB_TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
     "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
 );
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgyUsageBucket {
+    pub id: String,
+    pub window_kind: String,
+    pub window_scope: Option<String>,
+    pub duration_minutes: i64,
+    pub used_percent: f64,
+    pub reset_at: Option<OffsetDateTime>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BurnWindowSample {
@@ -312,6 +324,124 @@ impl UsageBurnStore {
         transaction.commit()?;
         Ok(inserted)
     }
+
+    pub fn record_agy_usage_json(
+        &self,
+        value: &Value,
+        observed_at: OffsetDateTime,
+    ) -> Result<usize> {
+        let buckets = parse_agy_usage_json(value)?;
+        let windows = buckets
+            .into_iter()
+            .filter_map(|bucket| {
+                let resets_at = bucket.reset_at?;
+                Some(BurnWindowSample {
+                    window_kind: bucket.window_kind,
+                    window_scope: bucket.window_scope,
+                    duration_minutes: bucket.duration_minutes,
+                    percent: bucket.used_percent,
+                    resets_at,
+                    severity: None,
+                    is_active: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        if windows.is_empty() {
+            return Ok(0);
+        }
+        self.record_for_provider(Provider::Agy, &windows, "agy_usage", observed_at)
+    }
+
+    pub fn poll_agy_usage(&self, command: &str, observed_at: OffsetDateTime) -> Result<usize> {
+        let executable = crate::runtime::resolve_agy_launch_command(command, Path::new("."))
+            .with_context(|| format!("failed to resolve agy command {command:?}"))?;
+        let mut process = Command::new(&executable);
+        process.args(["usage", "--json"]);
+        let output = crate::child_output::output_with_timeout(process, AGY_USAGE_POLL_TIMEOUT)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to execute {} usage --json: {error}",
+                    executable.display()
+                )
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "{} usage --json exited with {}: {}",
+                executable.display(),
+                output.status,
+                stderr.trim()
+            );
+        }
+        let value: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+            format!(
+                "failed to parse JSON from {} usage --json",
+                executable.display()
+            )
+        })?;
+        self.record_agy_usage_json(&value, observed_at)
+    }
+}
+
+pub fn parse_agy_usage_json(value: &Value) -> Result<Vec<AgyUsageBucket>> {
+    if value.get("status").and_then(Value::as_str) != Some("SUCCESS") {
+        bail!("agy usage response status was not SUCCESS");
+    }
+    let command = value
+        .get("command")
+        .and_then(Value::as_object)
+        .context("agy usage response missing command object")?;
+    if command.get("name").and_then(Value::as_str) != Some("usage") {
+        bail!("agy usage response command.name was not usage");
+    }
+    let groups = command
+        .get("data")
+        .and_then(Value::as_object)
+        .and_then(|data| data.get("groups"))
+        .and_then(Value::as_array)
+        .context("agy usage response missing command.data.groups array")?;
+    let mut buckets = Vec::new();
+    for group in groups {
+        let Some(group_buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for bucket in group_buckets {
+            let Some(bucket) = bucket.as_object() else {
+                continue;
+            };
+            let Some(id) = json_string(bucket, "id") else {
+                continue;
+            };
+            let Some((window_kind, window_scope, duration_minutes)) = (match id.as_str() {
+                "gemini-weekly" => Some(("agy_gemini_weekly", None, WEEKLY_WINDOW_MINUTES)),
+                "gemini-5h" => Some(("agy_gemini_5h", None, SESSION_WINDOW_MINUTES)),
+                "3p-weekly" => Some(("agy_3p_weekly", Some("3P"), WEEKLY_WINDOW_MINUTES)),
+                "3p-5h" => Some(("agy_3p_5h", Some("3P"), SESSION_WINDOW_MINUTES)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let Some(remaining_fraction) =
+                json_f64(bucket.get("remaining_fraction")).filter(|value| value.is_finite())
+            else {
+                continue;
+            };
+            let used_percent = ((1.0 - remaining_fraction).clamp(0.0, 1.0)) * 100.0;
+            let reset_at = json_string(bucket, "reset_time")
+                .as_deref()
+                .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok())
+                .filter(|timestamp| timestamp.unix_timestamp() > 0);
+            buckets.push(AgyUsageBucket {
+                id,
+                window_kind: window_kind.to_owned(),
+                window_scope: window_scope.map(str::to_owned),
+                duration_minutes,
+                used_percent,
+                reset_at,
+            });
+        }
+    }
+    Ok(buckets)
 }
 
 fn latest_window(
@@ -1488,5 +1618,128 @@ mod tests {
         assert_eq!(latest.0, "premium");
         assert_eq!(latest.1, 20.0);
         assert_eq!(latest.2, "2026-08-10T17:00:00.000000000Z");
+    }
+
+    #[test]
+    fn parses_agy_usage_json_and_maps_epoch_sentinel_to_none() {
+        let envelope = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9673093557357788,
+                                    "reset_time": "2026-12-13T19:18:12Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.885122537612915,
+                                    "reset_time": "2026-12-07T00:18:12Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+
+        let buckets = parse_agy_usage_json(&envelope).unwrap();
+        assert_eq!(buckets.len(), 4);
+
+        assert_eq!(buckets[0].id, "gemini-weekly");
+        assert_eq!(buckets[0].window_kind, "agy_gemini_weekly");
+        assert_eq!(buckets[0].window_scope, None);
+        assert_eq!(buckets[0].duration_minutes, 10_080);
+        assert!((buckets[0].used_percent - 3.269064426422119).abs() < 1e-6);
+        assert_eq!(buckets[0].reset_at, Some(at("2026-12-13T19:18:12Z")));
+
+        assert_eq!(buckets[1].id, "gemini-5h");
+        assert_eq!(buckets[1].window_kind, "agy_gemini_5h");
+        assert_eq!(buckets[1].window_scope, None);
+        assert_eq!(buckets[1].duration_minutes, 300);
+        assert!((buckets[1].used_percent - 11.487746238708496).abs() < 1e-6);
+        assert_eq!(buckets[1].reset_at, Some(at("2026-12-07T00:18:12Z")));
+
+        assert_eq!(buckets[2].id, "3p-weekly");
+        assert_eq!(buckets[2].window_kind, "agy_3p_weekly");
+        assert_eq!(buckets[2].window_scope.as_deref(), Some("3P"));
+        assert_eq!(buckets[2].used_percent, 0.0);
+        assert_eq!(buckets[2].reset_at, None);
+
+        assert_eq!(buckets[3].id, "3p-5h");
+        assert_eq!(buckets[3].window_kind, "agy_3p_5h");
+        assert_eq!(buckets[3].window_scope.as_deref(), Some("3P"));
+        assert_eq!(buckets[3].used_percent, 0.0);
+        assert_eq!(buckets[3].reset_at, None);
+
+        let db_path = temp_db("agy-usage");
+        seed_account(
+            &db_path,
+            Provider::Agy,
+            "62400aa5-ee14-4219-94b4-4e6b32317133",
+            "2026-12-06T19:00:00Z",
+        );
+        let store = UsageBurnStore::new(&db_path).unwrap();
+        let inserted = store
+            .record_agy_usage_json(&envelope, at("2026-12-06T19:20:00Z"))
+            .unwrap();
+        // Only the two Gemini buckets with real future resets are stored; epoch-sentinel 3P buckets are skipped.
+        assert_eq!(inserted, 2);
+
+        let connection = Connection::open(&db_path).unwrap();
+        let rows = connection
+            .prepare("SELECT account_key, window_kind, window_scope, percent, resets_at, source FROM burn_samples ORDER BY window_kind")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "agy:62400aa5-ee14-4219-94b4-4e6b32317133");
+        assert_eq!(rows[0].1, "agy_gemini_5h");
+        assert_eq!(rows[0].2, None);
+        assert_eq!(rows[0].5, "agy_usage");
+        assert_eq!(rows[1].1, "agy_gemini_weekly");
+        assert_eq!(rows[1].4, "2026-12-13T19:18:12.000000000Z");
+
+        // Error envelope is rejected.
+        assert!(parse_agy_usage_json(&json!({"status": "ERROR"})).is_err());
     }
 }

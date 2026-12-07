@@ -1164,11 +1164,20 @@ fn initialize_generation(
             .context("failed to snapshot sessions for usage ledger reconciliation")?;
 
         let poller = if state.config().usage.enabled {
-            Some(Arc::new(IdentityPoller::new(
-                expand_home(&state.config().usage.db_path),
-                expand_home("~/.claude.json"),
-                expand_home("~/.codex/auth.json"),
-            )?))
+            let agy_cfg = &state.config().agy;
+            Some(Arc::new(
+                IdentityPoller::new(
+                    expand_home(&state.config().usage.db_path),
+                    expand_home("~/.claude.json"),
+                    expand_home("~/.codex/auth.json"),
+                )?
+                .with_agy(sm_server::usage_identity::AgyPollConfig {
+                    app_data_dir: expand_home(&agy_cfg.app_data_dir),
+                    command: agy_cfg.command.clone(),
+                    poll_interval: Duration::from_secs(agy_cfg.usage_poll_interval_seconds.max(1)),
+                    active_check: state.agy_active_check(),
+                }),
+            ))
         } else {
             None
         };

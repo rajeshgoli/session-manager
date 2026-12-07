@@ -15,6 +15,18 @@ def normalize(text):
     return ' '.join(part for part in whitespace.split(text) if part)
 
 
+def strip_agy_user_request(text):
+    open_tag = '<USER_REQUEST>'
+    close_tag = '</USER_REQUEST>'
+    start = text.find(open_tag)
+    if start != -1:
+        after_open = text[start + len(open_tag):]
+        end = after_open.find(close_tag)
+        if end != -1:
+            return after_open[:end].strip()
+    return text.strip()
+
+
 def field(value, key):
     return value.get(key) if isinstance(value, dict) else None
 
@@ -84,13 +96,15 @@ def extract(request):
             kind = field(event, 'type')
             payload = field(event, 'payload')
             queue = kind == 'queue-operation' and field(event, 'operation') == 'enqueue'
+            agy_user = kind == 'USER_INPUT' and field(event, 'source') == 'USER_EXPLICIT'
             user = (kind == 'user'
+                    or agy_user
                     or (kind == 'response_item' and field(payload, 'type') == 'message'
                         and field(payload, 'role') == 'user')
                     or (kind == 'event_msg' and field(payload, 'type') == 'user_message'))
             if not queue and not user:
                 continue
-            if queue:
+            if queue or agy_user:
                 content = field(event, 'content')
             elif kind == 'user':
                 content = field(field(event, 'message'), 'content')
@@ -99,7 +113,7 @@ def extract(request):
             else:
                 content = field(payload, 'content')
             if isinstance(content, str):
-                text = content
+                text = strip_agy_user_request(content) if agy_user else content
             elif isinstance(content, list):
                 text = '\n'.join(field(p, 'text') for p in content
                                  if field(p, 'type') in ('text', 'input_text')
@@ -111,6 +125,8 @@ def extract(request):
             if not normalized or trimmed.startswith(prefixes) or normalized in excluded:
                 continue
             at = field(event, 'timestamp')
+            if not isinstance(at, str):
+                at = field(event, 'created_at')
             at = at if isinstance(at, str) else ''
             if queue:
                 enqueued[normalized].append((at, sequence, text))

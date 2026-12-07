@@ -765,7 +765,7 @@ async fn wait_for_successor_readiness(state: &Arc<AppState>, successor: &Session
 }
 
 fn supports_handoff_launch_prompt(node: &str, provider: &str) -> bool {
-    node == "primary" && matches!(provider, "claude" | "codex-fork")
+    node == "primary" && matches!(provider, "claude" | "codex-fork" | "agy")
 }
 
 /// Atomic prompt transport, after every obligation store has transferred.
@@ -1324,7 +1324,7 @@ mod tests {
 
     #[test]
     fn handoff_launch_prompt_is_limited_to_local_prompt_providers() {
-        for provider in ["claude", "codex-fork"] {
+        for provider in ["claude", "codex-fork", "agy"] {
             assert!(supports_handoff_launch_prompt("primary", provider));
             assert!(!supports_handoff_launch_prompt("remote", provider));
         }

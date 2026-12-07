@@ -124,7 +124,7 @@ impl Default for HandoffDefaults {
             ]),
             window_tokens: BTreeMap::from([
                 ("claude".to_owned(), 1_000_000),
-                ("agy".to_owned(), 1_000_000),
+                ("agy".to_owned(), 1_048_576),
                 ("opencode".to_owned(), 200_000),
                 ("codex-fork".to_owned(), 258_400),
             ]),
@@ -1318,5 +1318,25 @@ mod tests {
         assert_eq!(view["threshold_percent"], json!(35));
         assert_eq!(view["source"], "default");
         assert_eq!(view["state"], Value::Null);
+    }
+
+    #[test]
+    fn agy_defaults_match_measured_1m_window_and_thresholds() {
+        let defaults = HandoffDefaults::default();
+        assert!(defaults.provider_enabled("agy"));
+        assert_eq!(defaults.window_tokens.get("agy"), Some(&1_048_576));
+        assert_eq!(
+            defaults.thresholds("agy"),
+            ProviderThresholds {
+                threshold_percent: 35.0,
+                reminder_percent: 50.0,
+                review_floor_percent: 20.0,
+            }
+        );
+        let policy = effective_policy(&defaults, "agy", None, true);
+        assert!(policy.enabled);
+        assert_eq!(policy.threshold_percent, 35.0);
+        assert_eq!(policy.reminder_percent, 50.0);
+        assert_eq!(display(&policy, None, None), "hands off at 35%");
     }
 }

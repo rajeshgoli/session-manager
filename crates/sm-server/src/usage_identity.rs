@@ -1,8 +1,8 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -27,6 +27,7 @@ const DB_TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] = ti
 pub enum Provider {
     Claude,
     Codex,
+    Agy,
     Local,
 }
 
@@ -35,6 +36,7 @@ impl Provider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
             Self::Local => "local",
         }
     }
@@ -774,6 +776,37 @@ pub fn read_codex_identity(path: &Path) -> Result<Option<AccountIdentity>> {
     }))
 }
 
+pub fn read_agy_identity(app_data_dir: &Path) -> Result<Option<AccountIdentity>> {
+    let id_path = app_data_dir.join("installation_id");
+    let external_id = match fs::read_to_string(&id_path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                "default".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if app_data_dir.is_dir() {
+                "default".to_owned()
+            } else {
+                return Ok(None);
+            }
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", id_path.display()))
+        }
+    };
+    Ok(Some(AccountIdentity {
+        provider: Provider::Agy,
+        external_id,
+        label: None,
+        plan_tier: None,
+        extra_usage_enabled: None,
+    }))
+}
+
 fn decode_jwt_claims(token: &str) -> Option<Value> {
     let payload = token.split('.').nth(1)?;
     let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
@@ -794,13 +827,32 @@ fn required_json_string(value: &Value, key: &str, path: &Path) -> Result<String>
         .with_context(|| format!("{} is missing non-empty {key}", path.display()))
 }
 
+pub struct AgyPollConfig {
+    pub app_data_dir: PathBuf,
+    pub command: String,
+    pub poll_interval: Duration,
+    pub active_check: Arc<dyn Fn(OffsetDateTime) -> bool + Send + Sync>,
+}
+
+impl fmt::Debug for AgyPollConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgyPollConfig")
+            .field("app_data_dir", &self.app_data_dir)
+            .field("command", &self.command)
+            .field("poll_interval", &self.poll_interval)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub struct IdentityPoller {
     store: UsageIdentityStore,
     burn_store: UsageBurnStore,
     claude_identity_path: PathBuf,
     codex_identity_path: PathBuf,
+    agy_config: Option<AgyPollConfig>,
     last_successful_poll: Mutex<BTreeMap<Provider, OffsetDateTime>>,
+    last_agy_usage_poll: Mutex<Option<OffsetDateTime>>,
 }
 
 impl IdentityPoller {
@@ -815,17 +867,24 @@ impl IdentityPoller {
             burn_store: UsageBurnStore::new(&db_path)?,
             claude_identity_path: claude_identity_path.into(),
             codex_identity_path: codex_identity_path.into(),
+            agy_config: None,
             last_successful_poll: Mutex::new(BTreeMap::new()),
+            last_agy_usage_poll: Mutex::new(None),
         })
+    }
+
+    pub fn with_agy(mut self, config: AgyPollConfig) -> Self {
+        self.agy_config = Some(config);
+        self
     }
 
     pub fn store(&self) -> &UsageIdentityStore {
         &self.store
     }
 
-    /// Poll both identity files at one shared observation instant. Provider
+    /// Poll identity files at one shared observation instant. Provider
     /// failures are returned independently so one malformed file cannot prevent
-    /// the other provider's timeline from advancing.
+    /// the other providers' timelines from advancing.
     pub fn poll_once(&self, observed_at: OffsetDateTime) -> Vec<(Provider, anyhow::Error)> {
         let mut errors = Vec::new();
         let claude_polled = self.poll_provider(
@@ -846,6 +905,44 @@ impl IdentityPoller {
                 .record_claude_json_file(&self.claude_identity_path)
             {
                 errors.push((Provider::Claude, error));
+            }
+        }
+        if let Some(agy) = self.agy_config.as_ref() {
+            let agy_identity = read_agy_identity(&agy.app_data_dir);
+            let has_identity = agy_identity.as_ref().is_ok_and(Option::is_some);
+            self.poll_provider(Provider::Agy, observed_at, agy_identity, &mut errors);
+            let should_poll_usage = {
+                let mut last = self
+                    .last_agy_usage_poll
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let interval = time::Duration::seconds(agy.poll_interval.as_secs() as i64);
+                let due = last.is_none_or(|previous| observed_at - previous >= interval);
+                if due && (agy.active_check)(observed_at) {
+                    *last = Some(observed_at);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_poll_usage {
+                if !has_identity {
+                    self.poll_provider(
+                        Provider::Agy,
+                        observed_at,
+                        Ok(Some(AccountIdentity {
+                            provider: Provider::Agy,
+                            external_id: "default".to_owned(),
+                            label: None,
+                            plan_tier: None,
+                            extra_usage_enabled: None,
+                        })),
+                        &mut errors,
+                    );
+                }
+                if let Err(error) = self.burn_store.poll_agy_usage(&agy.command, observed_at) {
+                    errors.push((Provider::Agy, error));
+                }
             }
         }
         errors
@@ -1388,5 +1485,105 @@ mod tests {
                 .account_key,
             "codex:codex-b"
         );
+    }
+
+    #[test]
+    fn reads_agy_installation_id_with_default_fallback() {
+        let dir = TestDir::new("agy-id");
+        let missing = dir.0.join("missing");
+        assert!(read_agy_identity(&missing).unwrap().is_none());
+
+        let app_dir = dir.0.join("antigravity-cli");
+        fs::create_dir_all(&app_dir).unwrap();
+        let fallback = read_agy_identity(&app_dir).unwrap().unwrap();
+        assert_eq!(fallback.account_key(), "agy:default");
+
+        fs::write(
+            app_dir.join("installation_id"),
+            "  62400aa5-ee14-4219-94b4-4e6b32317133 \n",
+        )
+        .unwrap();
+        let uuid = read_agy_identity(&app_dir).unwrap().unwrap();
+        assert_eq!(
+            uuid.account_key(),
+            "agy:62400aa5-ee14-4219-94b4-4e6b32317133"
+        );
+
+        fs::write(app_dir.join("installation_id"), "   \n").unwrap();
+        let empty_fallback = read_agy_identity(&app_dir).unwrap().unwrap();
+        assert_eq!(empty_fallback.account_key(), "agy:default");
+    }
+
+    #[test]
+    fn poller_throttles_agy_usage_poll_and_requires_active_seat() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = TestDir::new("agy-poll");
+        let claude_path = dir.0.join("claude.json");
+        let codex_path = dir.0.join("auth.json");
+        fs::write(&claude_path, "{}").unwrap();
+        let agy_dir = dir.0.join("agy");
+        fs::create_dir_all(&agy_dir).unwrap();
+        fs::write(
+            agy_dir.join("installation_id"),
+            "62400aa5-ee14-4219-94b4-4e6b32317133\n",
+        )
+        .unwrap();
+
+        let count_file = dir.0.join("invocations.txt");
+        let stub = dir.0.join("agy-stub");
+        fs::write(
+            &stub,
+            format!(
+                r#"#!/bin/sh
+echo "1" >> "{}"
+cat <<'JSON'
+{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9,"reset_time":"2026-12-13T19:18:12Z"}}]}}]}}}}}}
+JSON
+"#,
+                count_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let active = Arc::new(AtomicBool::new(false));
+        let active_flag = active.clone();
+        let db_path = dir.0.join("usage.db");
+        let poller = IdentityPoller::new(&db_path, claude_path, codex_path)
+            .unwrap()
+            .with_agy(AgyPollConfig {
+                app_data_dir: agy_dir,
+                command: stub.to_string_lossy().into_owned(),
+                poll_interval: Duration::from_secs(300),
+                active_check: Arc::new(move |_| active_flag.load(Ordering::Relaxed)),
+            });
+
+        // Inactive: identity is recorded, but `agy usage --json` is not called.
+        assert!(poller.poll_once(at("2026-12-06T19:00:00Z")).is_empty());
+        assert!(!count_file.exists());
+        assert_eq!(
+            poller
+                .store()
+                .account_at(Provider::Agy, at("2026-12-06T19:00:00Z"))
+                .unwrap()
+                .unwrap()
+                .account_key,
+            "agy:62400aa5-ee14-4219-94b4-4e6b32317133"
+        );
+
+        // Active: first poll executes `agy usage --json`.
+        active.store(true, Ordering::Relaxed);
+        assert!(poller.poll_once(at("2026-12-06T19:01:00Z")).is_empty());
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // Within 300s cadence: skipped.
+        assert!(poller.poll_once(at("2026-12-06T19:04:00Z")).is_empty());
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // After 300s cadence: polls again.
+        assert!(poller.poll_once(at("2026-12-06T19:06:00Z")).is_empty());
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
     }
 }

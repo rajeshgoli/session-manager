@@ -198,6 +198,7 @@ enum Provider {
     Opencode,
     CodexRollout,
     CodexFork,
+    Agy,
 }
 
 impl Provider {
@@ -207,6 +208,7 @@ impl Provider {
             "opencode" => Some(Self::Opencode),
             "codex" => Some(Self::CodexRollout),
             "codex-fork" => Some(Self::CodexFork),
+            "agy" => Some(Self::Agy),
             _ => None,
         }
     }
@@ -217,6 +219,7 @@ impl Provider {
             Self::Opencode => "opencode",
             Self::CodexRollout => "codex",
             Self::CodexFork => "codex-fork",
+            Self::Agy => "agy",
         }
     }
 }
@@ -506,6 +509,17 @@ fn claude_tool_kind(name: &str, input: Option<&Value>) -> Kind {
     }
 }
 
+fn agy_tool_kind(name: &str) -> Kind {
+    match name {
+        "read_file" => Kind::Read,
+        "edit_file" | "write_file" => Kind::Edit,
+        "run_command" => Kind::Shell,
+        "search_web" => Kind::Web,
+        "invoke_subagent" | "run_workflow" => Kind::Subagent,
+        _ => Kind::Other,
+    }
+}
+
 /// Codex item types, camelCase (codex-fork) or PascalCase (rollout). `None`: not a span.
 fn codex_item_kind(item: &Value) -> Option<Kind> {
     let item_type = item.get("type").and_then(Value::as_str)?;
@@ -679,6 +693,7 @@ impl Parser {
             Provider::Claude | Provider::Opencode => self.claude_line(&value),
             Provider::CodexRollout => self.rollout_line(&value),
             Provider::CodexFork => self.fork_line(&value),
+            Provider::Agy => self.agy_line(&value),
         }
     }
 
@@ -713,6 +728,7 @@ impl Parser {
                 b"\"event_type\":\"thread/started\"",
                 b"\"event_type\":\"thread_started\"",
             ],
+            Provider::Agy => &[b"\"USER_INPUT\"", b"\"PLANNER_RESPONSE\"", b"\"GENERIC\""],
         };
         needles.iter().any(|needle| contains(head, needle))
     }
@@ -1081,6 +1097,100 @@ impl Parser {
                     tool: Some("autoApprovalReview".to_owned()),
                     item_id: format!("review:{review}"),
                 });
+            }
+            _ => {}
+        }
+    }
+
+    fn agy_line(&mut self, value: &Value) {
+        if value
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status != "DONE")
+        {
+            return;
+        }
+        let Some(at_ms) = value
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_ms)
+        else {
+            return;
+        };
+        self.last_line_ms = self.last_line_ms.max(at_ms);
+        match value.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => {
+                self.close_claude_fallback_turn();
+                self.pending.open_calls.clear();
+                self.pending.open_prompt_ms = Some(at_ms);
+                self.pending.last_activity_ms = Some(at_ms);
+                self.note_prompt(at_ms);
+            }
+            Some("PLANNER_RESPONSE") => {
+                self.pending.open_calls.clear();
+                self.pending.last_activity_ms = Some(at_ms);
+                let tool_calls = value
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .filter(|calls| !calls.is_empty());
+                if let Some(calls) = tool_calls {
+                    let step_key = value
+                        .get("step_index")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(at_ms);
+                    for (idx, call) in calls.iter().enumerate() {
+                        let Some(name) = call
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
+                        else {
+                            continue;
+                        };
+                        let kind = agy_tool_kind(name);
+                        let item_id = format!("agy:{step_key}:{idx:04}");
+                        self.spans.push(Span {
+                            started_at_ms: at_ms,
+                            ended_at_ms: at_ms,
+                            kind,
+                            tool: Some(name.to_owned()),
+                            item_id: item_id.clone(),
+                        });
+                        self.pending.open_calls.insert(
+                            item_id,
+                            OpenCall {
+                                started_at_ms: at_ms,
+                                tool: name.to_owned(),
+                                kind,
+                            },
+                        );
+                    }
+                } else if let Some(start) = self.pending.open_prompt_ms.take() {
+                    self.push_turn(start, at_ms, Some(start));
+                    self.pending.last_turn_end_ms = Some(at_ms);
+                    self.pending.last_activity_ms = None;
+                }
+            }
+            Some("GENERIC") => {
+                self.pending.last_activity_ms = Some(at_ms);
+                if let Some((item_id, call)) = self.pending.open_calls.pop_first() {
+                    let ended = at_ms.max(call.started_at_ms);
+                    if let Some(existing) = self
+                        .spans
+                        .iter_mut()
+                        .rev()
+                        .find(|span| span.item_id == item_id)
+                    {
+                        existing.ended_at_ms = existing.ended_at_ms.max(ended);
+                    } else {
+                        self.spans.push(Span {
+                            started_at_ms: call.started_at_ms,
+                            ended_at_ms: ended,
+                            kind: call.kind,
+                            tool: Some(call.tool),
+                            item_id,
+                        });
+                    }
+                }
             }
             _ => {}
         }

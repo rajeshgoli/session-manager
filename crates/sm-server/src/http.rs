@@ -839,6 +839,7 @@ impl AppState {
                     claude: config.claude.default_model.clone(),
                     codex: config.codex.default_model.clone(),
                     codex_fork: config.codex_fork.default_model.clone(),
+                    agy: config.agy.default_model.clone(),
                 },
             ) {
                 Ok(store) => session_store = session_store.with_usage_ledger_store(store),
@@ -1214,6 +1215,11 @@ impl AppState {
 
     pub fn scan_usage_ledger(&self) -> anyhow::Result<ScanSummary> {
         self.session_store.scan_usage_ledger()
+    }
+
+    pub fn agy_active_check(&self) -> Arc<dyn Fn(time::OffsetDateTime) -> bool + Send + Sync> {
+        let store = self.session_store.clone();
+        Arc::new(move |now| store.has_recently_active_agy_seat(now, 3600))
     }
 }
 

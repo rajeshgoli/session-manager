@@ -66,16 +66,17 @@ pub fn parse_provider(value: &str) -> Option<&'static str> {
     match value {
         "claude" => Some("claude"),
         "codex" => Some("codex"),
+        "agy" => Some("agy"),
         "local" => Some("local"),
         _ => None,
     }
 }
 
 fn window_kind(provider: &str) -> &'static str {
-    if provider == "codex" {
-        "codex_10080"
-    } else {
-        "weekly_all"
+    match provider {
+        "codex" => "codex_10080",
+        "agy" => "agy_gemini_weekly",
+        _ => "weekly_all",
     }
 }
 
