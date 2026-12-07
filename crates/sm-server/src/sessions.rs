@@ -2836,6 +2836,11 @@ impl SessionStore {
                         inject_handoff_path = Some(path);
                     }
                 }
+                crate::runtime::record_agy_session_start_signal(
+                    session_id,
+                    Some(conv_id),
+                    transcript_path,
+                );
             }
             self.write_raw_json_value(&state)?;
         }
@@ -2850,6 +2855,7 @@ impl SessionStore {
         session_id: &str,
         conversation_id: Option<&str>,
         parent_conversation_id: Option<&str>,
+        last_user_input: Option<&str>,
         emitted_at: Option<&str>,
     ) -> Result<bool> {
         let session_id = session_id.trim();
@@ -2862,13 +2868,13 @@ impl SessionStore {
         }
         let _guard = self.write_guard()?;
         let mut state = self.load_raw_json_value()?;
+        let is_launching = has_active_runtime_launch(&state, session_id)?;
         let sessions = ensure_sessions_array_mut(&mut state)?;
         let Some(session) = session_object_mut(sessions, session_id) else {
             return Ok(false);
         };
-        if raw_session_is_stopped(session) {
-            return Ok(false);
-        }
+        let retired =
+            completion_status_is_retired(json_text(session.get("completion_status")).as_deref());
         if let (Some(stored_root), Some(conv_id)) = (
             json_text(session.get("provider_resume_id")),
             conversation_id.map(str::trim).filter(|v| !v.is_empty()),
@@ -2876,6 +2882,19 @@ impl SessionStore {
             if stored_root != conv_id {
                 return Ok(false);
             }
+        }
+        if raw_session_is_stopped(session) {
+            // During verified initial-brief delivery, the session stays provisionally
+            // stopped until launch commits; record the PreInvocation signal so
+            // deliver_verified_initial_brief can confirm acceptance without mutating status.
+            if is_launching && !retired {
+                crate::runtime::record_agy_pre_invocation_signal(
+                    session_id,
+                    conversation_id,
+                    last_user_input,
+                );
+            }
+            return Ok(false);
         }
         let superseded = match (
             emitted_at,
@@ -2899,6 +2918,11 @@ impl SessionStore {
         );
         session.insert("agent_task_completed_at".to_owned(), Value::Null);
         self.write_raw_json_value(&state)?;
+        crate::runtime::record_agy_pre_invocation_signal(
+            session_id,
+            conversation_id,
+            last_user_input,
+        );
         Ok(true)
     }
 
@@ -7035,6 +7059,33 @@ impl SessionStore {
                 &claimed_ids,
                 CodexCliSessionDiscoveryMode::Restore,
             );
+        }
+        if record.provider == "agy" && provider_resume_id_for_restore(&record).is_none() {
+            let claimed_ids = snapshot
+                .sessions
+                .iter()
+                .filter(|session| session.id != record.id)
+                .filter_map(|session| session.provider_resume_id.clone())
+                .collect::<BTreeSet<_>>();
+            record.provider_resume_id =
+                discover_agy_conversation_id(&record, runtime.agy_app_data_dir(), &claimed_ids);
+            if let Some(conv_id) = record.provider_resume_id.as_deref() {
+                if record
+                    .transcript_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .is_none()
+                {
+                    let candidate = crate::runtime::agy_transcript_path_for_conversation(
+                        runtime.agy_app_data_dir(),
+                        conv_id,
+                    );
+                    if candidate.is_file() {
+                        record.transcript_path = Some(candidate.display().to_string());
+                    }
+                }
+            }
         }
         if record.provider == "claude"
             && record
@@ -14807,6 +14858,22 @@ enum CodexCliSessionDiscoveryMode {
     Restore,
 }
 
+fn discover_agy_conversation_id(
+    record: &SessionRecord,
+    agy_app_data_dir: &Path,
+    claimed_ids: &BTreeSet<String>,
+) -> Option<String> {
+    if record.provider != "agy" || record.working_dir.trim().is_empty() {
+        return None;
+    }
+    let conversation_id =
+        crate::runtime::lookup_agy_last_conversation_id(agy_app_data_dir, &record.working_dir)?;
+    if claimed_ids.contains(&conversation_id) {
+        return None;
+    }
+    Some(conversation_id)
+}
+
 fn discover_codex_cli_resume_id(
     record: &SessionRecord,
     sessions_root: &Path,
@@ -19486,6 +19553,152 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_restore_discovers_unclaimed_conversation_and_preserves_model_and_effort() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = dir.join("repo");
+        let app_data = dir.join("agy-app-data");
+        fs::create_dir_all(app_data.join("cache")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let canonical_repo = fs::canonicalize(&repo).unwrap();
+        let state_file = dir.join("sessions.json");
+        let log_file = dir.join("agyrest1.log");
+        let now = now_rfc3339();
+        let conv_id = "564f1c7b-3f41-4ea8-ae53-471bfadeed3b";
+        let transcript = crate::runtime::agy_transcript_path_for_conversation(&app_data, conv_id);
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(
+            &transcript,
+            "{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+
+        fs::write(
+            &state_file,
+            json!({
+                "sessions": [
+                    {
+                        "id": "agyrest1",
+                        "name": "everest",
+                        "working_dir": repo.display().to_string(),
+                        "tmux_session": "sm-rust-agy-agyrest1",
+                        "log_file": log_file.display().to_string(),
+                        "provider": "agy",
+                        "model": "gemini-4-neon-high",
+                        "reasoning_effort": "xhigh",
+                        "status": "stopped",
+                        "completion_status": "retired",
+                        "stopped_at": now,
+                        "created_at": now,
+                        "last_activity": now
+                    },
+                    {
+                        "id": "agyother",
+                        "name": "annapurna",
+                        "working_dir": repo.display().to_string(),
+                        "tmux_session": "sm-rust-agy-agyother",
+                        "log_file": dir.join("agyother.log").display().to_string(),
+                        "provider": "agy",
+                        "provider_resume_id": "claimed-by-other",
+                        "status": "running",
+                        "created_at": now,
+                        "last_activity": now
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let store = SessionStore::new_with_legacy_fallback(state_file.clone(), state_file.clone());
+        let tmux_log = dir.join("tmux-args.log");
+        let fake_tmux = dir.join("fake-tmux.sh");
+        let fake_agy = dir.join("fake-agy.sh");
+        fs::write(&fake_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            &fake_tmux,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    has-session) exit 1 ;;\n    list-sessions) exit 0 ;;\n  esac\ndone\nexit 0\n",
+                tmux_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut app_config = crate::config::AppConfig::default();
+        app_config.agy.command = fake_agy.display().to_string();
+        app_config.agy.app_data_dir = app_data.display().to_string();
+        app_config.paths.state_file = state_file.display().to_string();
+        let runtime = TmuxRuntime::from_app_config(&app_config)
+            .with_tmux_binary_for_test(fake_tmux.display().to_string())
+            .with_agy_app_data_dir(app_data.clone());
+
+        // 1. No last_conversations.json entry -> refuses restore cleanly.
+        let outcome = store
+            .restore_core_session_with_runtime("agyrest1", &runtime)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            Some(CoreRestoreOutcome::MissingProviderResumeId(ref p)) if p == "agy"
+        ));
+
+        // 2. Entry claimed by another session -> still refuses restore.
+        fs::write(
+            app_data.join("cache").join("last_conversations.json"),
+            json!({ canonical_repo.display().to_string(): "claimed-by-other" }).to_string(),
+        )
+        .unwrap();
+        let outcome = store
+            .restore_core_session_with_runtime("agyrest1", &runtime)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            Some(CoreRestoreOutcome::MissingProviderResumeId(ref p)) if p == "agy"
+        ));
+
+        // 3. Unclaimed entry -> restores with --conversation, preserves model & effort, clears retired.
+        fs::write(
+            app_data.join("cache").join("last_conversations.json"),
+            json!({ canonical_repo.display().to_string(): conv_id }).to_string(),
+        )
+        .unwrap();
+        let outcome = store
+            .restore_core_session_with_runtime("agyrest1", &runtime)
+            .unwrap();
+        let Some(CoreRestoreOutcome::Restored(restored)) = outcome else {
+            panic!("expected Restored, got {outcome:?}");
+        };
+        assert_eq!(restored.provider_resume_id.as_deref(), Some(conv_id));
+        assert_eq!(restored.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(restored.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(restored.completion_status, None);
+        assert_eq!(
+            restored.transcript_path.as_deref(),
+            Some(transcript.display().to_string().as_str())
+        );
+
+        let logged = fs::read_to_string(&tmux_log).unwrap();
+        assert!(
+            logged.contains(&format!("'--conversation' '{conv_id}'"))
+                || logged.contains(&format!("--conversation '{conv_id}'"))
+                || logged.contains(&format!("--conversation {conv_id}")),
+            "expected --conversation {conv_id} in tmux launch command, got:\n{logged}"
+        );
+        assert!(logged.contains("--model 'gemini-4-neon-high'"), "{logged}");
+        assert!(logged.contains("--effort 'xhigh'"), "{logged}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

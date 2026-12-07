@@ -25,7 +25,13 @@ import li.rajeshgo.sm.ui.bug.BugFiling
 import li.rajeshgo.sm.ui.theme.Border
 import kotlinx.serialization.json.*
 
-fun supportsSessionCloning(provider: String?): Boolean = provider in listOf("claude", "codex", "codex-fork")
+fun supportsSessionCloning(provider: String?): Boolean = provider in listOf("claude", "codex", "codex-fork", "agy")
+
+internal const val DEFAULT_AGY_MODEL = "gemini-4-neon-high"
+internal const val DEFAULT_AGY_EFFORT = "high"
+
+internal fun hasCustomAgyAgentType(types: List<AgentTypeChoice>): Boolean =
+    types.any { it.provider == "agy" }
 
 /**
  * Start from the board (sm#1665 appendix K): the sheet shows [label] instead
@@ -74,9 +80,12 @@ data class BugStart(
     val filedIssue: BugReportIssue? = null,
 )
 
-/** The efforts the board's Start offers for [provider], as the web sheet does. */
-private fun startEfforts(provider: String): List<String> =
-    if (provider == "claude") listOf("low", "medium", "high", "max") else listOf("low", "medium", "high", "xhigh")
+/** The efforts offered for [provider], as the web sheet does. */
+internal fun startEfforts(provider: String): List<String> = when (provider) {
+    "claude" -> listOf("low", "medium", "high", "max")
+    "agy" -> listOf("low", "medium", "high", "xhigh", "max")
+    else -> listOf("low", "medium", "high", "xhigh")
+}
 
 fun sessionTemplate(source: ClientSession?): CreateSessionRequest = CreateSessionRequest(
     provider = source?.provider ?: "claude",
@@ -142,15 +151,20 @@ fun CreateSessionSheet(
     LaunchedEffect(sheetKey, typesLoading) {
         if (!typesLoading && !typesInitialized) {
             selectedTypeName = matchAgentType(agentTypes, provider, model, effort, selectedTypeName)?.name
-            otherType = selectedTypeName == null
+            val matchesBuiltInAgy = selectedTypeName == null && !hasCustomAgyAgentType(agentTypes)
+                && provider == "agy" && model == DEFAULT_AGY_MODEL && effort == DEFAULT_AGY_EFFORT
+            otherType = selectedTypeName == null && !matchesBuiltInAgy
             typesInitialized = true
         }
     }
     val selectedType = if (otherType) null else matchAgentType(agentTypes, provider, model, effort, selectedTypeName)
+    val agyQuickStartSelected = !terminal && !otherType && !typesLoading && selectedType == null
+        && !hasCustomAgyAgentType(agentTypes)
+        && provider == "agy" && model == DEFAULT_AGY_MODEL && effort == DEFAULT_AGY_EFFORT
     LaunchedEffect(selectedType?.name, typesInitialized) {
         if (typesInitialized) onAgentTypeChange(selectedType?.name)
     }
-    val customConfig = !terminal && !typesLoading && selectedType == null
+    val customConfig = !terminal && !typesLoading && selectedType == null && !agyQuickStartSelected
     var directory by rememberSaveable(sheetKey) { mutableStateOf(template.workingDir) }
     var customModel by rememberSaveable { mutableStateOf(false) }
     var name by rememberSaveable(sheetKey) { mutableStateOf(ticket?.name ?: prefill?.name.orEmpty()) }
@@ -234,6 +248,22 @@ fun CreateSessionSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+                if (!typesLoading && !hasCustomAgyAgentType(agentTypes)) {
+                    FilterChip(
+                        selected = agyQuickStartSelected,
+                        onClick = {
+                            terminal = false; selectedTypeName = null; otherType = false
+                            provider = "agy"; model = DEFAULT_AGY_MODEL; effort = DEFAULT_AGY_EFFORT
+                            customModel = false
+                        },
+                        enabled = !busy,
+                        label = { Column {
+                            Text("Agy")
+                            Text("Agy · $DEFAULT_AGY_MODEL · $DEFAULT_AGY_EFFORT", style = MaterialTheme.typography.bodySmall)
+                        } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 if (ticket?.whenReady != true && bug == null) local?.models?.firstOrNull()?.let { loaded ->
                     FilterChip(selected = !terminal && provider == "opencode", onClick = {
                         terminal = false; otherType = true; provider = "opencode"; model = loaded; effort = ""; customModel = false
@@ -247,7 +277,7 @@ fun CreateSessionSheet(
                 if (!terminal && typesLoading) Text("Loading agent types…", style = MaterialTheme.typography.bodySmall)
                 if (!terminal && typesError) TextButton(onClick = { typesAttempt++ }, enabled = !busy) { Text("Couldn't load agent types · Retry") }
                 if (customConfig) {
-                    val providers = if (startLike) listOf("claude", "codex-fork") else listOf("claude", "codex")
+                    val providers = if (startLike) listOf("claude", "codex-fork", "agy") else listOf("claude", "codex", "agy")
                     SessionChoice("Provider", provider, (providers + listOf(provider).filter { it != "opencode" }).distinct(), !busy) {
                         provider = it; model = ""; effort = "high"; customModel = false
                     }
@@ -258,7 +288,7 @@ fun CreateSessionSheet(
                         if (modelsLoading) Text("Loading available models…", style = MaterialTheme.typography.bodySmall)
                         if (modelsError) TextButton(onClick = { catalogAttempt++ }) { Text("Couldn't load models · Retry") }
                         if (customModel) OutlinedTextField(model, { model = it }, label = { Text("Model identifier") }, enabled = !busy, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        val efforts = if (startLike) startEfforts(provider) else listOf("medium", "high")
+                        val efforts = if (startLike || provider == "agy") startEfforts(provider) else listOf("medium", "high")
                         SessionChoice("Effort", effort, (efforts + effort).distinct(), !busy) { effort = it }
                     }
                 }

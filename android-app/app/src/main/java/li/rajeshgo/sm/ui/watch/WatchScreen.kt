@@ -2151,9 +2151,10 @@ private fun activityTint(state: String?): Color = when (activityLabel(state)) {
     else -> TextSecondary
 }
 
-private fun providerTint(provider: String?): Color = when (provider) {
+internal fun providerTint(provider: String?): Color = when (provider) {
     "codex-fork" -> Cyan
     "claude" -> Fuchsia
+    "agy" -> Emerald
     "codex-app", "opencode" -> Violet
     else -> TextSecondary
 }

@@ -1,7 +1,7 @@
 // Ticket Start uses the server-rendered name and brief, shared with the phone.
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, api, bus, config, Popover, Seg, Toggle, homeRelative, toast, openPanel, stored, store, trimPageData } from './ui.js';
-import { EFFORTS, useLocalModel, useOpen, localBlocked, ensureLocalLoaded, localPreset, localModelName, providerOptions, LocalModelField, LOCAL_TYPE } from './start.js';
+import { EFFORTS, useLocalModel, useOpen, localBlocked, ensureLocalLoaded, localPreset, agyPreset, matchesAgyPreset, localModelName, providerOptions, LocalModelField, LOCAL_TYPE, AGY_TYPE } from './start.js';
 import { TypePicker, OTHER_TYPE, agentTypes, typeConfig, matchType } from './launch-fields.js';
 import { ReviewerEditor, reviewerText, switchKind } from './reviews.js';
 
@@ -111,7 +111,7 @@ export function filedText(result) {
 }
 
 /** The new-agent provider and its saved defaults. */
-const defaultProvider = (settings) => (settings.new_agent.provider || '').startsWith('codex') ? 'codex-fork' : 'claude';
+const defaultProvider = (settings) => (settings.new_agent.provider === 'agy' ? 'agy' : (settings.new_agent.provider || '').startsWith('codex') ? 'codex-fork' : 'claude');
 
 const autoStartPath = (ticket) => `/client/board/auto-start?${new URLSearchParams({ repo: ticket.repo, number: ticket.number })}`;
 
@@ -288,8 +288,10 @@ function BugText({ value, disabled, onInput }) {
  */
 export function AgentFields({ form, set, settings, models, efforts = EFFORTS, reviewer = true, named = null, extra = null, onType = null, local = null }) {
   const matched = matchType(agentTypes(settings), form);
-  const [other, setOther] = useState(!matched);
-  const chosen = other ? CUSTOM : form.provider === 'opencode' ? LOCAL_TYPE : matched || CUSTOM;
+  const agyCard = agyPreset(settings, choice => { setOther(false); set({ provider: 'agy', model: choice.model, reasoning_effort: choice.effort }); });
+  const agyMatched = !!agyCard && matchesAgyPreset(settings, form);
+  const [other, setOther] = useState(!matched && !agyMatched);
+  const chosen = other ? CUSTOM : form.provider === 'opencode' ? LOCAL_TYPE : matched || (agyMatched ? AGY_TYPE : CUSTOM);
   const pick = (type) => {
     setOther(!type);
     if (!type) return;
@@ -298,7 +300,7 @@ export function AgentFields({ form, set, settings, models, efforts = EFFORTS, re
   };
   return html`
     <${TypePicker} settings=${settings} value=${chosen} onPick=${pick}
-      extra=${localPreset(local, model => { setOther(false); set({ provider: 'opencode', model, reasoning_effort: null }); })} />
+      extra=${[agyCard, localPreset(local, model => { setOther(false); set({ provider: 'opencode', model, reasoning_effort: null }); })].filter(Boolean)} />
     ${chosen === CUSTOM ? html`
       <${Seg} label="Provider" value=${form.provider} options=${providerOptions(local)}
         onChange=${(provider) => { setOther(true); set(provider === 'opencode' ? { provider, model: localModelName(local), reasoning_effort: null } : providerDefaults(settings, provider)); }} />

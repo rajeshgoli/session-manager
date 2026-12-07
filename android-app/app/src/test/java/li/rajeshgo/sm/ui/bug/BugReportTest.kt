@@ -96,6 +96,8 @@ class BugReportTest {
         assertEquals(BugAgentDefaults("codex-fork", "gpt-6-sol", "high"), bugAgentDefaults(settings))
         val claude = json.parseToJsonElement("""{"new_agent":{"provider":"claude","claude":{"model":"claude-opus-5-5","effort":"max"}}}""").jsonObject
         assertEquals(BugAgentDefaults("claude", "claude-opus-5-5", "max"), bugAgentDefaults(claude))
+        val agy = json.parseToJsonElement("""{"new_agent":{"provider":"agy","agy":{"model":"gemini-4-neon-high","effort":"xhigh"}}}""").jsonObject
+        assertEquals(BugAgentDefaults("agy", "gemini-4-neon-high", "xhigh"), bugAgentDefaults(agy))
         assertEquals(BugAgentDefaults("claude", null, "high"), bugAgentDefaults(null))
     }
 

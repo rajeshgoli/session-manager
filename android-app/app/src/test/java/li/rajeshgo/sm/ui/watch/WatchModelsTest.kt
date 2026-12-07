@@ -41,8 +41,20 @@ class WatchModelsTest {
 
     @Test
     fun cloningIsAvailableOnlyForProvidersTheServerCanLaunch() {
-        for (provider in listOf("claude", "codex", "codex-fork")) assertTrue(supportsSessionCloning(provider))
+        for (provider in listOf("claude", "codex", "codex-fork", "agy")) assertTrue(supportsSessionCloning(provider))
         for (provider in listOf("codex-app", "shell", "unknown", "", null)) assertFalse(supportsSessionCloning(provider))
+    }
+
+    @Test
+    fun agyProviderTagLabelTintEffortsAndQuickStartDeduplication() {
+        assertEquals("AGY", providerTag("agy"))
+        assertEquals("Agy", li.rajeshgo.sm.ui.links.providerLabel("agy"))
+        assertEquals(li.rajeshgo.sm.ui.theme.Emerald, providerTint("agy"))
+        assertEquals(listOf("low", "medium", "high", "xhigh", "max"), startEfforts("agy"))
+        val withoutAgy = listOf(AgentTypeChoice("Mid", "claude", "opus[1m]", "high"))
+        assertFalse(hasCustomAgyAgentType(withoutAgy))
+        val withAgy = withoutAgy + AgentTypeChoice("Agy Custom", "agy", "gemini-4-neon-xhigh", "xhigh")
+        assertTrue(hasCustomAgyAgentType(withAgy))
     }
 
     @Test fun summaryAgeSeparatesMinutesHoursAndDays() {

@@ -100,7 +100,8 @@ pub fn defaults() -> Value {
             "agent_types": [
                 {"name": "Top", "provider": "claude", "model": "fable", "effort": "xhigh"},
                 {"name": "Mid", "provider": "claude", "model": "opus[1m]", "effort": "high"},
-                {"name": "Low", "provider": "claude", "model": "sonnet", "effort": "high"}
+                {"name": "Low", "provider": "claude", "model": "sonnet", "effort": "high"},
+                {"name": "Agy", "provider": "agy", "model": "gemini-4-neon-high", "effort": "high"}
             ],
             "auto_start_paused": false,
         },
@@ -912,8 +913,17 @@ mod tests {
                 .iter()
                 .map(|kind| kind.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["Top", "Mid", "Low"]
+            vec!["Top", "Mid", "Low", "Agy"]
         );
+        let agy = settings
+            .new_agent
+            .agent_types
+            .iter()
+            .find(|kind| kind.name == "Agy")
+            .unwrap();
+        assert_eq!(agy.provider, "agy");
+        assert_eq!(agy.model, "gemini-4-neon-high");
+        assert_eq!(agy.effort, "high");
         assert!(!settings.new_agent.auto_start_paused);
         assert_eq!(
             ticket_tier("## Context\n tier: Mid (Opus 1M)\nTier: Low"),

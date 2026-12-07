@@ -3,7 +3,7 @@
 // opens the workspace, name and first message in the same panel.
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, api, Popover, Seg, homeRelative, navigate } from './ui.js';
-import { TypePicker, OTHER_TYPE, agentTypes, matchType } from './launch-fields.js';
+import { TypePicker, OTHER_TYPE, agentTypes, exactConfig, matchType } from './launch-fields.js';
 import { createShell, shellError } from './shell.js';
 const TERMINAL_TYPE = '__terminal__';
 
@@ -50,6 +50,27 @@ export async function ensureLocalLoaded(local) {
 /** The local model sm can start on, loaded or not, else null. */
 export const localModelName = local => local?.models?.[0] || local?.record?.identifier || null;
 export const LOCAL_TYPE = '__local__';
+export const AGY_TYPE = '__agy__';
+/** One-click Agy Quick Start card whenever agent_types has no custom agy entry. */
+export function agyPreset(settings, onPick) {
+  if (agentTypes(settings).some(t => t.provider === 'agy')) return null;
+  const saved = settings?.new_agent?.agy || {};
+  const model = saved.model || null;
+  const effort = saved.effort || null;
+  return {
+    key: AGY_TYPE,
+    title: 'Agy',
+    detail: exactConfig({ provider: 'agy', model, effort }),
+    onPick: () => onPick({ provider: 'agy', model, effort }),
+  };
+}
+/** True when a form choice matches the built-in Agy Quick Start defaults. */
+export function matchesAgyPreset(settings, choice) {
+  if (!choice || choice.provider !== 'agy') return false;
+  const saved = settings?.new_agent?.agy || {};
+  return (choice.model || null) === (saved.model || null)
+    && (choice.reasoning_effort ?? choice.effort ?? null) === (saved.effort || null);
+}
 /** The local model as a preset card, local/<model> (sm#2307); null when sm knows no local model. */
 export function localPreset(local, onPick) {
   const name = localModelName(local);
@@ -219,7 +240,11 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
     const summary = [form.model || providerDefaultModel(form.provider), ...(form.provider === 'opencode' ? [] : [form.effort || 'default effort']), homeRelative(folder) || 'no workspace'];
     const modelOptions = models.includes(form.model) || !form.model ? models : [form.model, ...models];
     const matched = matchType(agentTypes(settings), { ...form, reasoning_effort: form.effort });
-    const chosen = terminal ? TERMINAL_TYPE : other ? OTHER_TYPE : form.provider === 'opencode' ? LOCAL_TYPE : matched || OTHER_TYPE;
+    const agyCard = agyPreset(settings, choice => { setTerminal(false); setOther(false); set(choice); });
+    const chosen = terminal ? TERMINAL_TYPE
+      : other ? OTHER_TYPE
+      : form.provider === 'opencode' ? LOCAL_TYPE
+      : matched || (agyCard && matchesAgyPreset(settings, form) ? AGY_TYPE : OTHER_TYPE);
     const pick = (type) => {
       setTerminal(false);
       setOther(!type);
@@ -227,7 +252,7 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
     };
     content = html`
       <${TypePicker} settings=${settings} value=${chosen} onPick=${pick}
-        extra=${[localPreset(local, model => { setTerminal(false); setOther(false); set({ provider: 'opencode', model, effort: null }); }),
+        extra=${[agyCard, localPreset(local, model => { setTerminal(false); setOther(false); set({ provider: 'opencode', model, effort: null }); }),
           { key: TERMINAL_TYPE, title: '▹ Terminal', detail: 'zsh in a folder', onPick: () => { setTerminal(true); setError(null); } }].filter(Boolean)} />
       ${chosen === OTHER_TYPE
         ? html`

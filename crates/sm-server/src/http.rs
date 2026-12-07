@@ -3195,10 +3195,12 @@ async fn agy_hook(
                 return Ok(Json(body).into_response());
             }
             "PreInvocation" => {
+                let last_user_input = payload.get("lastUserInput").and_then(Value::as_str);
                 let applied = state.session_store.apply_agy_pre_invocation_hook(
                     &session_id,
                     conversation_id,
                     parent_conversation_id,
+                    last_user_input,
                     emitted_at,
                 )?;
                 if applied
@@ -5213,6 +5215,16 @@ async fn create_session_from_request(
     state: Arc<AppState>,
     mut payload: CreateCoreSessionRequest,
 ) -> Result<SessionRecord, ApiError> {
+    let requested_provider = payload
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("claude");
+    ensure_provider_reasoning_effort_valid(
+        requested_provider,
+        payload.reasoning_effort.as_deref(),
+    )?;
     ensure_parent_can_create(&state, payload.parent_session_id.as_deref())?;
     if let Some(source) = payload.spawn_prompt_source.take() {
         let accepted = accept_spawn_brief(
@@ -5496,6 +5508,7 @@ async fn spawn_child_session(
     working_dir: String,
     node: String,
 ) -> Result<SessionRecord, ApiError> {
+    ensure_provider_reasoning_effort_valid(&provider, payload.reasoning_effort.as_deref())?;
     let wait_seconds = payload.wait;
     let accepted = accept_spawn_brief(
         state,
@@ -14371,12 +14384,7 @@ fn provider_live_activity_state(state: &AppState, session: &SessionRecord) -> Op
         return state.opencode_readers.activity(session);
     }
     if session.provider.trim() == "agy" {
-        let gate = claude_hook_gate(session);
-        let pane_text = if !matches!(
-            gate,
-            ClaudeHookGate::TurnRunning | ClaudeHookGate::TurnStopped
-        ) && is_primary_node(&session.node)
-        {
+        let pane_text = if is_primary_node(&session.node) {
             let runtime = TmuxRuntime::from_app_config(&state.config)
                 .for_socket_name(session.tmux_socket_name.as_deref());
             runtime.capture_pane_text(&session.tmux_session)
@@ -14446,6 +14454,14 @@ fn agy_live_activity_state(
     session: &SessionRecord,
     pane_text: Option<&str>,
 ) -> Option<&'static str> {
+    if session.is_stopped() {
+        return Some("stopped");
+    }
+    if is_primary_node(&session.node)
+        && pane_text.is_some_and(crate::runtime::agy_pane_awaits_approval)
+    {
+        return Some("waiting_permission");
+    }
     let gate = claude_hook_gate(session);
     if gate == ClaudeHookGate::TurnRunning {
         return Some("working");
@@ -17167,6 +17183,27 @@ fn ensure_parent_can_create(state: &AppState, parent_id: Option<&str>) -> Result
         });
     }
     Ok(())
+}
+
+fn ensure_provider_reasoning_effort_valid(
+    provider: &str,
+    reasoning_effort: Option<&str>,
+) -> Result<(), ApiError> {
+    if provider != "agy" {
+        return Ok(());
+    }
+    let Some(effort) = reasoning_effort.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+        return Ok(());
+    }
+    Err(ApiError::Status {
+        status: StatusCode::BAD_REQUEST,
+        detail: format!(
+            "Invalid agy reasoning_effort '{effort}': expected low, medium, high, xhigh, or max"
+        ),
+    })
 }
 
 fn ensure_core_runtime_provider_supported(
@@ -28863,10 +28900,148 @@ Gemini 4 Neon (High) · 2.2% ctx
         // Fresh TurnStopped respects agy_background_active without needing the pane.
         let fresh = now_rfc3339();
         session.status = "idle".to_owned();
-        session.activity_hook_at = Some(fresh);
+        session.activity_hook_at = Some(fresh.clone());
         session.agy_background_active = true;
         assert_eq!(claude_hook_gate(&session), ClaudeHookGate::TurnStopped);
         assert_eq!(agy_live_activity_state(&session, None), Some("waiting"));
+
+        // An open approval modal outranks even a fresh TurnRunning hook on primary node.
+        session.status = "running".to_owned();
+        session.activity_hook_at = Some(fresh);
+        session.agy_background_active = false;
+        assert_eq!(claude_hook_gate(&session), ClaudeHookGate::TurnRunning);
+        let approval_pane = "\
+Requesting permission for:
+   ls /tmp
+
+Run this command?
+> 1. Yes, run command
+  2. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                 accept-edits · Gemini 4 Hydrogen · low
+";
+        assert_eq!(
+            agy_live_activity_state(&session, Some(approval_pane)),
+            Some("waiting_permission")
+        );
+        // Terminal/stopped sessions stay stopped even if a stale pane is passed.
+        session.status = "stopped".to_owned();
+        assert_eq!(
+            agy_live_activity_state(&session, Some(approval_pane)),
+            Some("stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn agy_reasoning_effort_validation_returns_400_on_create_and_spawn() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-effort-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let store = SessionStore::new(state_file.clone());
+        let parent = store
+            .create_core_session(
+                CreateCoreSessionRequest {
+                    id: Some("parent01".to_owned()),
+                    name: Some("parent".to_owned()),
+                    working_dir: Some(dir.display().to_string()),
+                    provider: Some("agy".to_owned()),
+                    parent_session_id: None,
+                    node: None,
+                    initial_message: None,
+                    model: None,
+                    reasoning_effort: Some("high".to_owned()),
+                    wait: None,
+                    max_wait_seconds: None,
+                    spawn_prompt_source: None,
+                    spawn_brief: None,
+                    started_by_sm: true,
+                },
+                None,
+            )
+            .unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = dir.join("queue.db").display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let app = router(AppState::new(config));
+        let post_json = |uri: &str, body: Value| {
+            let mut req = local_request(
+                Method::POST,
+                uri,
+                Body::from(serde_json::to_vec(&body).unwrap()),
+            );
+            req.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            req
+        };
+
+        // Invalid effort on POST /sessions -> HTTP 400 with exact error message.
+        let req = post_json(
+            "/sessions",
+            json!({
+                "provider": "agy",
+                "working_dir": dir.display().to_string(),
+                "reasoning_effort": "turbo"
+            }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["detail"],
+            "Invalid agy reasoning_effort 'turbo': expected low, medium, high, xhigh, or max"
+        );
+
+        // Invalid effort on POST /sessions/spawn -> HTTP 400 with exact error message.
+        let req = post_json(
+            "/sessions/spawn",
+            json!({
+                "parent_session_id": parent.id,
+                "provider": "agy",
+                "prompt": "Fix it",
+                "reasoning_effort": "ultra"
+            }),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["detail"],
+            "Invalid agy reasoning_effort 'ultra': expected low, medium, high, xhigh, or max"
+        );
+
+        // Every valid agy effort succeeds on POST /sessions.
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let req = post_json(
+                "/sessions",
+                json!({
+                    "provider": "agy",
+                    "working_dir": dir.display().to_string(),
+                    "reasoning_effort": effort
+                }),
+            );
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "effort {effort} should succeed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     include!("http/browser_terminal_tests.rs");

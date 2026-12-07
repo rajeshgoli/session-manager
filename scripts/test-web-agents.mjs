@@ -474,7 +474,7 @@ test('Settings › Context handoff (#2294): defaults grid, review switches, Set 
       const field = page.getByRole('spinbutton', { name: 'Hand off at' });
       await field.waitFor();
       assert.equal(await field.inputValue(), '35');
-      assert.equal(await page.locator('.hd-row:not(.hd-head)').count(), 3, 'one row per provider');
+      assert.equal(await page.locator('.hd-row:not(.hd-head)').count(), 4, 'one row per provider');
       assert.deepEqual(await page.locator('.hd-overrides .hd-what').allInnerTexts(),
         ['on · at 50% · no handoff before Codex review', 'off', 'at 65%']);
       const pageWidth = await page.evaluate(() => document.documentElement.scrollWidth);
