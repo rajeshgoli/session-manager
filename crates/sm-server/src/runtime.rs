@@ -300,6 +300,19 @@ pub(crate) fn refuse_default_tmux_socket_under_test_isolation(
 
 impl TmuxRuntime {
     pub fn from_config(config: &RustCoreConfig) -> Self {
+        let test_isolation_root = crate::config::test_isolation_root_from_environment()
+            .ok()
+            .flatten();
+        let agy_app_data_dir = test_isolation_root
+            .as_ref()
+            .map(|root| root.join("agy-app-data"))
+            .unwrap_or_else(|| crate::sessions::expand_home("~/.gemini/antigravity-cli"));
+        let agy_hooks_dir = test_isolation_root
+            .as_ref()
+            .map(|root| root.join("agy-hooks"))
+            .unwrap_or_else(|| {
+                crate::sessions::expand_home("~/.local/share/claude-sessions/agy-hooks")
+            });
         Self {
             socket_name: config
                 .tmux_socket_name
@@ -337,8 +350,8 @@ impl TmuxRuntime {
             agy_args: vec!["--dangerously-skip-permissions".to_owned()],
             agy_default_model: None,
             agy_default_effort: None,
-            agy_app_data_dir: crate::sessions::expand_home("~/.gemini/antigravity-cli"),
-            agy_hooks_dir: crate::sessions::expand_home("~/.local/share/claude-sessions/agy-hooks"),
+            agy_app_data_dir,
+            agy_hooks_dir,
             agy_model_cache_ttl_seconds: 60,
             agy_fallback_models: Vec::new(),
             agy_state_dir: None,
@@ -641,6 +654,16 @@ impl TmuxRuntime {
 
     pub fn startup_settle_duration(&self) -> Duration {
         Duration::from_millis(self.start_settle_ms)
+    }
+
+    pub fn agy_app_data_dir(&self) -> &Path {
+        &self.agy_app_data_dir
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_agy_app_data_dir(mut self, dir: PathBuf) -> Self {
+        self.agy_app_data_dir = dir;
+        self
     }
 
     pub fn for_socket_name(&self, socket_name: Option<&str>) -> Self {
@@ -2013,7 +2036,14 @@ impl TmuxRuntime {
         let Some(pane) = self.capture_pane_text(tmux_session) else {
             return false;
         };
-        if !agy_pane_looks_idle_at_composer(&pane) {
+        if agy_pane_composer_needs_styled_check(&pane) {
+            let Some(styled_pane) = self.capture_pane_styled_text(tmux_session) else {
+                return false;
+            };
+            if !agy_pane_composer_is_ready(&pane, Some(&styled_pane)) {
+                return false;
+            }
+        } else if !agy_pane_composer_is_ready(&pane, None) {
             return false;
         }
         thread::sleep(Duration::from_millis(50));
@@ -2024,20 +2054,19 @@ impl TmuxRuntime {
     fn wait_for_agy_initial_brief_acceptance(
         &self,
         tmux_session: &str,
-        pre_pane: Option<&str>,
+        monitor: &AgyInitialBriefMonitor,
+        prompt: &str,
     ) -> Result<()> {
         let deadline = Instant::now() + self.initial_brief_ack_timeout;
         loop {
+            if monitor.has_accepted(prompt) {
+                return Ok(());
+            }
             if !self.session_exists(tmux_session)? {
                 return Err(InitialBriefDeliveryError::SessionExited {
                     provider: "agy".to_owned(),
                 }
                 .into());
-            }
-            if let Some(pane) = self.capture_pane_text(tmux_session) {
-                if pre_pane != Some(pane.as_str()) {
-                    return Ok(());
-                }
             }
             if Instant::now() >= deadline {
                 return Err(InitialBriefDeliveryError::ProviderAcceptanceTimedOut {
@@ -2045,7 +2074,7 @@ impl TmuxRuntime {
                 }
                 .into());
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -2224,7 +2253,11 @@ impl TmuxRuntime {
                 if self.session_has_attached_clients(&spec.tmux_session)? {
                     bail!("refusing to submit the initial agy spawn brief while a tmux client is attached");
                 }
-                let pre_pane = self.capture_pane_text(&spec.tmux_session);
+                let monitor = AgyInitialBriefMonitor::before_submission(
+                    &spec.session_id,
+                    &self.agy_app_data_dir,
+                    &spec.working_dir,
+                );
                 self.run_tmux([
                     "send-keys",
                     "-t",
@@ -2257,7 +2290,7 @@ impl TmuxRuntime {
                 ])?;
                 thread::sleep(self.compute_settle_delay(prompt));
                 self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])?;
-                self.wait_for_agy_initial_brief_acceptance(&spec.tmux_session, pre_pane.as_deref())
+                self.wait_for_agy_initial_brief_acceptance(&spec.tmux_session, &monitor, prompt)
             }
             _ => Err(
                 InitialBriefDeliveryError::ProviderAcknowledgementUnavailable {
@@ -3735,6 +3768,332 @@ fn agy_line_is_composer_rule(line: &str) -> bool {
     count >= 10
 }
 
+#[derive(Debug, Clone, Default)]
+struct AgyHookSignal {
+    conversation_id: Option<String>,
+    transcript_path: Option<PathBuf>,
+    last_pre_invocation: Option<(Instant, String)>,
+}
+
+fn agy_hook_signals() -> &'static Mutex<HashMap<String, AgyHookSignal>> {
+    static SIGNALS: OnceLock<Mutex<HashMap<String, AgyHookSignal>>> = OnceLock::new();
+    SIGNALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record a root-conversation `SessionStart` hook so verified initial-brief
+/// delivery can locate `transcript.jsonl` immediately without waiting on
+/// `cache/last_conversations.json`.
+pub(crate) fn record_agy_session_start_signal(
+    session_id: &str,
+    conversation_id: Option<&str>,
+    transcript_path: Option<&str>,
+) {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return;
+    }
+    let Ok(mut map) = agy_hook_signals().lock() else {
+        return;
+    };
+    if map.len() > 1024 && !map.contains_key(session_id) {
+        map.clear();
+    }
+    let entry = map.entry(session_id.to_owned()).or_default();
+    if let Some(conv_id) = conversation_id.map(str::trim).filter(|v| !v.is_empty()) {
+        entry.conversation_id = Some(conv_id.to_owned());
+    }
+    if let Some(path) = transcript_path.map(str::trim).filter(|v| !v.is_empty()) {
+        entry.transcript_path = Some(PathBuf::from(path));
+    }
+}
+
+/// Record a root-conversation `PreInvocation` hook carrying `lastUserInput` so
+/// verified initial-brief delivery can confirm acceptance as soon as `agy`
+/// starts the turn.
+pub(crate) fn record_agy_pre_invocation_signal(
+    session_id: &str,
+    conversation_id: Option<&str>,
+    last_user_input: Option<&str>,
+) {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return;
+    }
+    let Ok(mut map) = agy_hook_signals().lock() else {
+        return;
+    };
+    if map.len() > 1024 && !map.contains_key(session_id) {
+        map.clear();
+    }
+    let entry = map.entry(session_id.to_owned()).or_default();
+    if let Some(conv_id) = conversation_id.map(str::trim).filter(|v| !v.is_empty()) {
+        if entry.conversation_id.is_none() {
+            entry.conversation_id = Some(conv_id.to_owned());
+        }
+    }
+    if let Some(input) = last_user_input.map(str::trim).filter(|v| !v.is_empty()) {
+        entry.last_pre_invocation = Some((Instant::now(), input.to_owned()));
+    }
+}
+
+pub(crate) fn agy_transcript_path_for_conversation(
+    app_data_dir: &Path,
+    conversation_id: &str,
+) -> PathBuf {
+    app_data_dir
+        .join("brain")
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
+fn normalize_dir_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Read `<app_data_dir>/cache/last_conversations.json` and return the latest
+/// `agy` conversation UUID recorded for `working_dir` (never scanning `~`).
+pub(crate) fn lookup_agy_last_conversation_id(
+    app_data_dir: &Path,
+    working_dir: &str,
+) -> Option<String> {
+    let cache_path = app_data_dir.join("cache").join("last_conversations.json");
+    let contents = fs::read_to_string(cache_path).ok()?;
+    let map = serde_json::from_str::<serde_json::Value>(&contents)
+        .ok()?
+        .as_object()?
+        .clone();
+    let expanded = crate::sessions::expand_home(working_dir);
+    let canonical = fs::canonicalize(&expanded).ok();
+    let mut keys = Vec::with_capacity(2);
+    if let Some(canon) = canonical.as_ref() {
+        keys.push(normalize_dir_key(canon));
+    }
+    let expanded_key = normalize_dir_key(&expanded);
+    if !keys.contains(&expanded_key) {
+        keys.push(expanded_key);
+    }
+    for key in &keys {
+        if let Some(conv_id) = map
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return Some(conv_id.to_owned());
+        }
+    }
+    if let Some(canon) = canonical.as_ref() {
+        let canon_key = normalize_dir_key(canon);
+        for (raw_key, value) in &map {
+            let Some(conv_id) = value.as_str().map(str::trim).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            if let Ok(key_canon) = fs::canonicalize(raw_key) {
+                if normalize_dir_key(&key_canon) == canon_key {
+                    return Some(conv_id.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_agy_user_request_text(raw: &str) -> &str {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after_start = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after_start.find("</USER_REQUEST>") {
+            return &after_start[..end];
+        }
+    }
+    raw
+}
+
+fn agy_normalize_brief_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn agy_text_matches_brief_prefix(candidate: &str, prompt: &str) -> bool {
+    let expected = agy_normalize_brief_text(prompt);
+    if expected.is_empty() {
+        return false;
+    }
+    let actual = agy_normalize_brief_text(extract_agy_user_request_text(candidate));
+    if actual.is_empty() {
+        return false;
+    }
+    let prefix: String = expected.chars().take(120).collect();
+    actual.starts_with(&prefix) || (actual.chars().count() >= 24 && expected.starts_with(&actual))
+}
+
+fn agy_transcript_has_matching_user_input(path: &Path, start_offset: u64, prompt: &str) -> bool {
+    let Ok(mut file) = fs::OpenOptions::new().read(true).open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if len <= start_offset {
+        return false;
+    }
+    if file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return false;
+    }
+    let mut tail = String::new();
+    if file.read_to_string(&mut tail).is_err() {
+        return false;
+    }
+    for line in tail.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(serde_json::Value::as_str) != Some("USER_INPUT") {
+            continue;
+        }
+        if let Some(content) = value.get("content").and_then(serde_json::Value::as_str) {
+            if agy_text_matches_brief_prefix(content, prompt) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct AgyInitialBriefMonitor {
+    session_id: String,
+    app_data_dir: PathBuf,
+    working_dir: String,
+    submitted_at: Instant,
+    submission_offsets: HashMap<PathBuf, u64>,
+}
+
+impl AgyInitialBriefMonitor {
+    fn before_submission(session_id: &str, app_data_dir: &Path, working_dir: &str) -> Self {
+        let mut monitor = Self {
+            session_id: session_id.to_owned(),
+            app_data_dir: app_data_dir.to_path_buf(),
+            working_dir: working_dir.to_owned(),
+            submitted_at: Instant::now(),
+            submission_offsets: HashMap::new(),
+        };
+        for path in monitor.candidate_transcript_paths() {
+            if let Ok(meta) = fs::metadata(&path) {
+                monitor.submission_offsets.insert(path, meta.len());
+            }
+        }
+        monitor
+    }
+
+    fn candidate_transcript_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Ok(map) = agy_hook_signals().lock() {
+            if let Some(signal) = map.get(&self.session_id) {
+                if let Some(path) = &signal.transcript_path {
+                    paths.push(path.clone());
+                }
+                if let Some(conv_id) = &signal.conversation_id {
+                    let derived = agy_transcript_path_for_conversation(&self.app_data_dir, conv_id);
+                    if !paths.contains(&derived) {
+                        paths.push(derived);
+                    }
+                }
+            }
+        }
+        if let Some(conv_id) =
+            lookup_agy_last_conversation_id(&self.app_data_dir, &self.working_dir)
+        {
+            let derived = agy_transcript_path_for_conversation(&self.app_data_dir, &conv_id);
+            if !paths.contains(&derived) {
+                paths.push(derived);
+            }
+        }
+        paths
+    }
+
+    fn has_accepted(&self, prompt: &str) -> bool {
+        if let Ok(map) = agy_hook_signals().lock() {
+            if let Some((recorded_at, last_user_input)) = map
+                .get(&self.session_id)
+                .and_then(|signal| signal.last_pre_invocation.as_ref())
+            {
+                if *recorded_at >= self.submitted_at
+                    && agy_text_matches_brief_prefix(last_user_input, prompt)
+                {
+                    return true;
+                }
+            }
+        }
+        self.candidate_transcript_paths().iter().any(|path| {
+            let offset = self.submission_offsets.get(path).copied().unwrap_or(0);
+            agy_transcript_has_matching_user_input(path, offset, prompt)
+        })
+    }
+}
+
+/// Detect a live `agy` interactive approval modal (tool permission prompt or
+/// workspace trust prompt) at the bottom of the tmux pane.
+///
+/// Requires both the live navigation/cancel footer in the last few non-blank
+/// lines AND an approval option so quoted transcript lines never match.
+pub(crate) fn agy_pane_awaits_approval(pane: &str) -> bool {
+    let non_blank: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_blank.is_empty() {
+        return false;
+    }
+    let footer_start = non_blank.len().saturating_sub(3);
+    let footer = &non_blank[footer_start..];
+    let has_nav_footer = footer.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("↑/↓ navigate")
+            || (lower.contains("navigate")
+                && (lower.contains("amend") || lower.contains("confirm")))
+    });
+    let has_cancel_footer = footer
+        .iter()
+        .any(|line| line.to_ascii_lowercase().starts_with("esc to cancel"));
+    if !has_nav_footer && !has_cancel_footer {
+        return false;
+    }
+
+    let tail_start = non_blank.len().saturating_sub(16);
+    let tail = &non_blank[tail_start..];
+    let has_first_yes_option = tail.iter().any(|line| {
+        line.trim_start_matches(['>', '›', '❯', ' '])
+            .starts_with("1. Yes")
+    });
+    let has_permission_context = tail.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("requesting permission for:")
+            || lower.contains("no, cancel")
+            || lower.contains("always allow")
+    });
+    if has_first_yes_option && (has_nav_footer || has_permission_context) {
+        return true;
+    }
+
+    let has_trust_question = tail.iter().any(|line| {
+        line.to_ascii_lowercase()
+            .contains("do you trust the contents of this project")
+    });
+    let has_trust_option = tail.iter().any(|line| {
+        line.trim_start_matches(['>', '›', '❯', ' '])
+            .to_ascii_lowercase()
+            .starts_with("yes, i trust this folder")
+    });
+    has_nav_footer && has_trust_question && has_trust_option
+}
+
 pub(crate) fn agy_pane_shows_active_work(pane: &str) -> bool {
     let non_blank: Vec<&str> = pane
         .lines()
@@ -3756,6 +4115,206 @@ pub(crate) fn agy_pane_shows_active_work(pane: &str) -> bool {
     })
 }
 
+/// Locate the composer body line index (in `pane.lines()`) enclosed between
+/// the bottom-most pair of horizontal `─` composer rules. Returns `None` if
+/// no bottom composer box is present or if the box spans multiple non-empty
+/// lines (e.g. a multi-line user draft).
+fn agy_composer_single_line_index(pane: &str) -> Option<(usize, &str)> {
+    let lines: Vec<&str> = pane.lines().collect();
+    let tail_start = lines.len().saturating_sub(24);
+    let rule_indices: Vec<usize> = (tail_start..lines.len())
+        .filter(|&idx| agy_line_is_composer_rule(lines[idx].trim()))
+        .collect();
+    if rule_indices.len() < 2 {
+        return None;
+    }
+    let bottom_rule = rule_indices[rule_indices.len() - 1];
+    let top_rule = rule_indices[rule_indices.len() - 2];
+    if bottom_rule <= top_rule + 1 || bottom_rule - top_rule > 8 {
+        return None;
+    }
+    let body_indices: Vec<usize> = (top_rule + 1..bottom_rule)
+        .filter(|&idx| !lines[idx].trim().is_empty())
+        .collect();
+    if body_indices.len() != 1 {
+        return None;
+    }
+    let line_idx = body_indices[0];
+    let trimmed = lines[line_idx].trim_start();
+    if !(trimmed.starts_with('>') || trimmed.starts_with('›') || trimmed.starts_with('❯')) {
+        return None;
+    }
+    Some((line_idx, lines[line_idx]))
+}
+
+fn agy_composer_text_after_prompt(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    trimmed
+        .strip_prefix('>')
+        .or_else(|| trimmed.strip_prefix('›'))
+        .or_else(|| trimmed.strip_prefix('❯'))
+        .map(str::trim)
+}
+
+fn agy_pane_composer_needs_styled_check(pane: &str) -> bool {
+    if agy_pane_awaits_approval(pane) || agy_pane_shows_active_work(pane) {
+        return false;
+    }
+    agy_composer_single_line_index(pane)
+        .and_then(|(_, line)| agy_composer_text_after_prompt(line))
+        .is_some_and(|after| !after.is_empty())
+}
+
+/// Parse ANSI SGR styling on an `agy` composer line, marking each visible cell
+/// as muted when SGR 2 (dim) OR SGR 90 (bright-black / gray, used by `agy` for
+/// inline placeholder text such as `Auto mode: ...`) is active.
+fn agy_ansi_muted_cells(text: &str) -> Option<Vec<(char, bool)>> {
+    let mut cells = Vec::new();
+    let mut chars = text.chars().peekable();
+    let mut dim = false;
+    let mut bright_black = false;
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            cells.push((ch, dim || bright_black));
+            continue;
+        }
+        if chars.peek() != Some(&'[') {
+            return None;
+        }
+        chars.next();
+        let mut parameters = String::new();
+        let mut final_byte = None;
+        for next in chars.by_ref() {
+            if ('@'..='~').contains(&next) {
+                final_byte = Some(next);
+                break;
+            }
+            parameters.push(next);
+        }
+        if final_byte? != 'm' {
+            return None;
+        }
+        let codes = if parameters.is_empty() {
+            vec![0]
+        } else {
+            parameters
+                .split(';')
+                .map(|value| {
+                    if value.is_empty() {
+                        Some(0)
+                    } else if value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        value.parse::<u16>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?
+        };
+        let mut index = 0;
+        while index < codes.len() {
+            match codes[index] {
+                0 => {
+                    dim = false;
+                    bright_black = false;
+                    index += 1;
+                }
+                2 => {
+                    dim = true;
+                    index += 1;
+                }
+                22 => {
+                    dim = false;
+                    index += 1;
+                }
+                90 => {
+                    bright_black = true;
+                    index += 1;
+                }
+                30..=37 | 39 | 91..=97 => {
+                    bright_black = false;
+                    index += 1;
+                }
+                38 | 48 | 58 => {
+                    let color_mode = *codes.get(index + 1)?;
+                    let component_count = match color_mode {
+                        5 => 1,
+                        2 => 3,
+                        _ => return None,
+                    };
+                    let components = codes.get(index + 2..index + 2 + component_count)?;
+                    if components.iter().any(|c| *c > 255) {
+                        return None;
+                    }
+                    if codes[index] == 38 {
+                        bright_black = false;
+                    }
+                    index += 2 + component_count;
+                }
+                _ => index += 1,
+            }
+        }
+    }
+    Some(cells)
+}
+
+fn agy_styled_composer_text_is_dim_placeholder(plain_line: &str, styled_line: &str) -> bool {
+    let Some(cells) = agy_ansi_muted_cells(styled_line) else {
+        return false;
+    };
+    let visible: String = cells.iter().map(|(ch, _)| *ch).collect();
+    if visible.trim_end_matches(' ') != plain_line.trim_end_matches(' ') {
+        return false;
+    }
+    let Some(prompt_pos) = cells
+        .iter()
+        .position(|(ch, _)| matches!(ch, '>' | '›' | '❯'))
+    else {
+        return false;
+    };
+    let content: Vec<&(char, bool)> = cells[prompt_pos + 1..]
+        .iter()
+        .filter(|(ch, _)| !ch.is_whitespace())
+        .collect();
+    !content.is_empty() && content.iter().all(|(_, muted)| *muted)
+}
+
+pub(crate) fn agy_pane_composer_is_ready(plain_pane: &str, styled_pane: Option<&str>) -> bool {
+    let non_blank: Vec<&str> = plain_pane
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_blank.is_empty() {
+        return false;
+    }
+    let tail_start = non_blank.len().saturating_sub(12);
+    let tail = &non_blank[tail_start..];
+    if agy_pane_awaits_approval(plain_pane)
+        || agy_pane_shows_active_work(plain_pane)
+        || tail
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("not signed in"))
+    {
+        return false;
+    }
+    let Some((line_idx, plain_line)) = agy_composer_single_line_index(plain_pane) else {
+        return false;
+    };
+    let Some(after) = agy_composer_text_after_prompt(plain_line) else {
+        return false;
+    };
+    if after.is_empty() {
+        return true;
+    }
+    let Some(styled_pane) = styled_pane else {
+        return false;
+    };
+    let Some(styled_line) = styled_pane.lines().nth(line_idx) else {
+        return false;
+    };
+    agy_styled_composer_text_is_dim_placeholder(plain_line, styled_line)
+}
+
 pub(crate) fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
     let non_blank: Vec<&str> = pane
         .lines()
@@ -3767,7 +4326,8 @@ pub(crate) fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
     }
     let tail_start = non_blank.len().saturating_sub(12);
     let tail = &non_blank[tail_start..];
-    if agy_pane_shows_active_work(pane)
+    if agy_pane_awaits_approval(pane)
+        || agy_pane_shows_active_work(pane)
         || tail
             .iter()
             .any(|line| line.to_ascii_lowercase().contains("not signed in"))
@@ -6419,6 +6979,244 @@ still loading...
         assert!(!agy_pane_looks_idle_at_composer(
             blockquote_without_composer
         ));
+
+        // Real agy 1.5.25 tool approval modal captured without --dangerously-skip-permissions.
+        let tool_approval_frame = "\
+Command
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   ls /tmp
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'ls'
+  3. Yes, and always allow for commands that start with 'ls' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                 accept-edits · Gemini 4 Hydrogen · low
+";
+        assert!(agy_pane_awaits_approval(tool_approval_frame));
+        assert!(!agy_pane_looks_idle_at_composer(tool_approval_frame));
+        assert!(!agy_pane_composer_is_ready(tool_approval_frame, None));
+
+        // Real agy 1.5.25 workspace trust prompt frame.
+        let trust_prompt_frame = "\
+Accessing workspace:
+
+/tmp/agy-perm-probe-2745
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+";
+        assert!(agy_pane_awaits_approval(trust_prompt_frame));
+        assert!(!agy_pane_composer_is_ready(trust_prompt_frame, None));
+
+        // Quoted approval text above an idle composer must not false-positive.
+        let quoted_approval_frame = "\
+> 1. Yes, run command
+  2. No, cancel
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 3.1% ctx
+";
+        assert!(!agy_pane_awaits_approval(quoted_approval_frame));
+        assert!(agy_pane_composer_is_ready(quoted_approval_frame, None));
+
+        // Idle composer with SGR 90 placeholder text is ready when styled capture proves it is dim.
+        let placeholder_plain = "\
+────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 4.0% ctx
+";
+        let placeholder_styled = "\
+\x1b[90m────────────────────────────────────────────────────────────────────────────────\x1b[39m
+\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m
+\x1b[90m────────────────────────────────────────────────────────────────────────────────\x1b[39m
+Gemini 4 Neon (High) · 4.0% ctx
+";
+        assert!(!agy_pane_composer_is_ready(placeholder_plain, None));
+        assert!(agy_pane_composer_is_ready(
+            placeholder_plain,
+            Some(placeholder_styled)
+        ));
+
+        // User-typed draft text between composer rules must be rejected.
+        let draft_plain = "\
+────────────────────────────────────────────────────────────────────────────────
+> check the failed test
+────────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 4.0% ctx
+";
+        let draft_styled = "\
+\x1b[90m────────────────────────────────────────────────────────────────────────────────\x1b[39m
+\x1b[94m>\x1b[39m check the failed test
+\x1b[90m────────────────────────────────────────────────────────────────────────────────\x1b[39m
+Gemini 4 Neon (High) · 4.0% ctx
+";
+        assert!(!agy_pane_composer_is_ready(draft_plain, None));
+        assert!(!agy_pane_composer_is_ready(draft_plain, Some(draft_styled)));
+
+        // Multi-line user draft inside composer rules must be rejected.
+        let multiline_draft = "\
+────────────────────────────────────────────────────────────────────────────────
+> line one
+  line two
+────────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 4.0% ctx
+";
+        assert!(!agy_pane_composer_is_ready(multiline_draft, None));
+    }
+
+    #[test]
+    fn agy_initial_brief_monitor_verifies_transcript_and_pre_invocation() {
+        use std::io::Write;
+        let root = tempfile_path("agy-brief-ack");
+        let app_data_dir = root.join("app-data");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let canonical_repo = fs::canonicalize(&repo_dir).unwrap();
+
+        // 1. Transcript discovered via SessionStart ignores pre-submission lines and accepts new USER_INPUT.
+        let conv_1 = "11111111-1111-1111-1111-111111111111";
+        let transcript_1 = agy_transcript_path_for_conversation(&app_data_dir, conv_1);
+        fs::create_dir_all(transcript_1.parent().unwrap()).unwrap();
+        fs::write(
+            &transcript_1,
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nFix #2745 now\\n</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+        let session_1 = format!("agy-brief-1-{}", std::process::id());
+        record_agy_session_start_signal(&session_1, Some(conv_1), transcript_1.to_str());
+        let monitor_1 = AgyInitialBriefMonitor::before_submission(
+            &session_1,
+            &app_data_dir,
+            &repo_dir.display().to_string(),
+        );
+        // Existing pre-submission line must NOT satisfy acceptance.
+        assert!(!monitor_1.has_accepted("Fix #2745 now"));
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_1)
+            .unwrap();
+        writeln!(
+            file,
+            "{{\"step_index\":1,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nFix #2745 now\\n</USER_REQUEST>\"}}"
+        )
+        .unwrap();
+        assert!(monitor_1.has_accepted("Fix #2745 now"));
+
+        // 2. Transcript discovered via cache/last_conversations.json without SessionStart.
+        let conv_2 = "22222222-2222-2222-2222-222222222222";
+        let cache_dir = app_data_dir.join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let session_2 = format!("agy-brief-2-{}", std::process::id());
+        let monitor_2 = AgyInitialBriefMonitor::before_submission(
+            &session_2,
+            &app_data_dir,
+            &repo_dir.display().to_string(),
+        );
+        fs::write(
+            cache_dir.join("last_conversations.json"),
+            serde_json::to_string(&serde_json::json!({
+                canonical_repo.display().to_string(): conv_2
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let transcript_2 = agy_transcript_path_for_conversation(&app_data_dir, conv_2);
+        fs::create_dir_all(transcript_2.parent().unwrap()).unwrap();
+        fs::write(
+            &transcript_2,
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nShip Follow-up 2\\n</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+        assert!(monitor_2.has_accepted("Ship Follow-up 2"));
+        assert!(!monitor_2.has_accepted("Unrelated brief"));
+
+        // 3. PreInvocation signal arriving after submission confirms matching lastUserInput prefix.
+        let session_3 = format!("agy-brief-3-{}", std::process::id());
+        record_agy_pre_invocation_signal(&session_3, None, Some("Verify pre-invocation brief"));
+        let monitor_3 = AgyInitialBriefMonitor::before_submission(
+            &session_3,
+            &app_data_dir,
+            &root.join("other-repo").display().to_string(),
+        );
+        // Pre-submission PreInvocation must not satisfy acceptance.
+        assert!(!monitor_3.has_accepted("Verify pre-invocation brief"));
+        record_agy_pre_invocation_signal(&session_3, None, Some("Different prompt"));
+        assert!(!monitor_3.has_accepted("Verify pre-invocation brief"));
+        record_agy_pre_invocation_signal(&session_3, None, Some("Verify pre-invocation brief"));
+        assert!(monitor_3.has_accepted("Verify pre-invocation brief"));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_session_models_uses_cache_and_falls_back_on_timeout() {
+        let root = tempfile_path("agy-models-cache");
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Cache hit test: stub increments counter on each invocation.
+        let counter_file = root.join("count.txt");
+        let cached_stub = root.join("agy-cached-stub.sh");
+        fs::write(
+            &cached_stub,
+            format!(
+                "#!/bin/sh\necho x >> '{}'\nprintf 'Fetching available models...\\n' >&2\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)\\n'\n",
+                counter_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cached_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+        runtime.agy_command = cached_stub.display().to_string();
+        runtime.agy_model_cache_ttl_seconds = 60;
+        let first = runtime
+            .agy_session_models(&root, Duration::from_secs(5))
+            .unwrap();
+        let second = runtime
+            .agy_session_models(&root, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(first, vec!["gemini-4-neon-high", "gemini-4-hydrogen-high"]);
+        assert_eq!(second, first);
+        let invocations = fs::read_to_string(&counter_file).unwrap().lines().count();
+        assert_eq!(invocations, 1, "second call must hit the in-memory cache");
+
+        // 2. Timeout fallback test: slow stub exceeds timeout.
+        let slow_stub = root.join("agy-slow-stub.sh");
+        fs::write(&slow_stub, "#!/bin/sh\nsleep 2\n").unwrap();
+        fs::set_permissions(&slow_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        runtime.agy_command = slow_stub.display().to_string();
+        runtime.agy_model_cache_ttl_seconds = 0;
+        runtime.agy_fallback_models = vec!["gemini-4-neon-high".to_owned()];
+        let fallback = runtime
+            .agy_session_models(&root, Duration::from_millis(120))
+            .unwrap();
+        assert_eq!(fallback, vec!["gemini-4-neon-high"]);
+
+        runtime.agy_fallback_models.clear();
+        let err = runtime
+            .agy_session_models(&root, Duration::from_millis(120))
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<CodexModelValidationError>().is_some(),
+            "timeout without fallback must return DiscoveryUnavailable, got: {err:#}"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     fn position_after(lines: &[&str], needle: &str, start: usize) -> usize {

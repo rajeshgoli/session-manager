@@ -675,6 +675,7 @@ fun finishedLine(session: ClientSession): String? {
 internal fun providerTag(provider: String?): String = when (provider) {
     null, "", "claude" -> "CLAUDE"
     "opencode" -> "LOCAL"
+    "agy" -> "AGY"
     "codex", "codex-fork", "codex-app" -> "CODEX"
     else -> provider.uppercase()
 }

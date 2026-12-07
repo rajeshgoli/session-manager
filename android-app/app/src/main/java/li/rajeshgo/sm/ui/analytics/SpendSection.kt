@@ -77,14 +77,20 @@ fun LazyListScope.spendSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SpendControls(state: SpendState, onSelect: (String?, SpendRange) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf("claude" to "Claude", "codex" to "Codex", "local" to "Local").forEach { (key, label) ->
-            FilterChip(selected = state.provider == key, onClick = { onSelect(key, state.range) }, label = { Text(label) })
+        FlowRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            listOf("claude" to "Claude", "codex" to "Codex", "agy" to "Agy", "local" to "Local").forEach { (key, label) ->
+                FilterChip(selected = state.provider == key, onClick = { onSelect(key, state.range) }, label = { Text(label) })
+            }
         }
-        Spacer(Modifier.weight(1f))
         Box {
             TextButton(onClick = { menu = true }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)) { Text("${state.range.label} ▾", color = TextSecondary) }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {

@@ -134,3 +134,76 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
     } finally { await browser.close(); }
   });
 }
+
+for (const surface of ['new', 'board']) for (const hasCustomAgy of [false, true]) {
+  test(`Agy Quick Start card on ${surface} (custom=${hasCustomAgy})`, async () => {
+    const browser = await chromium.launch({ channel: 'chrome', headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 1000 } });
+      const posted = [];
+      const boardShell = shell.replace("import {NewAgentPopover} from '/assets/start.js';", "import {TicketStart} from '/assets/board-start.js';")
+        .replace('<${NewAgentPopover} onClose=', '<${TicketStart} ticket=${{repo:"acme/repo",number:12,state:"ready",title:"Fix"}} onClose=');
+      const agentTypes = [
+        { name: 'Mid', provider: 'claude', model: 'opus[1m]', effort: 'high' },
+        ...(hasCustomAgy ? [{ name: 'Agy Custom', provider: 'agy', model: 'gemini-4-neon-xhigh', effort: 'xhigh' }] : []),
+      ];
+      await page.route('https://start.test/**', async route => {
+        const url = new URL(route.request().url());
+        const json = body => route.fulfill({ json: body });
+        if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: surface === 'board' ? boardShell : shell });
+        if (url.pathname === '/client/settings') return json({
+          new_agent: { provider: 'claude', claude: {}, codex: {}, agy: { model: 'gemini-4-neon-high', effort: 'high' }, agent_types: agentTypes, workspaces: ['/tmp/repo'] },
+        });
+        if (url.pathname === '/watch/state') return json({ sessions: [] });
+        if (url.pathname === '/client/board/start-options') return json({ provider: 'claude', model: null, working_dir: '/tmp/repo', name: 'fix', brief: 'Fix it' });
+        if (url.pathname === '/client/session-models') return json({ models: ['gemini-4-neon-high', 'gemini-4-neon-xhigh'] });
+        if (url.pathname === '/client/model') return json({ model: null });
+        if (['/client/sessions', '/client/board/start'].includes(url.pathname)) { posted.push(route.request().postDataJSON()); return json({ id: 'new', session_id: 'new', name: 'everest' }); }
+        if (url.pathname.startsWith('/assets/')) return route.fulfill({ contentType: url.pathname.endsWith('.css') ? 'text/css' : 'text/javascript', body: await readFile(new URL(url.pathname.slice(8), assets), 'utf8') });
+        return route.abort();
+      });
+      await page.goto('https://start.test/');
+      const agyCards = page.locator('.launch-presets .preset', { hasText: 'Agy' });
+      await agyCards.first().waitFor();
+      assert.equal(await agyCards.count(), 1, 'should render exactly one Agy Quick Start card without duplicates');
+      await agyCards.first().click();
+      assert.equal(await agyCards.first().getAttribute('aria-pressed'), 'true');
+      assert.equal(await page.getByRole('radio', { name: 'Agy', exact: true }).count(), 0);
+      await page.getByRole('button', { name: 'Start', exact: true }).click();
+      await page.waitForFunction(() => window.closedPopover);
+      assert.equal(posted.length, 1);
+      assert.equal(posted[0].provider, 'agy');
+      assert.equal(posted[0].model, hasCustomAgy ? 'gemini-4-neon-xhigh' : 'gemini-4-neon-high');
+      assert.equal(posted[0].reasoning_effort, hasCustomAgy ? 'xhigh' : 'high');
+    } finally { await browser.close(); }
+  });
+}
+
+test('ConfigFields offers Agy provider and efforts for board lane defaults', async () => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 640, height: 600 } });
+    const fieldsShell = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<script type="importmap">{"imports":{"preact":"/assets/vendor/preact.module.js","preact/hooks":"/assets/vendor/hooks.module.js","htm":"/assets/vendor/htm.module.js"}}</script>
+<div id="app"></div><script type="module">
+import {render} from 'preact'; import {useState} from 'preact/hooks'; import {html} from '/assets/ui.js';
+import {ConfigFields} from '/assets/launch-fields.js';
+function Harness() { const [v, setV] = useState({ provider: 'claude', model: null, reasoning_effort: null }); window.lastConfig = v; return html\`<\${ConfigFields} value=\${v} onChange=\${setV} />\`; }
+render(html\`<\${Harness} />\`, document.getElementById('app'));
+</script>`;
+    await page.route('https://start.test/**', async route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fieldsShell });
+      if (url.pathname.startsWith('/assets/')) return route.fulfill({ contentType: 'text/javascript', body: await readFile(new URL(url.pathname.slice(8), assets), 'utf8') });
+      return route.abort();
+    });
+    await page.goto('https://start.test/');
+    const providerSelect = page.locator('label', { has: page.locator('span.l', { hasText: 'Provider' }) }).locator('select');
+    assert.deepEqual(await providerSelect.locator('option').evaluateAll(o => o.map(el => el.value)), ['claude', 'codex-fork', 'agy']);
+    await providerSelect.selectOption('agy');
+    const effortSelect = page.locator('label', { has: page.locator('span.l', { hasText: 'Reasoning effort' }) }).locator('select');
+    assert.deepEqual(await effortSelect.locator('option').evaluateAll(o => o.map(el => el.value)), ['', 'low', 'medium', 'high', 'xhigh', 'max']);
+    await effortSelect.selectOption('xhigh');
+    assert.deepEqual(await page.evaluate(() => window.lastConfig), { provider: 'agy', model: null, reasoning_effort: 'xhigh' });
+  } finally { await browser.close(); }
+});

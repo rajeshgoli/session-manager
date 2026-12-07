@@ -123,7 +123,7 @@ function NoteActions({ noteId, text, summary, canType, onType, target, repos }) 
       ${popover === 'agent' ? html`<form class="notes-popover" style=${`top:${Math.max(8, position.top)}px;left:${Math.max(8, position.left)}px`} onSubmit=${run}>
         <strong>${firstLine(summary) || summary.slice(0, 80) || 'Empty note'}</strong>
         <label>Provider<select value=${agent.provider} onChange=${e => setAgent({ provider: e.target.value, model: '', effort: '' })}>
-          <option value="claude">Claude</option><option value="codex-fork">Codex</option></select></label>
+          <option value="claude">Claude</option><option value="codex-fork">Codex</option><option value="agy">Agy</option></select></label>
         <label>Model<select value=${agent.model || ''} onChange=${e => setAgent({ ...agent, model: e.target.value })}>
           <option value="">Provider default</option>${models.map(model => html`<option value=${model}>${model}</option>`)}</select></label>
         <label>Effort<select value=${agent.effort || ''} onChange=${e => setAgent({ ...agent, effort: e.target.value })}>

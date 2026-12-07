@@ -77,9 +77,14 @@ pub(super) fn confirm_now(worker: &Worker, view: &mut View, id: &str) -> Result<
 }
 
 fn fields(defaults: &Value) -> Vec<(String, String, Value)> {
-    let mut providers = BTreeSet::from(["claude", "codex-fork", "codex-app"]);
+    let mut providers = vec!["claude", "codex-fork", "codex-app", "agy"];
     if let Some(values) = defaults["providers"].as_object() {
-        providers.extend(values.keys().map(String::as_str));
+        let extras: BTreeSet<&str> = values
+            .keys()
+            .map(String::as_str)
+            .filter(|p| !providers.contains(p))
+            .collect();
+        providers.extend(extras);
     }
     let mut rows: Vec<_> = providers
         .into_iter()
@@ -216,6 +221,13 @@ mod tests {
             default_body("providers.codex-fork", "on").unwrap(),
             json!({"providers":{"codex-fork":true}})
         );
+        assert_eq!(
+            default_body("providers.agy", "on").unwrap(),
+            json!({"providers":{"agy":true}})
+        );
+        assert!(fields(&json!({}))
+            .iter()
+            .any(|(key, _, _)| key == "providers.agy"));
         assert_eq!(
             default_body("review_floor_percent", "0").unwrap(),
             json!({"review_floor_percent":0.0})

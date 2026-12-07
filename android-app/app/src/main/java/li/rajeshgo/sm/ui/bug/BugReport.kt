@@ -83,8 +83,8 @@ data class BugAgentDefaults(val provider: String, val model: String?, val effort
 
 fun bugAgentDefaults(settings: JsonObject?): BugAgentDefaults {
     val newAgent = settings?.get("new_agent") as? JsonObject
-    val provider = newAgent?.string("provider")?.takeIf { it == "codex-fork" } ?: "claude"
-    val saved = newAgent?.get(if (provider == "claude") "claude" else "codex") as? JsonObject
+    val provider = newAgent?.string("provider")?.takeIf { it == "codex-fork" || it == "agy" } ?: "claude"
+    val saved = newAgent?.get(when (provider) { "claude" -> "claude"; "agy" -> "agy"; else -> "codex" }) as? JsonObject
     return BugAgentDefaults(provider, saved?.string("model")?.ifBlank { null }, saved?.string("effort")?.ifBlank { null } ?: "high")
 }
 

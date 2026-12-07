@@ -2143,15 +2143,11 @@ fn handle_key(
             }
         }
         Key::Char('+') => {
-            let Some(provider) = prompt("provider [codex/claude] (blank=codex, Esc=cancel)> ")?
+            let Some(provider) = prompt("provider [codex/claude/agy] (blank=codex, Esc=cancel)> ")?
             else {
                 return Ok(());
             };
-            let provider = match provider.trim() {
-                "" | "codex" => "codex-fork",
-                "claude" => "claude",
-                _ => bail!("Use codex or claude"),
-            };
+            let provider = parse_inline_start_provider(&provider)?;
             let default = session.map(repo).or(args.repo.as_deref()).unwrap_or(".");
             let Some(path) = prompt(&format!("working dir (blank={default})> "))? else {
                 return Ok(());
@@ -2224,4 +2220,13 @@ fn handle_key(
         _ => {}
     }
     Ok(())
+}
+
+fn parse_inline_start_provider(input: &str) -> Result<&'static str> {
+    match input.trim() {
+        "" | "codex" => Ok("codex-fork"),
+        "claude" => Ok("claude"),
+        "agy" | "antigravity" => Ok("agy"),
+        _ => bail!("Use codex, claude, or agy"),
+    }
 }

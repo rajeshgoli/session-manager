@@ -174,6 +174,7 @@ fun HandoffDefaultsSection() {
                     "claude" -> "Claude"
                     "codex-fork" -> "Codex Fork"
                     "codex" -> "Codex"
+                    "agy" -> "Agy"
                     else -> provider
                 }
                 HandoffSwitch(label, defaults.providers[provider] ?: false, enabled) {
@@ -209,7 +210,7 @@ fun HandoffDefaultsSection() {
 }
 
 internal fun handoffProviders(providers: Map<String, Boolean>): List<String> =
-    (listOf("claude", "codex-fork", "codex") + providers.keys).distinct().filterNot { it == "codex-app" }
+    (listOf("claude", "codex-fork", "codex", "agy") + providers.keys).distinct().filterNot { it == "codex-app" }
 
 internal fun defaultPercentOptions(current: Double, allowZero: Boolean): List<Double> =
     (((if (allowZero) 0 else 1)..100).map(Int::toDouble) + current).distinct().sorted()

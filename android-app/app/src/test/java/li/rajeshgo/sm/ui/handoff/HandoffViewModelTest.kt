@@ -129,5 +129,6 @@ class HandoffViewModelTest {
         assertEquals(0.0, defaultPercentOptions(20.0, true).first(), 0.0)
         assertEquals(1.0, defaultPercentOptions(35.0, false).first(), 0.0)
         assertEquals(100.0, defaultPercentOptions(50.0, false).last(), 0.0)
+        assertTrue(handoffProviders(emptyMap()).contains("agy"))
     }
 }

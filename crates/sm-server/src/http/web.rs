@@ -299,7 +299,9 @@ mod tests {
         // banner's tmux headline (#2735) adds under 0.1 KiB.
         // Bootstrap agy provider UI (provider picker, defaults, badges,
         // handoff) adds ~1 KiB.
-        const BUDGET: usize = 554 * 1024;
+        // Agy Quick Start preset cards, board lane ConfigFields, and notes
+        // provider option (#2745) add ~1.1 KiB.
+        const BUDGET: usize = 556 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",

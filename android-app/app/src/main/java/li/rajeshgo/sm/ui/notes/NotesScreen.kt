@@ -163,7 +163,7 @@ fun NotesScreen(onBack: () -> Unit, menu: AppMenuActions, viewModel: NotesViewMo
                 } else {
                     OutlinedTextField(workspace, { workspace = it }, label = { Text("Workspace") }, singleLine = true)
                     if (workspaces.isNotEmpty()) Choice("Known workspace", workspace, workspaces) { workspace = it }
-                    Choice("Provider", provider, listOf("claude", "codex-fork")) { provider = it }
+                    Choice("Provider", provider, listOf("claude", "codex-fork", "agy")) { provider = it }
                     OutlinedTextField(model, { model = it }, label = { Text("Model · optional") }, singleLine = true)
                     Choice("Effort", effort, listOf("medium", "high", "xhigh")) { effort = it }
                 }

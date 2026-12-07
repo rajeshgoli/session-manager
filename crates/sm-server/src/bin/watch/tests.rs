@@ -1157,3 +1157,13 @@ fn claims_mark_the_session_row_and_list_history_urls_when_expanded() {
         .iter()
         .any(|r| r.text == "   PR #1470 open  Claims core  http://127.0.0.1:8420/t/widgets/1470"));
 }
+
+#[test]
+fn inline_start_provider_accepts_codex_claude_and_agy() {
+    assert_eq!(parse_inline_start_provider("").unwrap(), "codex-fork");
+    assert_eq!(parse_inline_start_provider("codex").unwrap(), "codex-fork");
+    assert_eq!(parse_inline_start_provider("claude").unwrap(), "claude");
+    assert_eq!(parse_inline_start_provider("agy").unwrap(), "agy");
+    assert_eq!(parse_inline_start_provider(" antigravity ").unwrap(), "agy");
+    assert!(parse_inline_start_provider("unknown").is_err());
+}

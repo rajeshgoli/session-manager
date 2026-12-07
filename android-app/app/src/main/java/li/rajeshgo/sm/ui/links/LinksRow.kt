@@ -92,6 +92,7 @@ fun threadChipText(thread: BoardThread): String =
 
 fun providerLabel(provider: String): String = when (provider) {
     "opencode" -> "Local"
+    "agy" -> "Agy"
     "claude" -> "Claude"
     "" -> ""
     else -> "Codex"
