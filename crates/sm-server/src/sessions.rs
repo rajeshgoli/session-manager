@@ -6138,7 +6138,7 @@ impl SessionStore {
         };
         let status = effective_raw_session_status(session);
         let delivered = !raw_session_is_stopped(session);
-        if delivered {
+        let detail = if delivered {
             let now = now_rfc3339();
             mark_session_followup_activity(session, &now);
             if let Some(log_file) = json_text(session.get("log_file")) {
@@ -6150,15 +6150,25 @@ impl SessionStore {
                     )?;
                 }
             }
-        }
+            None
+        } else {
+            Some(stopped_input_detail(
+                Some(session),
+                session_id,
+                &status,
+                false,
+            ))
+        };
         self.write_raw_json_value(&state)?;
         Ok(Some(CoreInputResult {
             ok: true,
             session_id: session_id.to_owned(),
             delivered,
+            queued: false,
             delivery_mode: request.delivery_mode,
             notify_after_seconds: request.notify_after_seconds,
             status,
+            detail,
         }))
     }
 
@@ -6185,13 +6195,21 @@ impl SessionStore {
             return Ok(None);
         };
         if normalized_status(&initial_status) == "stopped" {
+            let detail = stopped_input_detail(
+                raw_session_object(&state, session_id),
+                session_id,
+                &initial_status,
+                false,
+            );
             return Ok(Some(CoreInputResult {
                 ok: true,
                 session_id: session_id.to_owned(),
                 delivered: false,
+                queued: false,
                 delivery_mode: request.delivery_mode,
                 notify_after_seconds: request.notify_after_seconds,
                 status: initial_status,
+                detail: Some(detail),
             }));
         }
 
@@ -6212,14 +6230,20 @@ impl SessionStore {
                     &delivery_mode,
                     &metadata,
                 )?;
+                let detail = reparent_deferred_input_detail(
+                    raw_session_object(&state, session_id),
+                    session_id,
+                );
                 self.write_raw_json_value(&state)?;
                 return Ok(Some(CoreInputResult {
                     ok: true,
                     session_id: session_id.to_owned(),
                     delivered: false,
+                    queued: true,
                     delivery_mode: request.delivery_mode,
                     notify_after_seconds: request.notify_after_seconds,
                     status: initial_status,
+                    detail: Some(detail),
                 }));
             }
         }
@@ -6275,13 +6299,28 @@ impl SessionStore {
                     .iter()
                     .any(|id| id == &message_id)
                     || queue.message_delivered(&message_id)?;
+                let (queued, detail) = if delivered {
+                    (false, None)
+                } else {
+                    let (queued, detail) = runtime_undelivered_outcome(
+                        &state,
+                        session_id,
+                        &drain.status,
+                        true,
+                        Some(queue),
+                        Some(&message_id),
+                    );
+                    (queued, Some(detail))
+                };
                 return Ok(Some(CoreInputResult {
                     ok: true,
                     session_id: session_id.to_owned(),
                     delivered,
+                    queued,
                     delivery_mode: request.delivery_mode,
                     notify_after_seconds: request.notify_after_seconds,
                     status: drain.status,
+                    detail,
                 }));
             }
         }
@@ -6289,13 +6328,22 @@ impl SessionStore {
         let (status, delivered) =
             deliver_runtime_text_to_session_raw(&mut state, session_id, &queued_text, runtime)?;
         self.write_raw_json_value(&state)?;
+        let (queued, detail) = if delivered {
+            (false, None)
+        } else {
+            let (queued, detail) =
+                runtime_undelivered_outcome(&state, session_id, &status, false, None, None);
+            (queued, Some(detail))
+        };
         Ok(Some(CoreInputResult {
             ok: true,
             session_id: session_id.to_owned(),
             delivered,
+            queued,
             delivery_mode: request.delivery_mode,
             notify_after_seconds: request.notify_after_seconds,
             status,
+            detail,
         }))
     }
 
@@ -11653,9 +11701,13 @@ pub struct CoreInputResult {
     pub ok: bool,
     pub session_id: String,
     pub delivered: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
     pub delivery_mode: String,
     pub notify_after_seconds: Option<u64>,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -12903,6 +12955,198 @@ fn should_persist_runtime_send(delivery_mode: &str) -> bool {
     matches!(
         normalized_delivery_mode(delivery_mode).as_str(),
         "sequential" | "important" | "urgent"
+    )
+}
+
+pub(super) fn format_raw_session_label(
+    session: Option<&Map<String, Value>>,
+    session_id: &str,
+) -> String {
+    let Some(session) = session else {
+        return session_id.to_owned();
+    };
+    let name = raw_session_display_name(session, session_id);
+    if name == session_id {
+        session_id.to_owned()
+    } else {
+        format!("{name} ({session_id})")
+    }
+}
+
+pub(super) fn stopped_input_detail(
+    session: Option<&Map<String, Value>>,
+    session_id: &str,
+    status: &str,
+    queued_for_restore: bool,
+) -> String {
+    let label = format_raw_session_label(session, session_id);
+    let tmux_exited = session
+        .and_then(|s| s.get("terminal_provenance"))
+        .and_then(|p| p.get("source"))
+        .and_then(Value::as_str)
+        .is_some_and(|src| {
+            matches!(
+                src,
+                "runtime_delivery_failed" | "runtime_urgent_delivery_failed"
+            )
+        });
+    if tmux_exited {
+        return if queued_for_restore {
+            format!(
+                "Not delivered: {label} is no longer running (tmux session exited). Run `sm restore {session_id}` to bring it back (your message is queued and will deliver once restored)."
+            )
+        } else {
+            format!(
+                "Not delivered: {label} is no longer running (tmux session exited). Run `sm restore {session_id}` to bring it back."
+            )
+        };
+    }
+    let is_retired = matches!(status, "retired" | "killed")
+        || session
+            .and_then(|s| json_text(s.get("completion_status")))
+            .is_some_and(|cs| matches!(cs.as_str(), "retired" | "killed"));
+    let state_word = if is_retired { "retired" } else { "stopped" };
+    format!(
+        "Not delivered: {label} is {state_word}. Run `sm restore {session_id}` to bring it back."
+    )
+}
+
+pub(super) fn reparent_deferred_input_detail(
+    session: Option<&Map<String, Value>>,
+    session_id: &str,
+) -> String {
+    let label = format_raw_session_label(session, session_id);
+    format!(
+        "Queued: {label} is being reparented; message is held and will deliver once reparent completes (do not resend)."
+    )
+}
+
+pub(super) fn handoff_fenced_input_detail(
+    state: &Value,
+    session: &Map<String, Value>,
+    session_id: &str,
+    queued: bool,
+) -> String {
+    let label = format_raw_session_label(Some(session), session_id);
+    let record = handoff_transfer::raw_handoff_record(session);
+    let phase = record
+        .as_ref()
+        .map(|r| r.state.as_str())
+        .unwrap_or("in progress");
+    let successor = record
+        .as_ref()
+        .and_then(|r| r.successor_session_id.as_deref())
+        .or_else(|| {
+            session
+                .get("successor_session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(|succ_id| format_raw_session_label(raw_session_object(state, succ_id), succ_id));
+    if queued {
+        if let Some(successor) = successor {
+            format!(
+                "Queued: {label} is handing off ({phase}) to {successor}; message is held for the successor (do not resend)."
+            )
+        } else {
+            format!(
+                "Queued: {label} is handing off ({phase}); message is held for its successor (do not resend)."
+            )
+        }
+    } else if let Some(successor) = successor {
+        format!(
+            "Not delivered: {label} is handing off ({phase}) to {successor}; retry after handoff completes."
+        )
+    } else {
+        format!("Not delivered: {label} is handing off ({phase}); retry after handoff completes.")
+    }
+}
+
+fn runtime_undelivered_outcome(
+    state: &Value,
+    session_id: &str,
+    status: &str,
+    persisted: bool,
+    queue: Option<&RetainedQueueStore>,
+    message_id: Option<&str>,
+) -> (bool, String) {
+    let session = raw_session_object(state, session_id);
+    if let Some(session) = session {
+        if handoff_fences_delivery_raw(session) {
+            return (
+                persisted,
+                handoff_fenced_input_detail(state, session, session_id, persisted),
+            );
+        }
+        if normalized_status(status) == "stopped" || raw_session_is_stopped(session) {
+            return (
+                false,
+                stopped_input_detail(Some(session), session_id, status, persisted),
+            );
+        }
+        if let Some(control_err) = json_text(session.get("error_message")).and_then(|message| {
+            message
+                .strip_prefix("codex_fork_control_degraded:")
+                .map(|detail| detail.trim().to_owned())
+        }) {
+            let label = format_raw_session_label(Some(session), session_id);
+            let reason = if control_err.is_empty() {
+                String::new()
+            } else {
+                format!(" ({control_err})")
+            };
+            return if persisted {
+                (
+                    true,
+                    format!(
+                        "Queued: {label} codex-fork control channel is unavailable{reason}; message is queued for retry (do not resend)."
+                    ),
+                )
+            } else {
+                (
+                    false,
+                    format!(
+                        "Not delivered: {label} codex-fork control channel is unavailable{reason}."
+                    ),
+                )
+            };
+        }
+    } else if normalized_status(status) == "stopped" {
+        return (
+            false,
+            stopped_input_detail(None, session_id, status, persisted),
+        );
+    }
+
+    let label = format_raw_session_label(session, session_id);
+    if persisted {
+        let blocked_behind_earlier = queue
+            .zip(message_id)
+            .and_then(|(queue, id)| {
+                queue
+                    .pending_messages_for_target(session_id, 1)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next().map(|head| head.id != id))
+            })
+            .unwrap_or(false);
+        if blocked_behind_earlier {
+            return (
+                true,
+                format!(
+                    "Queued: {label} has an earlier pending message waiting for delivery; this message is queued behind it (do not resend)."
+                ),
+            );
+        }
+        return (
+            true,
+            format!(
+                "Queued: {label} could not accept input immediately (status: {status}); message is queued for automatic retry (do not resend)."
+            ),
+        );
+    }
+    (
+        false,
+        format!("Not delivered: {label} could not accept input (status: {status})."),
     )
 }
 
@@ -27691,7 +27935,7 @@ sleep 30
         let event_stream = state_file.with_extension("events.jsonl");
         let queue = RetainedQueueStore::new(queue_db.clone());
         queue.ensure_schema().unwrap();
-        let store = SessionStore::new_with_queue(state_file, queue_db);
+        let store = SessionStore::new_with_queue(state_file.clone(), queue_db.clone());
         let mut state = store.load_raw_json_value().unwrap();
         let sessions = ensure_sessions_array_mut(&mut state).unwrap();
         session_object_mut(sessions, "child001").unwrap().insert(
@@ -27788,7 +28032,7 @@ sleep 30
         let event_stream = state_file.with_extension("events.jsonl");
         let queue = RetainedQueueStore::new(queue_db.clone());
         queue.ensure_schema().unwrap();
-        let store = SessionStore::new_with_queue(state_file, queue_db);
+        let store = SessionStore::new_with_queue(state_file.clone(), queue_db.clone());
         let mut state = store.load_raw_json_value().unwrap();
         let sessions = ensure_sessions_array_mut(&mut state).unwrap();
         session_object_mut(sessions, "child001").unwrap().insert(
@@ -27864,7 +28108,7 @@ sleep 30
         let queue_db = state_file.with_extension("db");
         let queue = RetainedQueueStore::new(queue_db.clone());
         queue.ensure_schema().unwrap();
-        let store = SessionStore::new_with_queue(state_file, queue_db);
+        let store = SessionStore::new_with_queue(state_file.clone(), queue_db.clone());
         store
             .set_context_monitor(
                 "child001",
@@ -30132,6 +30376,12 @@ sleep 30
             .unwrap()
             .unwrap();
         assert!(!outcome.delivered);
+        assert!(outcome.queued);
+        assert!(outcome
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("reparent"));
         assert!(queue
             .pending_messages_for_target("child001", 10)
             .unwrap()
@@ -30146,6 +30396,148 @@ sleep 30
         assert!(!messages[0].notify_on_delivery);
         assert_eq!(messages[0].notify_after_seconds, None);
         assert!(!messages[0].notify_on_stop);
+        let _ = fs::remove_file(state_file);
+        let _ = fs::remove_file(queue_db);
+    }
+
+    #[test]
+    fn send_core_input_reports_reason_when_fenced_stopped_or_tmux_exited() {
+        let state_file = unique_temp_path("send-core-input-reasons-sessions.json");
+        let queue_db = unique_temp_path("send-core-input-reasons-queue.db");
+        let now = now_rfc3339();
+        fs::write(
+            &state_file,
+            serde_json::to_string_pretty(&json!({
+                "sessions": [
+                    {
+                        "id": "agyhand1",
+                        "name": "tsurugi-h2",
+                        "friendly_name": "tsurugi-h2",
+                        "provider": "agy",
+                        "status": "idle",
+                        "working_dir": "/tmp",
+                        "tmux_session": "sm-nonexistent-agyhand1",
+                        "node": "primary",
+                        "created_at": now,
+                        "last_activity": now,
+                        "successor_session_id": "agysucc1",
+                        "handoff": {
+                            "state": "transferring",
+                            "trigger": "context",
+                            "accepted_at": "2026-12-07T06:11:48Z",
+                            "successor_session_id": "agysucc1"
+                        }
+                    },
+                    {
+                        "id": "agysucc1",
+                        "name": "tsurugi-h3",
+                        "friendly_name": "tsurugi-h3",
+                        "provider": "agy",
+                        "status": "stopped",
+                        "working_dir": "/tmp",
+                        "tmux_session": "sm-nonexistent-agysucc1",
+                        "node": "primary",
+                        "created_at": now,
+                        "last_activity": now
+                    },
+                    {
+                        "id": "agydead1",
+                        "name": "vanished-agy",
+                        "friendly_name": "vanished-agy",
+                        "provider": "agy",
+                        "status": "idle",
+                        "working_dir": "/tmp",
+                        "tmux_session": "sm-nonexistent-agydead1-999999",
+                        "tmux_socket_name": "test-send-core-input-reasons",
+                        "node": "primary",
+                        "created_at": now,
+                        "last_activity": now
+                    },
+                    {
+                        "id": "agyret01",
+                        "name": "retired-agy",
+                        "friendly_name": "retired-agy",
+                        "provider": "agy",
+                        "status": "stopped",
+                        "completion_status": "retired",
+                        "working_dir": "/tmp",
+                        "tmux_session": "sm-nonexistent-agyret01",
+                        "node": "primary",
+                        "created_at": now,
+                        "last_activity": now
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let store = SessionStore::new_with_queue(state_file.clone(), queue_db.clone());
+        let core_config = crate::config::RustCoreConfig {
+            tmux_socket_name: Some("test-send-core-input-reasons".to_owned()),
+            ..Default::default()
+        };
+        let runtime = TmuxRuntime::from_config(&core_config);
+        let make_req = |mode: &str| SendCoreInputRequest {
+            text: "ping".to_owned(),
+            delivery_mode: mode.to_owned(),
+            sender_session_id: None,
+            from_sm_send: true,
+            timeout_seconds: None,
+            notify_on_delivery: false,
+            notify_after_seconds: None,
+            notify_on_stop: false,
+            remind_soft_threshold: None,
+            remind_hard_threshold: None,
+            remind_cancel_on_reply_session_id: None,
+            parent_session_id: None,
+            restore: false,
+        };
+
+        // Sequential and urgent sends to a handoff-fenced agy seat report queued + handoff phase + successor.
+        for mode in ["sequential", "urgent"] {
+            let outcome = store
+                .send_core_input_with_runtime("agyhand1", make_req(mode), &runtime)
+                .unwrap()
+                .unwrap();
+            assert!(!outcome.delivered, "mode={mode}");
+            assert!(outcome.queued, "mode={mode}");
+            let detail = outcome.detail.expect("detail must be present");
+            assert!(
+                detail.contains("handing off (transferring)")
+                    && detail.contains("tsurugi-h3 (agysucc1)")
+                    && detail.contains("do not resend"),
+                "unexpected detail for mode={mode}: {detail}"
+            );
+        }
+
+        // Retired seat fails with retired + sm restore hint and queued=false.
+        let retired = store
+            .send_core_input_with_runtime("agyret01", make_req("sequential"), &runtime)
+            .unwrap()
+            .unwrap();
+        assert!(!retired.delivered);
+        assert!(!retired.queued);
+        let detail = retired.detail.expect("detail must be present");
+        assert!(
+            detail.contains("retired-agy (agyret01) is retired")
+                && detail.contains("sm restore agyret01"),
+            "unexpected retired detail: {detail}"
+        );
+
+        // Live record whose tmux session vanished transitions to stopped and reports tmux exit + sm restore hint.
+        let vanished = store
+            .send_core_input_with_runtime("agydead1", make_req("sequential"), &runtime)
+            .unwrap()
+            .unwrap();
+        assert!(!vanished.delivered);
+        assert!(!vanished.queued);
+        assert_eq!(vanished.status, "stopped");
+        let detail = vanished.detail.expect("detail must be present");
+        assert!(
+            detail.contains("tmux session exited") && detail.contains("sm restore agydead1"),
+            "unexpected vanished detail: {detail}"
+        );
         let _ = fs::remove_file(state_file);
         let _ = fs::remove_file(queue_db);
     }

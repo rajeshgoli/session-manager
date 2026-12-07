@@ -11497,9 +11497,9 @@ async fn send_session_input(
     let Some(result) = result else {
         return Err(ApiError::NotFound("Session not found"));
     };
-    // A stopped or retired recipient neither got nor queued the text, so a
-    // wait it holds stays open (the batch path reports this as a failure).
-    if result.delivered || !matches!(result.status.as_str(), "stopped" | "retired" | "killed") {
+    // A stopped, retired, or refused recipient neither got nor queued the
+    // text, so a wait it holds stays open (the batch path reports a failure).
+    if result.delivered || result.queued {
         agent_waits::deliver_on_send(&state, wait_sender.as_deref(), &session.id);
     }
     let mut response = serde_json::to_value(result)?;
@@ -12314,13 +12314,17 @@ fn send_session_input_batch_one(
             "Session not found".to_owned(),
         ));
     };
-    if !outcome.delivered && matches!(outcome.status.as_str(), "stopped" | "retired" | "killed") {
+    if !outcome.delivered
+        && (!outcome.queued || matches!(outcome.status.as_str(), "stopped" | "retired" | "killed"))
+    {
         return Ok(failed_batch_result(
             identifier,
             Some(outcome.session_id),
             session_target_name(&session),
             Some(session.provider),
-            format!("Session {identifier} is stopped"),
+            outcome
+                .detail
+                .unwrap_or_else(|| format!("Session {identifier} is stopped")),
         ));
     }
     agent_waits::deliver_on_send(state, wait_sender.as_deref(), &session.id);
@@ -12341,7 +12345,7 @@ fn send_session_input_batch_one(
         estimated_delivery: (status == "queued").then(|| "deferred".to_owned()),
         email_username: None,
         email_address: None,
-        detail: None,
+        detail: outcome.detail,
     })
 }
 

@@ -12984,7 +12984,10 @@ async fn fixture_core_input_batch_reports_per_recipient_results() {
     assert_eq!(results[2]["identifier"], "batchstopped");
     assert_eq!(results[2]["status"], "failed");
     assert_eq!(results[2]["delivery_kind"], "none");
-    assert_eq!(results[2]["detail"], "Session batchstopped is stopped");
+    assert_eq!(
+        results[2]["detail"],
+        "Not delivered: batch-stopped (batchstopped) is retired. Run `sm restore batchstopped` to bring it back."
+    );
     assert_eq!(results[3]["identifier"], "missingbatch");
     assert_eq!(results[3]["status"], "failed");
     assert_eq!(results[3]["delivery_kind"], "none");

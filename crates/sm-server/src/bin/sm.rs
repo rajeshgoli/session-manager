@@ -50,6 +50,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List all sessions (no args), or set your own one-line status text
     Status(StatusArgs),
     Me(EmptyArgs),
     Who(EmptyArgs),
@@ -167,6 +168,7 @@ struct EmptyArgs {}
 
 #[derive(Args)]
 struct StatusArgs {
+    /// Status text to set on your own session (omit to list all sessions)
     text: Vec<String>,
 }
 
@@ -958,33 +960,7 @@ fn run() -> Result<()> {
     let client = ApiClient::parse(&api_url)?;
 
     match command {
-        Command::Status(args) => {
-            if !args.text.is_empty() {
-                let session_id = current_session_id()?;
-                let text = args.text.join(" ");
-                client.post_json(
-                    &format!("/sessions/{session_id}/agent-status"),
-                    json!({ "text": text }),
-                )?;
-                println!("Status set: {text}");
-            } else {
-                let payload = client.get_json("/sessions")?;
-                let sessions = payload["sessions"].as_array().cloned().unwrap_or_default();
-                if sessions.is_empty() {
-                    println!("No active sessions");
-                } else {
-                    for session in sessions {
-                        let id = session["id"].as_str().unwrap_or("unknown");
-                        let status = session["status"].as_str().unwrap_or("unknown");
-                        let name = session["friendly_name"]
-                            .as_str()
-                            .or_else(|| session["name"].as_str())
-                            .unwrap_or(id);
-                        println!("{id} {status} {name}");
-                    }
-                }
-            }
-        }
+        Command::Status(args) => run_status(&client, args)?,
         Command::Me(_) => {
             let session_id = current_session_id()?;
             let session = client.get_json(&format!("/sessions/{session_id}"))?;
@@ -1737,6 +1713,89 @@ fn handoff_note(args: HandoffArgs) -> Result<Value> {
     Ok(json!({ "kind": "path", "value": absolute.display().to_string() }))
 }
 
+fn run_status(client: &ApiClient, args: StatusArgs) -> Result<()> {
+    if !args.text.is_empty() {
+        if args.text.len() == 1 {
+            let candidate = args.text[0].trim();
+            if !candidate.is_empty()
+                && !candidate.chars().any(char::is_whitespace)
+                && !candidate.contains('/')
+            {
+                let response = client.request(
+                    "GET",
+                    &format!("/sessions/{}", encode_path_segment(candidate)),
+                    None,
+                )?;
+                if (200..300).contains(&response.status) {
+                    let target = response.into_json()?;
+                    let summary = format_session_line(&target, false);
+                    bail!(
+                        "`sm status <text>` sets your own status text, not reads another session. \
+                         '{candidate}' matches {summary}. Use `sm all` or `sm who` to inspect sessions."
+                    );
+                } else if response.status >= 500 {
+                    bail!("{}", response_detail(&response));
+                }
+            }
+        }
+        let session_id = current_session_id()?;
+        let text = args.text.join(" ");
+        client.post_json(
+            &format!("/sessions/{session_id}/agent-status"),
+            json!({ "text": text }),
+        )?;
+        println!("Status set: {text}");
+    } else {
+        let payload = client.get_json("/sessions")?;
+        let sessions = payload["sessions"].as_array().cloned().unwrap_or_default();
+        if sessions.is_empty() {
+            println!("No active sessions");
+        } else {
+            for session in sessions {
+                let id = session["id"].as_str().unwrap_or("unknown");
+                let status = session["status"].as_str().unwrap_or("unknown");
+                let name = session["friendly_name"]
+                    .as_str()
+                    .or_else(|| session["name"].as_str())
+                    .unwrap_or(id);
+                println!("{id} {status} {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_single_send_outcome(payload: &Value) -> Result<String> {
+    let forwarded = payload["forwarded"]
+        .as_str()
+        .filter(|text| !text.is_empty());
+    if payload["delivered"].as_bool().unwrap_or(false) {
+        return Ok(forwarded.unwrap_or("delivered").to_owned());
+    }
+    if payload["queued"].as_bool().unwrap_or(false) {
+        let detail = payload["detail"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("queued");
+        return Ok(match forwarded {
+            Some(forwarded) => format!("{forwarded}\n{detail}"),
+            None => detail.to_owned(),
+        });
+    }
+    let detail = payload["detail"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let status = payload["status"].as_str().unwrap_or("unknown");
+            format!("not delivered (session status: {status})")
+        });
+    match forwarded {
+        Some(forwarded) => bail!("{forwarded}: {detail}"),
+        None => bail!("{detail}"),
+    }
+}
+
 fn run_send(client: &ApiClient, args: SendArgs) -> Result<()> {
     let text = read_send_text(&args.text)?;
     let person_flags = args.title.is_some() || args.blocking;
@@ -1782,24 +1841,7 @@ fn run_send(client: &ApiClient, args: SendArgs) -> Result<()> {
             bail!(PERSON_FLAGS_ONLY);
         }
         let payload = client.post_json(&format!("/sessions/{session_id}/input"), payload)?;
-        if let Some(forwarded) = payload["forwarded"].as_str() {
-            println!("{forwarded}");
-            return Ok(());
-        }
-        if let Some(detail) = payload["detail"]
-            .as_str()
-            .filter(|_| payload["delivered"] == false)
-        {
-            bail!("{detail}");
-        }
-        println!(
-            "{}",
-            if payload["delivered"].as_bool().unwrap_or(false) {
-                "delivered"
-            } else {
-                "not delivered"
-            }
-        );
+        println!("{}", format_single_send_outcome(&payload)?);
         return Ok(());
     }
     if let Some(human) = lookup_human(client, target)? {
@@ -3467,7 +3509,10 @@ fn print_batch_send_result(payload: &Value) -> Result<()> {
             .unwrap_or(session_id);
         match status {
             "delivered" => println!("Input sent to {target_name} ({session_id})"),
-            "queued" => println!("Input queued for {target_name} ({session_id})"),
+            "queued" => match item["detail"].as_str().filter(|text| !text.is_empty()) {
+                Some(detail) => println!("Input queued for {target_name} ({session_id}): {detail}"),
+                None => println!("Input queued for {target_name} ({session_id})"),
+            },
             _ => {
                 let detail = item["detail"].as_str().unwrap_or("Failed to send input");
                 eprintln!("Error: {identifier}: {detail}");
@@ -5586,6 +5631,12 @@ fn format_session_line(session: &Value, show_working_dir: bool) -> String {
         .or_else(|| session["status"].as_str())
         .unwrap_or("unknown");
     let mut line = format!("{name} ({id}) | {provider} | {status}");
+    if let Some(phase) = session["handoff"]["state"]
+        .as_str()
+        .filter(|phase| matches!(*phase, "accepted" | "spawning" | "transferring"))
+    {
+        line.push_str(&format!(" | handoff:{phase}"));
+    }
     if show_working_dir {
         if let Some(working_dir) = session["working_dir"].as_str() {
             line.push_str(" | ");
@@ -8976,6 +9027,172 @@ mod tests {
         assert_eq!(
             format_recredential_outcome("rotate01", &json!({"status": "applied"})),
             "rotate01 applied"
+        );
+    }
+
+    #[test]
+    fn single_send_outcome_explains_queued_and_failed_deliveries() {
+        assert_eq!(
+            format_single_send_outcome(&json!({"delivered": true, "status": "idle"})).unwrap(),
+            "delivered"
+        );
+        assert_eq!(
+            format_single_send_outcome(&json!({
+                "delivered": false,
+                "queued": true,
+                "status": "idle",
+                "detail": "Queued: tsurugi-h2 (a2f9d4c1) is handing off (transferring); message is held for its successor (do not resend)."
+            }))
+            .unwrap(),
+            "Queued: tsurugi-h2 (a2f9d4c1) is handing off (transferring); message is held for its successor (do not resend)."
+        );
+        assert_eq!(
+            format_single_send_outcome(&json!({
+                "delivered": false,
+                "queued": false,
+                "status": "retired",
+                "detail": "Not delivered: tsurugi-h2 (a2f9d4c1) is retired. Run `sm restore a2f9d4c1` to bring it back."
+            }))
+            .unwrap_err()
+            .to_string(),
+            "Not delivered: tsurugi-h2 (a2f9d4c1) is retired. Run `sm restore a2f9d4c1` to bring it back."
+        );
+        assert_eq!(
+            format_single_send_outcome(&json!({
+                "delivered": false,
+                "status": "idle"
+            }))
+            .unwrap_err()
+            .to_string(),
+            "not delivered (session status: idle)"
+        );
+        assert_eq!(
+            format_single_send_outcome(&json!({
+                "delivered": false,
+                "queued": true,
+                "status": "idle",
+                "forwarded": "Forwarded from old to new (new00001)",
+                "detail": "Queued: new (new00001) is handing off (spawning); message is held for its successor (do not resend)."
+            }))
+            .unwrap(),
+            "Forwarded from old to new (new00001)\nQueued: new (new00001) is handing off (spawning); message is held for its successor (do not resend)."
+        );
+        assert_eq!(
+            format_single_send_outcome(&json!({
+                "delivered": false,
+                "queued": false,
+                "status": "stopped",
+                "forwarded": "Forwarded from old to new (new00001)",
+                "detail": "Not delivered: new (new00001) is stopped."
+            }))
+            .unwrap_err()
+            .to_string(),
+            "Forwarded from old to new (new00001): Not delivered: new (new00001) is stopped."
+        );
+    }
+
+    #[test]
+    fn format_session_line_surfaces_active_handoff_phase() {
+        let idle = json!({
+            "id": "a2f9d4c1",
+            "friendly_name": "tsurugi-h2",
+            "provider": "agy",
+            "activity_state": "idle",
+            "handoff": {"state": "asked"}
+        });
+        assert_eq!(
+            format_session_line(&idle, false),
+            "tsurugi-h2 (a2f9d4c1) | agy | idle"
+        );
+        let transferring = json!({
+            "id": "a2f9d4c1",
+            "friendly_name": "tsurugi-h2",
+            "provider": "agy",
+            "activity_state": "idle",
+            "handoff": {"state": "transferring"}
+        });
+        assert_eq!(
+            format_session_line(&transferring, false),
+            "tsurugi-h2 (a2f9d4c1) | agy | idle | handoff:transferring"
+        );
+    }
+
+    #[test]
+    fn status_command_refuses_to_overwrite_own_status_with_session_identifier() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _env = EnvRestore::new(&["SESSION_MANAGER_ID", "CLAUDE_SESSION_MANAGER_ID"]);
+        env::set_var("SESSION_MANAGER_ID", "sender01");
+
+        // Single token matching a session refuses to write and prints the session summary.
+        let (client, server) = scripted_server(vec![(
+            "GET",
+            "/sessions/a2f9d4c1",
+            200,
+            r#"{"id":"a2f9d4c1","friendly_name":"tsurugi-h2","provider":"agy","activity_state":"idle","handoff":{"state":"transferring"}}"#,
+        )]);
+        let err = run_status(
+            &client,
+            StatusArgs {
+                text: vec!["a2f9d4c1".to_owned()],
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("sets your own status text")
+                && err.contains("tsurugi-h2 (a2f9d4c1) | agy | idle | handoff:transferring"),
+            "unexpected status guard error: {err}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+
+        // Single token that is not a session (404) still sets own status.
+        let (client, server) = scripted_server(vec![
+            (
+                "GET",
+                "/sessions/working",
+                404,
+                r#"{"detail":"Session not found"}"#,
+            ),
+            (
+                "POST",
+                "/sessions/sender01/agent-status",
+                200,
+                r#"{"ok":true}"#,
+            ),
+        ]);
+        run_status(
+            &client,
+            StatusArgs {
+                text: vec!["working".to_owned()],
+            },
+        )
+        .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(&seen[1].2).unwrap(),
+            json!({"text": "working"})
+        );
+
+        // Multi-word status sets own status directly without an extra GET lookup.
+        let (client, server) = scripted_server(vec![(
+            "POST",
+            "/sessions/sender01/agent-status",
+            200,
+            r#"{"ok":true}"#,
+        )]);
+        run_status(
+            &client,
+            StatusArgs {
+                text: vec!["working on #2760".to_owned()],
+            },
+        )
+        .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&seen[0].2).unwrap(),
+            json!({"text": "working on #2760"})
         );
     }
 
