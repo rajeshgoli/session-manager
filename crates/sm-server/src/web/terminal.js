@@ -438,6 +438,12 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       },
     });
     terminal.open(host.current);
+    // With scrollback: 0, xterm's normal reflow bumps ybase past 0 so CSI M aliases rows (#2758); tmux redraws on resize.
+    const noReflow = () => {
+      const n = terminal._core?._bufferService?.buffers?.normal;
+      if (n) n._reflow = () => {};
+    };
+    noReflow();
     // Follow Settings › Appearance and, on System, the OS switching light or dark (#2304).
     const scheme = matchMedia('(prefers-color-scheme: dark)');
     const retheme = () => {
@@ -476,6 +482,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       const size = fit.proposeDimensions();
       if (!size || !Number.isFinite(size.cols) || !Number.isFinite(size.rows)) return false;
       // At least 11 columns, so the nudge stays within the bridge's 10-column floor.
+      noReflow();
       terminal.resize(Math.max(11, Math.min(300, size.cols)), Math.max(2, Math.min(120, size.rows)));
       const now = `${terminal.cols}x${terminal.rows}`;
       if (now === sentSize || !socket || socket.readyState !== WebSocket.OPEN) return false;
@@ -637,6 +644,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
         ws.onopen = () => {
           if (stopped || socket !== ws) { ws.close(); return; }
           terminal.reset();
+          noReflow();
           send({ type: 'auth', ticket_id: ticket.ticket_id, ticket_secret: ticket.ticket_secret, output_ack: true });
           sentSize = '';
           fitNow();

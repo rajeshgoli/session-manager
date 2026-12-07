@@ -925,3 +925,37 @@ test('kept terminal applies appearance changes on return without reconnecting', 
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+test('opening the messages panel narrows a full terminal without corrupting rows on CSI M redraw (#2758)', async () => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  try {
+    const { context, page, errors } = await open(browser, { viewport: { width: 1440, height: 900 } });
+    // Fill every row with long lines and park the cursor above the bottom row, as Claude Code does.
+    await page.addInitScript(() => {
+      const lines = Array.from({ length: 60 }, (_, i) => `Line ${String(i).padStart(2, '0')}: ` + 'abcdefghij '.repeat(9));
+      window.termOutput = lines.join('\r\n') + '\x1b[30;1H';
+    });
+    await page.goto(`${ORIGIN}/terminal/sm-1726-engineer`);
+    await page.locator('.term-page[data-connection="Live"]').waitFor();
+    await page.locator('.xterm-rows', { hasText: 'Line 59:' }).waitFor();
+    const initialResize = await page.evaluate(() => window.sockets[0].sent.find(f => f.type === 'resize'));
+    // Opening the messages panel narrows the terminal; wait for the settled resize.
+    await page.locator('.term-bar .term-you').click();
+    await page.locator('.term-panel').waitFor();
+    await page.waitForFunction((cols) => window.sockets[0].sent.some(f => f.type === 'resize' && f.cols < cols), initialResize.cols);
+    const narrowed = await page.evaluate(() => window.sockets[0].sent.filter(f => f.type === 'resize').at(-1));
+    // Simulate tmux redrawing after the narrow resize with CSI 14M (delete lines) and distinct rows.
+    await page.evaluate(({ rows }) => {
+      let screen = '\x1b[10;1H\x1b[14M\x1b[H';
+      for (let r = 1; r <= rows; r++) screen += `\x1b[${r};1HRow-${String(r).padStart(2, '0')} clean\x1b[K`;
+      window.sockets[0].onmessage({ data: JSON.stringify({ type: 'output', sequence: 2, data: btoa(screen) }) });
+    }, narrowed);
+    await page.locator('.xterm-rows', { hasText: `Row-${String(narrowed.rows).padStart(2, '0')} clean` }).waitFor();
+    const rendered = await page.evaluate(() => [...document.querySelectorAll('.xterm-rows > div')].map(d => d.textContent.trim()));
+    const expected = Array.from({ length: narrowed.rows }, (_, i) => `Row-${String(i + 1).padStart(2, '0')} clean`);
+    assert.deepEqual(rendered, expected, 'every row renders distinctly without BufferLine aliasing');
+    assert.equal(await page.evaluate(() => document.querySelector('.xterm-viewport').scrollHeight - document.querySelector('.xterm-viewport').clientHeight), 0, 'no browser-side scrollback');
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); }
+});
