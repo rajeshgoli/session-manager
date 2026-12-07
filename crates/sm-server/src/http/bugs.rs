@@ -489,9 +489,7 @@ pub(super) async fn file_bug_report(
     ensure_core_writes_enabled(&state)?;
     let report = validate(&payload)?;
     if let Some(start) = &payload.start {
-        if !matches!(start.provider.as_str(), "claude" | "codex-fork") {
-            return Err(bad_request("provider must be claude or codex-fork"));
-        }
+        super::board::check_start_provider(&start.provider)?;
         if let Some(reviewer) = &start.reviewer {
             crate::review::policy::validate("ticket", reviewer).map_err(bad_request)?;
             super::review_policies::check_reviewer_model(&state, reviewer).await?;
