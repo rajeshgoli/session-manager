@@ -55,9 +55,10 @@ fun narrowerPolicyLabel(policy: StoredReviewPolicy): String {
 /** `58 · GitHub Codex 27 · Codex runs 29 · Claude runs 2 · none left unreviewed`. */
 fun reviewDayLine(status: ReviewStatus): String {
     val c = status.last24h
-    val total = c.githubCodex + c.codexRuns + c.claudeRuns + c.noReviewer
+    val total = c.githubCodex + c.codexRuns + c.claudeRuns + c.agyRuns + c.noReviewer
     val missed = if (c.noReviewer == 0) "none left unreviewed" else "${c.noReviewer} left unreviewed"
-    return "$total · GitHub Codex ${c.githubCodex} · Codex runs ${c.codexRuns} · Claude runs ${c.claudeRuns} · $missed"
+    val agyPart = if (c.agyRuns > 0) " · Agy runs ${c.agyRuns}" else ""
+    return "$total · GitHub Codex ${c.githubCodex} · Codex runs ${c.codexRuns} · Claude runs ${c.claudeRuns}$agyPart · $missed"
 }
 
 /**
@@ -224,7 +225,9 @@ fun ReviewsSection() {
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier.fillMaxWidth(),
         )
-        val meters = listOf("codex" to "Codex", "claude" to "Claude").joinToString(" · ") { (key, name) ->
+        val meterEntries = listOf("codex" to "Codex", "claude" to "Claude") +
+            if (current.meters["agy"] != null) listOf("agy" to "Agy") else emptyList()
+        val meters = meterEntries.joinToString(" · ") { (key, name) ->
             "$name " + (current.meters[key]?.let { "${it.toInt()}%" } ?: "unknown")
         }
         OutlinedTextField(

@@ -98,6 +98,7 @@ data class ReviewCounts(
     @SerialName("github_codex") val githubCodex: Int = 0,
     @SerialName("codex_runs") val codexRuns: Int = 0,
     @SerialName("claude_runs") val claudeRuns: Int = 0,
+    @SerialName("agy_runs") val agyRuns: Int = 0,
     @SerialName("no_reviewer") val noReviewer: Int = 0,
 )
 

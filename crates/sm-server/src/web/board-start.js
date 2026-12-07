@@ -6,7 +6,7 @@ import { TypePicker, OTHER_TYPE, agentTypes, typeConfig, matchType } from './lau
 import { ReviewerEditor, reviewerText, switchKind } from './reviews.js';
 
 export const REVIEWER_KINDS = [{ value: '', label: 'Lane default' }, { value: 'github_codex', label: 'GitHub' },
-  { value: 'codex', label: 'Codex run' }, { value: 'claude', label: 'Claude run' }, { value: 'paired', label: 'Paired' }];
+  { value: 'codex', label: 'Codex run' }, { value: 'claude', label: 'Claude run' }, { value: 'agy', label: 'Agy run' }, { value: 'paired', label: 'Paired' }];
 
 export const canStartAnyway = (ticket) => ticket.state === 'blocked' && !ticket.waiting_until
   && !(ticket.warnings || []).some((warning) => ['stale', 'cycle', 'merged_not_closed'].includes(warning));

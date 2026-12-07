@@ -663,5 +663,16 @@ mod tests {
         // live catalog (#2674). A malformed one fails the shape check.
         let bad = json!({"kind":"codex","model":"not a model","effort":"high"});
         assert!(validate("ticket", &bad).unwrap_err().contains("model"));
+        let agy_run = json!({"kind":"agy","model":"gemini-4-neon-high","effort":"high"});
+        assert!(validate("repo", &agy_run).is_ok());
+        assert!(validate("ticket", &agy_run).is_ok());
+        let agy_paired =
+            json!({"kind":"paired","provider":"agy","model":"gemini-4-neon-high","effort":"max"});
+        assert_eq!(
+            validate("lane", &agy_paired).unwrap_err(),
+            "A paired reviewer can only be set on a ticket or an agent."
+        );
+        assert!(validate("ticket", &agy_paired).is_ok());
+        assert!(validate("agent", &agy_paired).is_ok());
     }
 }

@@ -29,24 +29,40 @@ fn bad(detail: impl Into<String>) -> ApiError {
     }
 }
 
-/// C1: a reviewer that runs on Codex must name a model the live Codex
-/// catalog lists, the same list `GET /client/session-models?provider=codex-fork`
-/// gives the pickers. Call after the shape check, before storing the reviewer.
+/// C1: a reviewer that runs on Codex or Agy must name a model its live catalog
+/// lists, the same list `GET /client/session-models?provider=...` gives the
+/// pickers. Call after the shape check, before storing the reviewer.
 pub(super) async fn check_reviewer_model(
     state: &AppState,
     reviewer: &Value,
 ) -> Result<(), ApiError> {
-    let Some(model) = crate::review::codex_model(reviewer).map(str::to_owned) else {
-        return Ok(());
-    };
-    let runtime = TmuxRuntime::from_app_config(&state.config);
-    tokio::task::spawn_blocking(move || {
-        runtime.validate_codex_fork_model(&model, &std::env::current_dir()?)
-    })
-    .await
-    .map_err(|error| ApiError::from(anyhow::anyhow!(error)))?
-    // 400 for a model the catalog does not list, 503 when it cannot be read.
-    .map_err(core_session_create_api_error)
+    if let Some(model) = crate::review::codex_model(reviewer).map(str::to_owned) {
+        let runtime = TmuxRuntime::from_app_config(&state.config);
+        return tokio::task::spawn_blocking(move || {
+            runtime.validate_codex_fork_model(&model, &std::env::current_dir()?)
+        })
+        .await
+        .map_err(|error| ApiError::from(anyhow::anyhow!(error)))?
+        // 400 for a model the catalog does not list, 503 when it cannot be read.
+        .map_err(core_session_create_api_error);
+    }
+    if let Some(model) = crate::review::agy_model(reviewer).map(str::to_owned) {
+        let runtime = TmuxRuntime::from_app_config(&state.config);
+        let supported = tokio::task::spawn_blocking(move || {
+            runtime.session_models("agy", &std::env::current_dir()?)
+        })
+        .await
+        .map_err(|error| ApiError::from(anyhow::anyhow!(error)))?
+        // 503 when the live Agy catalog cannot be read.
+        .map_err(core_session_create_api_error)?;
+        if !supported.iter().any(|candidate| candidate == &model) {
+            return Err(bad(format!(
+                "Unsupported Agy model: {model}. Supported models: {}",
+                supported.join(", ")
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn forbidden(detail: impl Into<String>) -> ApiError {
@@ -475,6 +491,131 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4200))));
         let response = app.oneshot(read).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn agy_review_policy_validates_model_against_live_catalog() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "sm-policy-agy-{}-{}",
+            std::process::id(),
+            random_urlsafe_token(8)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_agy = dir.join("fake-agy");
+        std::fs::write(
+            &fake_agy,
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\n  printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\ngemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)\\n'\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let state_file = dir.join("sessions.json");
+        let planner_hash = format!("{:x}", Sha256::digest(b"planner-secret"));
+        std::fs::write(&state_file, serde_json::to_vec(&json!({"sessions":[
+            {"id":"author","name":"author","working_dir":"/repo","tmux_session":"author","provider":"agy","status":"running","created_at":"2026-12-06T00:00:00","last_activity":"2026-12-06T00:00:00"},
+            {"id":"planner","name":"planner","working_dir":"/repo","tmux_session":"planner","provider":"agy","status":"running","created_at":"2026-12-06T00:00:00","last_activity":"2026-12-06T00:00:00","session_credential_sha256":planner_hash}
+        ]})).unwrap()).unwrap();
+        let db = dir.join("queue.db");
+        policy::ensure_schema(&db).unwrap();
+
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = db.display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        config.agy.command = fake_agy.display().to_string();
+        config.agy.model_cache_ttl_seconds = 0;
+        let app = router(AppState::new(config.clone()));
+
+        let put = |body: Value| {
+            let mut request = Request::builder()
+                .method(Method::PUT)
+                .uri("/review-policies")
+                .header("host", "testserver")
+                .header("content-type", "application/json")
+                .header("x-sm-session", "planner")
+                .header("x-sm-session-credential", "planner-secret")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4200))));
+            request
+        };
+
+        // Listed agy run model passes.
+        assert_eq!(
+            app.clone()
+                .oneshot(put(json!({
+                    "scope": "ticket",
+                    "repo": "example/repo",
+                    "number": 7,
+                    "session_id": "planner",
+                    "reviewer": {"kind": "agy", "model": "gemini-4-neon-high", "effort": "high"}
+                })))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Listed paired agy model passes on agent scope.
+        assert_eq!(
+            app.clone()
+                .oneshot(put(json!({
+                    "scope": "agent",
+                    "agent": "author",
+                    "session_id": "planner",
+                    "reviewer": {"kind": "paired", "provider": "agy", "model": "gemini-4-hydrogen-high", "effort": "xhigh"}
+                })))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Unlisted agy model fails with 400.
+        let bad_resp = app
+            .clone()
+            .oneshot(put(json!({
+                "scope": "ticket",
+                "repo": "example/repo",
+                "number": 7,
+                "session_id": "planner",
+                "reviewer": {"kind": "agy", "model": "gemini-nonexistent", "effort": "high"}
+            })))
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(bad_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Unsupported Agy model: gemini-nonexistent"),
+            "{body}"
+        );
+
+        // Unavailable catalog returns 503.
+        let mut broken = config;
+        broken.agy.command = dir.join("missing-agy").display().to_string();
+        let broken_app = router(AppState::new(broken));
+        assert_eq!(
+            broken_app
+                .oneshot(put(json!({
+                    "scope": "ticket",
+                    "repo": "example/repo",
+                    "number": 7,
+                    "session_id": "planner",
+                    "reviewer": {"kind": "agy", "model": "gemini-4-neon-high", "effort": "high"}
+                })))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

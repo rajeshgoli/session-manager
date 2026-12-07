@@ -3689,7 +3689,7 @@ fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
-fn resolve_agy_launch_command(command: &str, working_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_agy_launch_command(command: &str, working_dir: &Path) -> Result<PathBuf> {
     match resolve_launch_command(command, working_dir) {
         Ok(path) => Ok(path),
         Err(error) if command.trim() == "agy" => {

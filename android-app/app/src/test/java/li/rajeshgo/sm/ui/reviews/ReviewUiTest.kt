@@ -28,6 +28,9 @@ class ReviewUiTest {
     fun reviewerModelsUseTheRunCatalogAndPreserveTheStoredChoice() {
         assertEquals("codex-fork", reviewModelProvider("codex"))
         assertEquals("claude", reviewModelProvider("claude"))
+        assertEquals("agy", reviewModelProvider("agy"))
+        assertEquals(listOf("low", "medium", "high", "xhigh", "max"), REVIEW_EFFORTS["agy"])
+        assertEquals(Reviewer("agy", model = "gemini-4-neon-high", effort = "high"), defaultRun("agy"))
         val catalog = listOf("gpt-6.2-astra", "gpt-6.2-sol")
         assertEquals(catalog, reviewModelOptions(catalog, "gpt-6.2-sol"))
         assertEquals(catalog + "gpt-5.5", reviewModelOptions(catalog, "gpt-5.5"))
@@ -54,13 +57,27 @@ class ReviewUiTest {
         assertEquals("gpt-6-sol", reviewFallback(Reviewer("claude", model = "opus[1m]", effort = "high")).single().model)
         val paired = reviewFallback(Reviewer("paired", provider = "claude", model = "sonnet", effort = "high"))
         assertEquals(listOf(Reviewer("claude", model = "sonnet", effort = "high"), Reviewer("codex", model = "gpt-6-luna", effort = "high")), paired)
+        assertEquals(
+            listOf(Reviewer("claude", model = "opus", effort = "high")),
+            reviewFallback(Reviewer("agy", model = "gemini-4-neon-high", effort = "high")),
+        )
+        val agyPaired = reviewFallback(Reviewer("paired", provider = "agy", model = "gemini-4-neon-high", effort = "high"))
+        assertEquals(
+            listOf(
+                Reviewer("agy", model = "gemini-4-neon-high", effort = "high"),
+                Reviewer("claude", model = "opus", effort = "high"),
+            ),
+            agyPaired,
+        )
     }
 
     @Test
     fun labelsReadAsTheMemoWritesThem() {
         assertEquals("GitHub Codex", reviewerLabel(Reviewer()))
         assertEquals("Codex run · gpt-6-astra · high", reviewerLabel(Reviewer("codex", model = "gpt-6-astra", effort = "high")))
+        assertEquals("Agy run · gemini-4-neon-high · high", reviewerLabel(Reviewer("agy", model = "gemini-4-neon-high", effort = "high")))
         assertEquals("Paired Codex · gpt-6-luna · medium", reviewerLabel(Reviewer("paired", provider = "codex", model = "gpt-6-luna", effort = "medium")))
+        assertEquals("Paired Agy · gemini-4-neon-high · high", reviewerLabel(Reviewer("paired", provider = "agy", model = "gemini-4-neon-high", effort = "high")))
         assertEquals(
             "If it can't review: Codex run · gpt-6-sol · medium, then Claude run · opus · high",
             fallbackText(reviewFallback(Reviewer())),

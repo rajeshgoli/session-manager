@@ -7943,16 +7943,22 @@ async fn client_review_status(
     let recent = requests.iter().filter(|request| {
         codex_review_request_requested_at(&request.requested_at).is_some_and(|at| at >= cutoff)
     });
-    let (github_codex, codex_runs, claude_runs, no_reviewer) = recent.fold(
-        (0, 0, 0, 0),
-        |(reviewed, codex, claude, missing), request| {
+    let (github_codex, codex_runs, claude_runs, agy_runs, no_reviewer) = recent.fold(
+        (0, 0, 0, 0, 0),
+        |(reviewed, codex, claude, agy, missing), request| {
             (
                 reviewed
                     + i64::from(
                         request.state == "completed"
                             && !matches!(
                                 request.review_source.as_deref(),
-                                Some("owner" | "codex_run" | "claude_run" | "paired_review")
+                                Some(
+                                    "owner"
+                                        | "codex_run"
+                                        | "claude_run"
+                                        | "agy_run"
+                                        | "paired_review"
+                                )
                             ),
                     ),
                 codex
@@ -7965,6 +7971,10 @@ async fn client_review_status(
                         request.state == "completed"
                             && request.review_source.as_deref() == Some("claude_run"),
                     ),
+                agy + i64::from(
+                    request.state == "completed"
+                        && request.review_source.as_deref() == Some("agy_run"),
+                ),
                 missing + i64::from(request.state == "no_reviewer"),
             )
         },
@@ -7981,13 +7991,18 @@ async fn client_review_status(
             })
         })
         .collect::<Vec<_>>();
+    let usage_db = expand_home(&state.config.usage.db_path);
     Ok(Json(json!({
         "github_codex": { "state": channel.state, "paused_at": channel.paused_at,
             "next_check_at": channel.next_check_at, "refusal_url": channel.refusal_url,
-            "quota_resets_at": crate::review::codex_weekly_reset(&expand_home(&state.config.usage.db_path))? },
+            "quota_resets_at": crate::review::codex_weekly_reset(&usage_db)? },
         "last_24h": { "github_codex": github_codex, "codex_runs": codex_runs, "claude_runs": claude_runs,
-            "no_reviewer": no_reviewer },
-        "running": running, "needs_you": needs_you, "meters": { "codex": crate::review::meter(&expand_home(&state.config.usage.db_path), "codex")?, "claude": crate::review::meter(&expand_home(&state.config.usage.db_path), "claude")? },
+            "agy_runs": agy_runs, "no_reviewer": no_reviewer },
+        "running": running, "needs_you": needs_you, "meters": {
+            "codex": crate::review::meter(&usage_db, "codex")?,
+            "claude": crate::review::meter(&usage_db, "claude")?,
+            "agy": crate::review::meter(&usage_db, "agy")?,
+        },
     })))
 }
 
@@ -8186,7 +8201,7 @@ async fn client_next_reviewer(
             return Err(moved_on());
         }
         match step["kind"].as_str() {
-            Some("codex" | "claude") => review_runs::cleanup_step(&state, &request)?,
+            Some("codex" | "claude" | "agy") => review_runs::cleanup_step(&state, &request)?,
             Some("paired") => review_paired::stop(&state, &request, &reason),
             _ => {}
         }

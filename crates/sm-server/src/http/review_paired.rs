@@ -307,10 +307,10 @@ async fn start(
                 name: Some(name.clone()),
                 working_dir: Some(checkout_text.clone()),
                 provider: Some(
-                    if provider == "claude" {
-                        "claude"
-                    } else {
-                        "codex-fork"
+                    match provider {
+                        "claude" => "claude",
+                        "agy" => "agy",
+                        _ => "codex-fork",
                     }
                     .into(),
                 ),

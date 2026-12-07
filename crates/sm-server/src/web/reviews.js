@@ -3,8 +3,23 @@
 import { useEffect, useState } from 'preact/hooks';
 import { html, api, Seg, Popover } from './ui.js';
 
-export const REVIEW_EFFORTS = { codex: ['medium', 'high', 'xhigh'], claude: ['low', 'medium', 'high', 'xhigh', 'max'] };
-const FIRST = { codex: { model: 'gpt-6-sol', effort: 'medium' }, claude: { model: 'opus', effort: 'high' } };
+export const REVIEWER_KINDS = [
+  { value: 'github_codex', label: 'GitHub Codex' },
+  { value: 'codex', label: 'Codex run' },
+  { value: 'claude', label: 'Claude run' },
+  { value: 'agy', label: 'Agy run' },
+];
+export const REVIEW_EFFORTS = {
+  codex: ['medium', 'high', 'xhigh'],
+  claude: ['low', 'medium', 'high', 'xhigh', 'max'],
+  agy: ['low', 'medium', 'high', 'xhigh', 'max'],
+};
+const FIRST = {
+  codex: { model: 'gpt-6-sol', effort: 'medium' },
+  claude: { model: 'opus', effort: 'high' },
+  agy: { model: 'gemini-4-neon-high', effort: 'high' },
+};
+const PROVIDER_LABEL = { codex: 'Codex', claude: 'Claude', agy: 'Agy' };
 /** A model's tier; Codex models name it last (`gpt-6.2-astra`). Mirrors `review::tier`. */
 export function tier(model) {
   if (model === 'fable' || /-astra$/.test(model || '')) return 'top';
@@ -23,8 +38,10 @@ export function reviewFallback(reviewer) {
   const { kind, model } = reviewer;
   if (kind === 'github_codex') return [run('codex', 'gpt-6-sol', 'medium'), run('claude', 'opus', 'high')];
   if (kind === 'codex' || kind === 'claude') return [OTHER[kind][tier(model)]];
+  if (kind === 'agy') return [run('claude', 'opus', 'high')];
   if (kind === 'paired') {
-    const same = run(reviewer.provider === 'claude' ? 'claude' : 'codex', reviewer.model, reviewer.effort);
+    const provider = reviewer.provider === 'claude' || reviewer.provider === 'agy' ? reviewer.provider : 'codex';
+    const same = run(provider, reviewer.model, reviewer.effort);
     return [same, ...reviewFallback(same)];
   }
   return [];
@@ -33,8 +50,8 @@ export function reviewFallback(reviewer) {
 export function reviewerText(reviewer) {
   if (!reviewer) return 'the default';
   if (reviewer.kind === 'github_codex') return 'GitHub Codex';
-  if (reviewer.kind === 'paired') return `Paired ${reviewer.provider === 'claude' ? 'Claude' : 'Codex'} · ${reviewer.model} · ${reviewer.effort}`;
-  return `${reviewer.kind === 'codex' ? 'Codex' : 'Claude'} run · ${reviewer.model} · ${reviewer.effort}`;
+  if (reviewer.kind === 'paired') return `Paired ${PROVIDER_LABEL[reviewer.provider] || 'Codex'} · ${reviewer.model} · ${reviewer.effort}`;
+  return `${PROVIDER_LABEL[reviewer.kind] || 'Claude'} run · ${reviewer.model} · ${reviewer.effort}`;
 }
 export const fallbackText = (list) => (list || []).map(reviewerText).join(', then ');
 export const setByText = (policy) => (policy ? `Set by ${policy.set_by_name}${policy.set_at ? ` · ${new Date(policy.set_at).toLocaleString()}` : ''}` : '');
@@ -43,7 +60,7 @@ export const setByText = (policy) => (policy ? `Set by ${policy.set_by_name}${po
 export function switchKind(current, kind) {
   if (kind === 'github_codex') return { kind };
   const was = current?.kind === 'paired' ? current.provider : current?.kind;
-  const provider = kind === 'paired' ? (was === 'claude' ? 'claude' : 'codex') : kind;
+  const provider = kind === 'paired' ? (was === 'claude' || was === 'agy' ? was : 'codex') : kind;
   const base = was === provider && current.model ? { model: current.model, effort: current.effort } : FIRST[provider];
   return kind === 'paired' ? { kind, provider, ...base } : { kind, ...base };
 }
@@ -61,11 +78,11 @@ export function inheritedPolicy(listing, { scope, repo, lanePolicy }) {
 let modelLists = null;
 /** Model suggestions per provider, fetched once per page load. */
 export function useReviewModels() {
-  const [models, setModels] = useState(modelLists || { codex: [], claude: [] });
+  const [models, setModels] = useState(modelLists || { codex: [], claude: [], agy: [] });
   useEffect(() => {
     if (modelLists) return;
-    Promise.all(['codex-fork', 'claude'].map((p) => api(`/client/session-models?provider=${p}`).then((d) => d.models || []).catch(() => [])))
-      .then(([codex, claude]) => { modelLists = { codex, claude }; setModels(modelLists); });
+    Promise.all(['codex-fork', 'claude', 'agy'].map((p) => api(`/client/session-models?provider=${p}`).then((d) => d.models || []).catch(() => [])))
+      .then(([codex, claude, agy]) => { modelLists = { codex, claude, agy }; setModels(modelLists); });
   }, []);
   return models;
 }
@@ -76,8 +93,7 @@ export function useReviewModels() {
  */
 export function ReviewerEditor({ value, onChange, paired = false, kinds, note }) {
   const models = useReviewModels();
-  const options = kinds === null ? null : kinds || [{ value: 'github_codex', label: 'GitHub Codex' }, { value: 'codex', label: 'Codex run' },
-    { value: 'claude', label: 'Claude run' }, ...(paired ? [{ value: 'paired', label: 'Paired' }] : [])];
+  const options = kinds === null ? null : kinds || [...REVIEWER_KINDS, ...(paired ? [{ value: 'paired', label: 'Paired' }] : [])];
   const provider = value.kind === 'paired' ? value.provider : value.kind;
   const list = models[provider] || [];
   const choices = value.model && !list.includes(value.model) ? [value.model, ...list] : list;
@@ -85,13 +101,13 @@ export function ReviewerEditor({ value, onChange, paired = false, kinds, note })
   return html`<div class="review-editor">
     ${options ? html`<${Seg} label="Reviewer" value=${value.kind} options=${options} onChange=${(kind) => onChange(switchKind(value, kind))} />` : null}
     ${value.kind === 'paired' ? html`<${Seg} label="Paired reviewer provider" value=${value.provider}
-      options=${[{ value: 'codex', label: 'Codex' }, { value: 'claude', label: 'Claude' }]} onChange=${(p) => onChange(setPairedProvider(p))} />` : null}
+      options=${[{ value: 'codex', label: 'Codex' }, { value: 'claude', label: 'Claude' }, { value: 'agy', label: 'Agy' }]} onChange=${(p) => onChange(setPairedProvider(p))} />` : null}
     ${value.kind === 'github_codex' ? html`<p class="sub">GitHub Codex chooses its own model · about 0.05% of a Codex week per review</p>`
       : html`<div class="review-pickers">
         <label><span class="sub">Model</span><select class="inp" value=${value.model} onChange=${(e) => onChange({ ...value, model: e.target.value })}>
           ${choices.map((model) => html`<option value=${model}>${model}</option>`)}</select></label>
         <label><span class="sub">Effort</span><select class="inp" value=${value.effort} onChange=${(e) => onChange({ ...value, effort: e.target.value })}>
-          ${REVIEW_EFFORTS[provider].map((effort) => html`<option value=${effort}>${effort}</option>`)}</select></label>
+          ${(REVIEW_EFFORTS[provider] || []).map((effort) => html`<option value=${effort}>${effort}</option>`)}</select></label>
         <span class="sub">${tier(value.model)} tier</span></div>`}
     ${note ? html`<p class="sub">${note}</p>` : null}
     <p class="sub">If it can't review: ${fallbackText(fallback)}. Set by sm.</p>
