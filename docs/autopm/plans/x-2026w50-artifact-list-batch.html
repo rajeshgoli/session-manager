@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Load the Android artifacts screen without rebuilding each artifact separately</title>
+<!--
+  House format for owner-facing design documents.
+
+  Provenance: the stylesheet is lifted verbatim from
+  docs/working/359_sweep_and_toward_pivot.html, which the owner named as the best of the
+  lot and the standard for this repo. It lives here rather than there because docs/working
+  is deleted at arc close, and a standard that points at an ephemeral file stops existing.
+
+  Structure, per AGENTS.md section 1:
+    - The memo is the owner's entire decision surface, 6-9 printed pages. If a decision is
+      not in the memo, he will not make it.
+    - A FAQ *inside* the memo carries what changed between revisions. It counts against the
+      same page budget.
+    - Appendices are unlimited and must be exhaustive enough that an implementing agent
+      cannot come back with a blocking question.
+    - Present tense throughout. No tombstones. Define every term before using it.
+    - Charts inline wherever one beats a paragraph. Keep the file self-contained: embed
+      images as data URIs, no external stylesheets or scripts.
+    - The memo-dark-mode block at the end of this file adds a screen-only dark theme with
+      a fixed toggle (remembered per browser via localStorage). Keep it at the end of any
+      new memo; print always uses the light palette.
+    - Print stops at the appendix divider by default (memo-print-scope rule in the print
+      block): the memo is what the owner reads on paper. The on-screen "Print: memo only /
+      all" toggle sets <html data-print="all"> for the rare full print.
+-->
+<style>
+:root {
+    --ink:        #0b0b0b;
+    --ink-2:      #52514e;
+    --ink-3:      #8a8880;
+    --surface:    #fcfcfb;
+    --surface-2:  #f4f3f0;
+    --rule:       #e2e1dc;
+    --blue:       #2a78d6;   /* price / entries */
+    --orange:     #eb6834;   /* sweep rungs / attention */
+    --red:        #e34948;   /* stops, death levels */
+    --green:      #008300;   /* targets, recovery */
+    --violet:     #4a3aa7;   /* toward-pivot accents */
+  }
+  html { background: var(--surface); }
+  body {
+    margin: 0 auto; padding: 2.5rem 1.25rem 6rem;
+    max-width: 50rem;
+    color: var(--ink); background: var(--surface);
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: 1.02rem; line-height: 1.55;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  h1, h2, h3, h4, .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  h1 { font-size: 1.55rem; line-height: 1.25; margin: 0 0 .25rem; }
+  h2 { font-size: 1.22rem; margin: 2.4rem 0 .6rem; border-bottom: 2px solid var(--ink); padding-bottom: .25rem; }
+  h3 { font-size: 1.02rem; margin: 1.6rem 0 .4rem; }
+  h4 { font-size: .95rem; margin: 1.2rem 0 .3rem; }
+  p { margin: .55rem 0; }
+  .meta { color: var(--ink-2); font-size: .88rem; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; margin-bottom: 1.6rem; }
+  .meta b { color: var(--ink); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; background: var(--surface-2); padding: .05em .3em; border-radius: 3px; }
+  pre { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .7rem .9rem; overflow-x: auto; font-size: .82rem; line-height: 1.45; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: .8rem 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .86rem; }
+  th { text-align: left; border-bottom: 2px solid var(--ink); padding: .3rem .5rem; vertical-align: bottom; }
+  td { border-bottom: 1px solid var(--rule); padding: .3rem .5rem; vertical-align: top; }
+  tr:last-child td { border-bottom: 1px solid var(--ink-3); }
+  figure { margin: 1.4rem 0; }
+  figcaption { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .84rem; color: var(--ink-2); margin-top: .45rem; line-height: 1.45; }
+  svg, img { max-width: 100%; height: auto; display: block; }
+  .vocab { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem 1rem; font-size: .92rem; }
+  .vocab dt { font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; margin-top: .5rem; }
+  .vocab dd { margin: .1rem 0 0 0; }
+  .callout { border-left: 4px solid var(--blue); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .ruling { border-left: 4px solid var(--green); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .appendix-divider { margin: 3.5rem 0 2rem; border: none; border-top: 4px double var(--ink); }
+  .toc { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; column-count: 2; column-gap: 2rem; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .9rem 1.2rem; }
+  .toc a { color: var(--blue); text-decoration: none; }
+  .toc div { break-inside: avoid; margin: .18rem 0; }
+  a { color: var(--blue); }
+  @media print {
+    /* memo-print-scope: printing stops at the appendix divider. To print appendices too,
+       set <html data-print="all"> (the on-screen "Print: memo only / all" toggle does this). */
+    :root:not([data-print="all"]) .appendix-divider,
+    :root:not([data-print="all"]) .appendix-divider ~ * { display: none !important; }
+    body { font-size: 10.5pt; max-width: none; padding: 0; }
+    h2, h3, h4 { break-after: avoid; }
+    /* memo-print-breaks: `break-inside: avoid` is a trap on anything that can
+       grow past one page — a decision table, a long code block, a ruling. The
+       browser obeys by moving the element to a fresh page, blanking the rest of
+       the current one, and then splits it anyway because it still does not fit.
+       So prose and tables break in place, with orphans/widows holding at least
+       two lines either side of the break, and a table's <thead> repeating on
+       the continuation page. Put the header row in <thead> for that to work. */
+    table { break-inside: auto; }
+    thead { display: table-header-group; }
+    p, li, dd, td, th, pre, .callout, .ruling, .vocab { orphans: 2; widows: 2; }
+    /* Figures keep the avoid: half a diagram on each page is unreadable, and
+       moving a whole figure to its own page is right where a table's move is
+       wrong. A diagram taller than a page still needs capping, but the cap
+       depends on the figure's own layout, so it belongs in the document: give
+       that figure's diagram a print `max-height` a little under the page. */
+    figure { break-inside: avoid; }
+    .toc { column-count: 2; }
+    a { color: var(--ink); text-decoration: none; }
+  }
+</style>
+
+<h1>Auto PM plan — load the artifacts screen without rebuilding each artifact separately</h1>
+<p class="sans"><small>Author: Auto PM, Claude Opus 5.5 <code>ff118955</code> · Experiment <code>x-2026w50-artifact-list-batch</code> · Cycle #2751 · Goal #2170 · 2026-12-07</small></p>
+
+<h2>Memo</h2>
+
+<p><b>The Artifacts screen on Android should load in well under a second instead of 1.6 seconds on average.</b> Today the server builds the screen's list one artifact at a time: for each of the 669 artifacts it opens the artifacts database afresh and runs about fifteen small queries, two of which scan the whole event table. Reading each table once for all artifacts returns the same list in a fraction of the time. The change ships behind a switch and changes nothing on screen, so no yes is needed.</p>
+
+<p><b>Terms.</b> An <i>artifact</i> is a folder of build or experiment output that sm records, freezes to the cold disk and thaws on demand. The <i>Artifacts screen</i> is the Android page that lists them with their state, size, history and "Needs you" items; it fetches the whole list from <code>GET /artifacts</code> when it opens and again every 60 seconds while it stays open (<code>ArtifactsViewModel.kt:48</code>). The web Artifacts page uses the same request. A <i>switch</i> is an on/off setting sm reads live; off means exactly today's behaviour.</p>
+
+<h3>Evidence</h3>
+
+<p>Owner loads of the artifact list, from the activity log (server handler time, web and Android, successful requests):</p>
+<table>
+<thead><tr><th>Week</th><th>Loads</th><th>Days used</th><th>Mean</th></tr></thead>
+<tbody>
+<tr><td>Oct 19 – 25</td><td>139</td><td>7</td><td>0.75 s</td></tr>
+<tr><td>Oct 26 – Nov 1</td><td>57</td><td>7</td><td>0.83 s</td></tr>
+<tr><td>Nov 2 – 8</td><td>47</td><td>6</td><td>0.80 s</td></tr>
+<tr><td>Nov 9 – 15</td><td>23</td><td>7</td><td>2.38 s</td></tr>
+<tr><td>Nov 16 – 22</td><td>17</td><td>5</td><td>0.80 s</td></tr>
+<tr><td>Nov 23 – 29</td><td>41</td><td>6</td><td>1.86 s</td></tr>
+<tr><td>Nov 30 – Dec 6</td><td>41</td><td>7</td><td>1.31 s</td></tr>
+</tbody>
+</table>
+<p>Rajesh opens the screen on most days. Counting a load as a fresh open when no load from the same device came in the previous 90 seconds, there were 191 opens since Oct 26, median 0.89 s and one in ten over 2.3 s. Use is steady, not a burst: every week since Oct 19 has loads on five to seven days.</p>
+
+<p>I timed the cause on the live server, with requests from the server's own machine that the activity log does not record. The full list took 2.0–3.0 s and returned 3.2 MB for 669 artifacts. One artifact's detail took 3.5 ms, and 669 × 3.5 ms accounts for the whole list. Filtering to deleted artifacts only (67 of them) took 0.29 s: the cost scales with the number of artifacts built, not with the size of the response. On a copy of the artifacts database, the per-artifact work breaks down as follows, and reading every table once for all artifacts took 15 ms.</p>
+
+<figure>
+<svg viewBox="0 0 640 210" role="img" aria-label="Time to build the artifact list">
+  <style>.l{font:12px -apple-system,Helvetica,Arial,sans-serif;fill:#52514e}.v{font:12px -apple-system,Helvetica,Arial,sans-serif;fill:#0b0b0b}</style>
+  <text class="l" x="0" y="22">Reopen database, per artifact</text><rect x="230" y="10" width="80" height="16" fill="#eb6834"/><text class="v" x="316" y="22">≈ 400 ms</text>
+  <text class="l" x="0" y="50">Two event-table scans, per artifact</text><rect x="230" y="38" width="56" height="16" fill="#eb6834"/><text class="v" x="292" y="50">≈ 280 ms</text>
+  <text class="l" x="0" y="78">Thaw-rate lookup, per artifact</text><rect x="230" y="66" width="10" height="16" fill="#eb6834"/><text class="v" x="246" y="78">≈ 50 ms</text>
+  <text class="l" x="0" y="106">Other lookups and formatting</text><rect x="230" y="94" width="254" height="16" fill="#8a8880"/><text class="v" x="490" y="106">≈ 1.3 s (rest)</text>
+  <line x1="0" y1="124" x2="640" y2="124" stroke="#e2e1dc"/>
+  <text class="l" x="0" y="150">Today: whole list</text><rect x="230" y="138" width="400" height="16" fill="#e34948"/><text class="v" x="560" y="150" fill="#fff" style="fill:#fff">2.0 s</text>
+  <text class="l" x="0" y="178">With switch on (expected)</text><rect x="230" y="166" width="90" height="16" fill="#008300"/><text class="v" x="326" y="178">≈ 0.3–0.6 s</text>
+  <text class="l" x="0" y="204">Each table read once (measured)</text><rect x="230" y="192" width="3" height="16" fill="#008300"/><text class="v" x="240" y="204">15 ms</text>
+</svg>
+<figcaption>Building the artifact list on the live server (top four bars measured on a copy of the database, totals for 669 artifacts; bottom bars: today's live time, the expected time with the switch on, and the measured time to read every table once). Bars share one scale.</figcaption>
+</figure>
+
+<p>Size, honestly: about one and a half seconds per open, on a screen Rajesh opens about 30 times a week, and it grows with every artifact sm records. It costs about 3 Codex points that would otherwise expire.</p>
+
+<h3>The change</h3>
+<p>With the switch on, the server builds the artifact list from one database connection, reads each artifact table once per artifact folder root, and assembles every artifact from those rows. The response is the same JSON, field for field, as today's. Nothing on screen changes except how long the spinner shows, so there is nothing to mock. Opening a single artifact (<code>GET /artifacts/{name}</code>) and every write are unchanged.</p>
+
+<h3>Path, test and timing</h3>
+<table>
+<tbody>
+<tr><td>Path</td><td><b>Switch, ships alone.</b> Key <code>autopm.artifact-list-batch</code>. Off is today's code path. No rows written or rewritten, no schema change, no messages, no text agents rely on.</td></tr>
+<tr><td>Metric</td><td>Mean milliseconds per owner load of the artifact list, from the activity log. Lower is better; the bar is 25% lower in both weeks. Baseline 1,592 ms (Nov 23 – Dec 6, 83 loads). I predict 0.3–0.6 s, 60–80% lower.</td></tr>
+<tr><td>Guards</td><td>(1) Owner artifact-list loads that fail with a server error, per day: baseline 0. (2) Bug reports that mention artifacts, per day: baseline 0 in the last 14 days, 2 since Oct 14. Plus the built-in ones: any 👎, or Rajesh switching it off.</td></tr>
+<tr><td>Window</td><td>14 days, measured by sm from the committed queries. About 40 loads a week clears the 10-load floor per week.</td></tr>
+<tr><td>Timeline</td><td>Plan review now; build ticket on merge; deploy dark, switch on after a clean dark check; measure 14 days after go-live.</td></tr>
+<tr><td>Lasting side effects</td><td>None. Nothing is stored; the list is rebuilt on every request as today.</td></tr>
+<tr><td>Cost</td><td>One build ticket, Mid tier, Codex <code>gpt-6-sol</code> medium: 3 Codex points. No Claude build points.</td></tr>
+</tbody>
+</table>
+
+<p><b>Collisions.</b> No other agent holds session-manager work today. The managed-artifacts lane (#2155) has one open ticket, #2164, which sets up the backup Mac mini by hand and changes no code; it does not address how the list is built.</p>
+
+<hr class="appendix-divider">
+<h2>Appendices</h2>
+
+<h3>A. Behaviour</h3>
+<p><b>A.1 Today.</b> <code>list</code> (<code>crates/sm-server/src/http/artifacts.rs</code>, the <code>GET /artifacts</code> handler) takes each artifact from <code>store.list(root)</code> and calls <code>svc.store.detail(root, name)</code>, which opens a new connection (<code>Store::open</code> runs <code>schema.sql</code> and two <code>PRAGMA table_info</code> checks), then <code>backup_estimate</code>, <code>markdown_fields</code> and <code>activity::enrich</code>. <code>detail</code> (<code>crates/sm-server/src/managed_artifacts/store.rs</code>) runs, per artifact: the artifact row again; consumers, signals, jobs, inputs and aliases; the newest 50 events (<code>name = ? COLLATE NOCASE</code>, no index on <code>artifact_events</code>); the newest operation for its set and, if in flight, the operations ahead of it; <code>thaw_rate(root)</code>; the missing-input check; dependents; <code>hotcold::is_hot</code> (which reads the artifact row again); <code>needs_you::item</code>; the <code>investigating</code> and <code>size_error</code> meta keys; the <code>cold_days</code> meta key; and the newest <code>report</code> event.</p>
+<p><b>A.2 With the switch on.</b> When <code>switches::is_on("autopm.artifact-list-batch")</code>, read once per request, <code>list</code> builds the same values with one connection for the whole request, opened once through <code>Store::open</code>. For each root it reads, once: the artifacts; consumers, signals, jobs, inputs and aliases for the root; the newest 50 events per artifact name, grouped with SQLite's <code>NOCASE</code> folding exactly as today's per-name query matches; the newest <code>report</code> event per name, by the same rule; the newest operation per set; <code>thaw_rate</code>; and the <code>cold_days</code> meta key. Work that depends on other artifacts' state or on the clock (missing-input check, dependents, <code>is_hot</code>, <code>needs_you::item</code>, operations ahead) may stay per artifact on the shared connection, or be batched, as long as A.3 holds. Row order within every array matches today's <code>ORDER BY</code>; arrays with no <code>ORDER BY</code> today (consumers, signals, inputs, aliases) keep SQLite rowid order, which is what today's queries return. Query-string filters (<code>root</code>, <code>repo</code>, <code>state</code>, <code>epic</code>) apply as today, and the remaining fields of the response (<code>filesystems</code>, <code>recent</code>, <code>backup</code>, <code>epics</code>, <code>needs_you</code>, <code>can_act</code>) are computed as today.</p>
+<p><b>A.3 Equality contract.</b> For the same database contents and the same clock, the JSON body with the switch on equals the body with it off, compared as parsed JSON (key order is free). Fields computed from the current time (<code>hot</code>, needs-you reasons that compare dates) may use one timestamp taken at the start of the request.</p>
+<p><b>A.4 Off equals today.</b> With the switch off, <code>list</code> runs the code on main unchanged. <code>GET /artifacts/{name}</code>, the activity routes and every write path are unchanged in both positions.</p>
+<p><b>A.5 Example.</b> Root <code>/Volumes/data/far</code> holds <code>wf-2102-b</code> (live, 3 events) and <code>WF-2102-B-old</code> (frozen, 60 events, one <code>report</code>). An event row recorded under the name <code>wf-2102-B-OLD</code> belongs to the second artifact in both positions, because both match names with <code>NOCASE</code>; the second artifact's <code>events</code> holds its newest 50 by id, descending, and <code>report</code> is its newest report event. Switch off: 2 artifacts × about 15 queries on 2 new connections. Switch on: one connection and about 10 queries for the root, with the same body.</p>
+
+<h3>B. Tests</h3>
+<p>Through <code>scripts/test-rust-isolated.sh</code>, on a fixture artifacts database built in the test:</p>
+<ol>
+<li><b>Equality:</b> a fixture with at least two roots; live, frozen, deleted, building and unrecorded artifacts; an alias; inputs including a missing and a deleted input; a dependent; consumers with and without <code>last_state</code>; signals; jobs out of insertion order by <code>seq</code>; one artifact with more than 50 events and a <code>report</code>; event names differing only in ASCII case; one in-flight operation with another ahead of it; <code>investigating</code>, <code>size_error</code> and <code>cold_days</code> meta keys. Under a fixed clock, <code>GET /artifacts</code> with the switch on equals the body with it off, as parsed JSON; likewise with each of <code>?state=</code>, <code>?epic=</code> and <code>?root=</code>.</li>
+<li><b>Off equals today:</b> switch off: the handler opens one connection per artifact, as on main (a counter on <code>Store::open</code>, or equivalent instrumentation), and the body equals main's for the fixture.</li>
+<li><b>One connection:</b> switch on: the request opens the store once regardless of artifact count.</li>
+<li><b>Empty root:</b> switch on, a configured root with no artifacts: same body as off.</li>
+</ol>
+<p><b>Speed check, recorded in the PR.</b> On a <code>.backup</code> copy of the live <code>artifacts.db</code>, time the list with a release build, switch off and on, three runs each, on a scratch server with <code>rust_core.runtime_enabled: false</code>. Expect on ≤ 25% of off. This is evidence for the PR, not a test that runs in CI.</p>
+
+<h3>C. Measurement</h3>
+<p>The query files carry no comments: the runner requires the text to begin with <code>SELECT</code> or <code>WITH</code>.</p>
+<p><b>C.1 Metric</b> <code>docs/autopm/metrics/x-2026w50-artifact-list-batch.sql</code>: one row per owner <code>artifact.list</code> (web or Android, status 200), value = handler milliseconds. <code>{"query": "docs/autopm/metrics/x-2026w50-artifact-list-batch.sql", "stat": "mean", "direction": "lower", "min_change_pct": 25}</code>. On Nov 23 – Dec 6 snapshots: n = 83, mean 1,592 ms. The rows include the screen's 60-second reloads; they run the same handler, so the change helps them equally and the mean is not biased.</p>
+<p><b>C.2 Guards.</b> <code>[{"query": "docs/autopm/metrics/x-2026w50-artifact-list-batch.guard-errors.sql", "stat": "per_day", "bad_direction": "higher", "max_worse_pct": 25}, {"query": "docs/autopm/metrics/x-2026w50-artifact-list-batch.guard-bugs.sql", "stat": "per_day", "bad_direction": "higher", "max_worse_pct": 25}]</code>. Both return 0 rows on Nov 23 – Dec 6. With a zero baseline, the measurement contract fails either guard at 2 or more rows per day in a half.</p>
+<p><b>C.3 Why 25%.</b> Reusing one connection and reading the event table once remove about 0.7 s of today's 2.0 s on their own, about 35%; the rest of the per-artifact work (about 1.3 s, A.1) is not timed piece by piece, so I count none of it toward the bar. Weekly means also swing with the server's other load (0.75 s to 2.38 s since Oct 19), which argues against a tighter bar.</p>
+
+<h3>D. Build ticket</h3>
+<p>One ticket, <code>Tier: Mid</code>, Codex <code>gpt-6-sol</code> medium, 3 points. Body: experiment id, switch key, A.1–A.5, the tests in B, the speed check, metric path C.1. No visible change, so no screenshots. Usual workflow: worktree, PR with <code>Closes #N</code>, <code>sm request-review</code>, merge on a clean review, <code>scripts/restart-rust-server.sh</code>, cleanup. Do not turn the switch on.</p>
+
+<h3>E. FAQ</h3>
+<p><b>Why not add an index on the event table?</b> It would cut the two scans (about 0.3 s) but not the repeated connections or the other per-artifact queries, and it changes the live database's schema, which outlasts the switch. Reading each table once removes all three costs and stores nothing.</p>
+<p><b>Why not cache the list?</b> Artifact state changes from jobs, freezes and thaws at any time, and the screen already reloads when an operation changes phase. A cache would need an invalidation rule for every writer. Building the list fast needs none.</p>
+<p><b>Why not send a smaller list?</b> The screen shows each artifact's history and jobs from the list itself, without a second request. Trimming the list would change the app, which needs an app release and screenshots; the server-side change gets most of the gain alone.</p>
+<p><b>What about slow review-doc opens?</b> Last week's change is live and measured by sm on Dec 14. Repeat opens of the same review doc still take about 0.5 s on the live server and the cause is not yet located; that stays an open hypothesis.</p>
+
+<!-- memo-dark-mode: screen-only dark theme + toggle. Print always uses the light palette.
+     The block is self-contained and appended to every memo that uses the house tokens;
+     it only overrides custom properties, so the original stylesheet stays untouched. -->
+<style id="memo-dark-style">
+  :root[data-theme="dark"] {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+  }
+  @media screen and (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+    }
+  }
+  #memo-theme-toggle, #memo-print-toggle {
+    position: fixed; top: .8rem; right: .8rem; z-index: 10;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: .78rem; line-height: 1;
+    color: var(--ink-2); background: var(--surface-2);
+    border: 1px solid var(--rule); border-radius: 999px;
+    padding: .45em .9em; cursor: pointer;
+  }
+  #memo-print-toggle { right: 6.2rem; }
+  #memo-theme-toggle:hover, #memo-print-toggle:hover { color: var(--ink); border-color: var(--ink-3); }
+  @media print {
+    #memo-theme-toggle, #memo-print-toggle { display: none; }
+    :root[data-theme="dark"] {
+      --ink: #0b0b0b; --ink-2: #52514e; --ink-3: #8a8880; --ink2: #52514e;
+      --surface: #fcfcfb; --surface-2: #f4f3f0; --surface2: #f4f3f0;
+      --rule: #e2e1dc;
+      --blue: #2a78d6; --orange: #eb6834; --red: #e34948;
+      --green: #008300; --violet: #4a3aa7;
+    }
+  }
+</style>
+<script>
+(function () {
+  var root = document.documentElement;
+  var KEY = 'memo-theme';
+  var saved = null;
+  if (!window.frameElement) {
+    try { saved = localStorage.getItem(KEY); } catch (e) {}
+    if (saved === 'dark' || saved === 'light') root.setAttribute('data-theme', saved);
+  }
+  function isDark() {
+    return root.getAttribute('data-theme') === 'dark' ||
+      (!root.hasAttribute('data-theme') && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+  var btn = document.createElement('button');
+  btn.id = 'memo-theme-toggle';
+  btn.type = 'button';
+  function label() {
+    btn.textContent = isDark() ? '☀︎ Light' : '☾ Dark';
+  }
+  btn.onclick = function () {
+    var dark = isDark();
+    root.setAttribute('data-theme', dark ? 'light' : 'dark');
+    if (!window.frameElement) {
+      try { localStorage.setItem(KEY, dark ? 'light' : 'dark'); } catch (e) {}
+    }
+    label();
+  };
+  new MutationObserver(label).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', label);
+  label();
+  document.body.appendChild(btn);
+  var pbtn = document.createElement('button');
+  pbtn.id = 'memo-print-toggle';
+  pbtn.type = 'button';
+  function plabel() {
+    pbtn.textContent = root.getAttribute('data-print') === 'all' ? '⎙ Print: all' : '⎙ Print: memo only';
+  }
+  pbtn.onclick = function () {
+    if (root.getAttribute('data-print') === 'all') { root.removeAttribute('data-print'); } else { root.setAttribute('data-print', 'all'); }
+    plabel();
+  };
+  plabel();
+  document.body.appendChild(pbtn);
+})();
+</script>
