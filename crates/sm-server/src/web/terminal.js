@@ -157,6 +157,11 @@ export function agentDocs(agent, now = Date.now()) {
       review: doc.state === 'review_requested' }));
 }
 
+/** Whether inserting a note into this terminal should use bracketed paste (#2765). */
+export function usesBracketedNoteInsert(targetKind, provider) {
+  return targetKind === 'shell' || String(provider || '').toLowerCase() === 'agy';
+}
+
 /** The bar's Docs button: one doc opens it, several open a list (sm#2697). */
 function AgentDocs({ agent, onOpen }) {
   const [open, setOpen] = useState(false);
@@ -381,6 +386,8 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
   };
   const askRef = useRef(openAsk);
   askRef.current = openAsk;
+  const providerRef = useRef(agent?.provider);
+  providerRef.current = agent?.provider;
   useEffect(() => visible ? bus.on('needs-you', () => askRef.current()) : undefined, [visible]);
   // The sidebar's order, for Retire's next row.
   const { order } = switcherGroups((doc && doc.sessions) || [], id, stored(IDLE_KEY, false));
@@ -521,10 +528,16 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       },
       key: (key) => { if (live) send({ type: 'key', key }); focus(); },
       paste: (text) => { if (!live || !shown.current) return false; input(`\x1b[200~${text}\x1b[201~`); focus(); return true; },
-      // Agents get it unbracketed, line breaks as LF (Ctrl-J), which inserts a newline in Claude and Codex
-      // instead of sending. A shell would run each line, so a shell still gets a bracketed paste.
+      // Agents like Claude and Codex get it unbracketed, line breaks as LF (Ctrl-J), which inserts a
+      // newline instead of sending. Shells and agy get a bracketed paste: a shell would run each line,
+      // and agy re-renders per unbracketed character and maps Option-key Unicode like `≤` to cursor moves (#2765).
       type: async (text) => {
-        if (targetKind === 'shell') return control.current.paste(text);
+        if (usesBracketedNoteInsert(targetKind, providerRef.current)) {
+          const payload = targetKind === 'shell'
+            ? text
+            : text.replace(/\r\n?/g, '\n').replaceAll('\x1b', '');
+          return control.current.paste(payload);
+        }
         if (!live || !shown.current) return false;
         const chars = Array.from(text.replace(/\r\n?/g, '\n'));
         for (let i = 0; i < chars.length; i += TYPE_CHUNK_CHARS) {
