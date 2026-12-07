@@ -4207,14 +4207,16 @@ pub(crate) fn agy_pane_shows_active_work(pane: &str) -> bool {
     })
 }
 
-/// Locate the composer body line index (in `pane.lines()`) enclosed between
-/// the bottom-most pair of horizontal `─` composer rules. Returns `None` if
-/// no bottom composer box is present or if the box spans multiple non-empty
-/// lines (e.g. a multi-line user draft).
-fn agy_composer_single_line_index(pane: &str) -> Option<(usize, &str)> {
+/// Locate the composer body lines (index in `pane.lines()` and text) enclosed
+/// between the bottom-most pair of horizontal `─` composer rules. Ignores
+/// trailing blank viewport padding rows so tall panes (e.g. `120x48` after a
+/// browser attach when output only covers the top half) still locate the live
+/// composer. Returns `None` if no bottom composer box is present.
+fn agy_composer_body_lines(pane: &str) -> Option<Vec<(usize, &str)>> {
     let lines: Vec<&str> = pane.lines().collect();
-    let tail_start = lines.len().saturating_sub(24);
-    let rule_indices: Vec<usize> = (tail_start..lines.len())
+    let effective_end = lines.iter().rposition(|line| !line.trim().is_empty())? + 1;
+    let tail_start = effective_end.saturating_sub(24);
+    let rule_indices: Vec<usize> = (tail_start..effective_end)
         .filter(|&idx| agy_line_is_composer_rule(lines[idx].trim()))
         .collect();
     if rule_indices.len() < 2 {
@@ -4225,18 +4227,25 @@ fn agy_composer_single_line_index(pane: &str) -> Option<(usize, &str)> {
     if bottom_rule <= top_rule + 1 || bottom_rule - top_rule > 8 {
         return None;
     }
-    let body_indices: Vec<usize> = (top_rule + 1..bottom_rule)
+    // A real agy composer sits at the bottom of rendered output with only its
+    // status/footer line(s) below it; horizontal rules higher up in output are
+    // not an active composer.
+    let non_blank_below = (bottom_rule + 1..effective_end)
         .filter(|&idx| !lines[idx].trim().is_empty())
-        .collect();
-    if body_indices.len() != 1 {
+        .count();
+    if non_blank_below > 6 {
         return None;
     }
-    let line_idx = body_indices[0];
-    let trimmed = lines[line_idx].trim_start();
+    let body: Vec<(usize, &str)> = (top_rule + 1..bottom_rule)
+        .filter(|&idx| !lines[idx].trim().is_empty())
+        .map(|idx| (idx, lines[idx]))
+        .collect();
+    let (_, first_line) = body.first()?;
+    let trimmed = first_line.trim_start();
     if !(trimmed.starts_with('>') || trimmed.starts_with('›') || trimmed.starts_with('❯')) {
         return None;
     }
-    Some((line_idx, lines[line_idx]))
+    Some(body)
 }
 
 fn agy_composer_text_after_prompt(line: &str) -> Option<&str> {
@@ -4252,22 +4261,32 @@ fn agy_pane_composer_needs_styled_check(pane: &str) -> bool {
     if agy_pane_awaits_approval(pane) || agy_pane_shows_active_work(pane) {
         return false;
     }
-    agy_composer_single_line_index(pane)
-        .and_then(|(_, line)| agy_composer_text_after_prompt(line))
-        .is_some_and(|after| !after.is_empty())
+    agy_composer_body_lines(pane).is_some_and(|body| {
+        body.len() > 1
+            || agy_composer_text_after_prompt(body[0].1).is_some_and(|after| !after.is_empty())
+    })
 }
 
-/// Parse ANSI SGR styling on an `agy` composer line, marking each visible cell
-/// as muted when SGR 2 (dim) OR SGR 90 (bright-black / gray, used by `agy` for
-/// inline placeholder text such as `Auto mode: ...`) is active.
-fn agy_ansi_muted_cells(text: &str) -> Option<Vec<(char, bool)>> {
+#[derive(Debug, Clone, Copy, Default)]
+struct AgyAnsiMuteState {
+    dim: bool,
+    bright_black: bool,
+}
+
+/// Parse ANSI SGR styling on an `agy` composer line, updating `state` so SGR
+/// attributes carried across wrapped lines by `tmux capture-pane -e` stay
+/// accurate. Marks each visible cell as muted when SGR 2 (dim) OR SGR 90
+/// (bright-black / gray, used by `agy` for inline placeholder text such as
+/// `Auto mode: ...`) is active.
+fn agy_ansi_muted_cells_with_state(
+    text: &str,
+    state: &mut AgyAnsiMuteState,
+) -> Option<Vec<(char, bool)>> {
     let mut cells = Vec::new();
     let mut chars = text.chars().peekable();
-    let mut dim = false;
-    let mut bright_black = false;
     while let Some(ch) = chars.next() {
         if ch != '\u{1b}' {
-            cells.push((ch, dim || bright_black));
+            cells.push((ch, state.dim || state.bright_black));
             continue;
         }
         if chars.peek() != Some(&'[') {
@@ -4306,24 +4325,24 @@ fn agy_ansi_muted_cells(text: &str) -> Option<Vec<(char, bool)>> {
         while index < codes.len() {
             match codes[index] {
                 0 => {
-                    dim = false;
-                    bright_black = false;
+                    state.dim = false;
+                    state.bright_black = false;
                     index += 1;
                 }
                 2 => {
-                    dim = true;
+                    state.dim = true;
                     index += 1;
                 }
                 22 => {
-                    dim = false;
+                    state.dim = false;
                     index += 1;
                 }
                 90 => {
-                    bright_black = true;
+                    state.bright_black = true;
                     index += 1;
                 }
                 30..=37 | 39 | 91..=97 => {
-                    bright_black = false;
+                    state.bright_black = false;
                     index += 1;
                 }
                 38 | 48 | 58 => {
@@ -4338,7 +4357,7 @@ fn agy_ansi_muted_cells(text: &str) -> Option<Vec<(char, bool)>> {
                         return None;
                     }
                     if codes[index] == 38 {
-                        bright_black = false;
+                        state.bright_black = false;
                     }
                     index += 2 + component_count;
                 }
@@ -4349,25 +4368,56 @@ fn agy_ansi_muted_cells(text: &str) -> Option<Vec<(char, bool)>> {
     Some(cells)
 }
 
-fn agy_styled_composer_text_is_dim_placeholder(plain_line: &str, styled_line: &str) -> bool {
-    let Some(cells) = agy_ansi_muted_cells(styled_line) else {
-        return false;
-    };
-    let visible: String = cells.iter().map(|(ch, _)| *ch).collect();
-    if visible.trim_end_matches(' ') != plain_line.trim_end_matches(' ') {
+fn agy_styled_composer_body_is_dim_placeholder(
+    body: &[(usize, &str)],
+    styled_lines: &[&str],
+) -> bool {
+    if body.is_empty() {
         return false;
     }
-    let Some(prompt_pos) = cells
-        .iter()
-        .position(|(ch, _)| matches!(ch, '>' | '›' | '❯'))
-    else {
+    if body.len() > 1 && !body.windows(2).all(|w| w[1].0 == w[0].0 + 1) {
         return false;
-    };
-    let content: Vec<&(char, bool)> = cells[prompt_pos + 1..]
-        .iter()
-        .filter(|(ch, _)| !ch.is_whitespace())
-        .collect();
-    !content.is_empty() && content.iter().all(|(_, muted)| *muted)
+    }
+    let mut state = AgyAnsiMuteState::default();
+    let mut any_content = false;
+    for (offset, (line_idx, plain_line)) in body.iter().enumerate() {
+        let Some(styled_line) = styled_lines.get(*line_idx).copied() else {
+            return false;
+        };
+        let Some(cells) = agy_ansi_muted_cells_with_state(styled_line, &mut state) else {
+            return false;
+        };
+        let visible: String = cells.iter().map(|(ch, _)| *ch).collect();
+        if visible.trim_end_matches(' ') != plain_line.trim_end_matches(' ') {
+            return false;
+        }
+        let slice = if offset == 0 {
+            let Some(prompt_pos) = cells
+                .iter()
+                .position(|(ch, _)| matches!(ch, '>' | '›' | '❯'))
+            else {
+                return false;
+            };
+            &cells[prompt_pos + 1..]
+        } else {
+            &cells[..]
+        };
+        let mut line_has_content = false;
+        for (ch, muted) in slice {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if !muted {
+                return false;
+            }
+            line_has_content = true;
+            any_content = true;
+        }
+        if offset == 0 && body.len() > 1 && !line_has_content {
+            return false;
+        }
+    }
+    any_content
 }
 
 pub(crate) fn agy_pane_composer_is_ready(plain_pane: &str, styled_pane: Option<&str>) -> bool {
@@ -4389,22 +4439,22 @@ pub(crate) fn agy_pane_composer_is_ready(plain_pane: &str, styled_pane: Option<&
     {
         return false;
     }
-    let Some((line_idx, plain_line)) = agy_composer_single_line_index(plain_pane) else {
+    let Some(body) = agy_composer_body_lines(plain_pane) else {
         return false;
     };
-    let Some(after) = agy_composer_text_after_prompt(plain_line) else {
-        return false;
-    };
-    if after.is_empty() {
-        return true;
+    if body.len() == 1 {
+        let Some(after) = agy_composer_text_after_prompt(body[0].1) else {
+            return false;
+        };
+        if after.is_empty() {
+            return true;
+        }
     }
     let Some(styled_pane) = styled_pane else {
         return false;
     };
-    let Some(styled_line) = styled_pane.lines().nth(line_idx) else {
-        return false;
-    };
-    agy_styled_composer_text_is_dim_placeholder(plain_line, styled_line)
+    let styled_lines: Vec<&str> = styled_pane.lines().collect();
+    agy_styled_composer_body_is_dim_placeholder(&body, &styled_lines)
 }
 
 pub(crate) fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
@@ -4426,12 +4476,7 @@ pub(crate) fn agy_pane_looks_idle_at_composer(pane: &str) -> bool {
     {
         return false;
     }
-    tail.windows(3).any(|window| {
-        let prompt = window[1].trim_start();
-        agy_line_is_composer_rule(window[0])
-            && (prompt.starts_with('>') || prompt.starts_with('›') || prompt.starts_with('❯'))
-            && agy_line_is_composer_rule(window[2])
-    })
+    agy_composer_body_lines(pane).is_some()
 }
 
 #[cfg(test)]
@@ -7166,7 +7211,98 @@ Gemini 4 Neon (High) · 4.0% ctx
 ────────────────────────────────────────────────────────────────────────────────
 Gemini 4 Neon (High) · 4.0% ctx
 ";
+        let multiline_draft_styled = "\
+\x1b[90m────────────────────────────────────────────────────────────────────────────────\x1b[39m
+\x1b[94m>\x1b[39m line one
+  line two
+\x1b[90m────────────────────────────────────────────────────────────────────────────────\x1b[39m
+Gemini 4 Neon (High) · 4.0% ctx
+";
         assert!(!agy_pane_composer_is_ready(multiline_draft, None));
+        assert!(!agy_pane_composer_is_ready(
+            multiline_draft,
+            Some(multiline_draft_styled)
+        ));
+
+        // Tall pane (e.g. 120x48 after web terminal attach) where output ends
+        // above row 24, leaving >= 24 trailing blank viewport rows (#2771).
+        let trailing_blanks = "\n".repeat(25);
+        let tall_plain = format!(
+            "\
+\n      ▄▀▀▄        Antigravity CLI 1.5.25
+────────────────────────────────────────────────────────────
+> You own #2763 in rajeshgoli/session-manager. Begin
+
+  Queued a live probe. Standing by for the queue completion wake.
+
+────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 9.6% ctx{trailing_blanks}"
+        );
+        let tall_styled = format!(
+            "\
+\n      ▄▀▀▄        Antigravity CLI 1.5.25
+\x1b[90m────────────────────────────────────────────────────────────\x1b[39m
+\x1b[1m\x1b[34m> You own #2763 in rajeshgoli/session-manager. Begin\x1b[0m
+
+  Queued a live probe. Standing by for the queue completion wake.
+
+\x1b[90m────────────────────────────────────────────────────────────────────────────────
+\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m
+\x1b[90m────────────────────────────────────────────────────────────────────────────────
+\x1b[39mGemini 4 Neon (High) · 9.6% ctx{trailing_blanks}"
+        );
+        assert!(agy_pane_composer_needs_styled_check(&tall_plain));
+        assert!(!agy_pane_composer_is_ready(&tall_plain, None));
+        assert!(agy_pane_composer_is_ready(&tall_plain, Some(&tall_styled)));
+
+        let tall_empty_plain = format!("{idle_frame}{trailing_blanks}");
+        assert!(!agy_pane_composer_needs_styled_check(&tall_empty_plain));
+        assert!(agy_pane_composer_is_ready(&tall_empty_plain, None));
+
+        // Narrow terminal where dim placeholder wraps across two lines and tmux
+        // carries SGR 90 across the line break without repeating it.
+        let wrapped_placeholder_plain = "\
+──────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved
+  (shift+tab to cycle)
+──────────────────────────────────────────────────
+Gemini 4 Neon (High) · 4.0% ctx
+";
+        let wrapped_placeholder_styled = "\
+\x1b[90m──────────────────────────────────────────────────
+\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved
+  (shift+tab to cycle)\x1b[39m
+\x1b[90m──────────────────────────────────────────────────
+\x1b[39mGemini 4 Neon (High) · 4.0% ctx
+";
+        assert!(agy_pane_composer_needs_styled_check(
+            wrapped_placeholder_plain
+        ));
+        assert!(agy_pane_looks_idle_at_composer(wrapped_placeholder_plain));
+        assert!(!agy_pane_composer_is_ready(wrapped_placeholder_plain, None));
+        assert!(agy_pane_composer_is_ready(
+            wrapped_placeholder_plain,
+            Some(wrapped_placeholder_styled)
+        ));
+
+        // Horizontal rules high up in scrollback followed by many lines of output
+        // are not an active bottom composer.
+        let stale_rules_above_output = "\
+────────────────────────────────────────────────────────────
+> quoted command
+────────────────────────────────────────────────────────────
+line 1
+line 2
+line 3
+line 4
+line 5
+line 6
+line 7
+";
+        assert!(!agy_pane_composer_is_ready(stale_rules_above_output, None));
+        assert!(!agy_pane_looks_idle_at_composer(stale_rules_above_output));
     }
 
     #[test]
