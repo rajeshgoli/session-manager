@@ -1232,6 +1232,19 @@ async fn start_reserves_claim_and_creates_root_session_and_holder_can_setup() {
 }
 
 #[tokio::test]
+async fn start_launches_agy_agent() {
+    // #2753: board Start refused agy although the New agent dialog offers it.
+    let f = start_fixture();
+    add_goal(&f).await;
+    let body = json!({"repo":REPO,"number":2,"provider":"agy","reasoning_effort":"high"});
+    let (status, result) = owner_request(&f, "POST", "/client/board/start", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let id = result["session_id"].as_str().unwrap();
+    let (_, session) = request(&f.app, "GET", &format!("/sessions/{id}"), None).await;
+    assert_eq!(session["provider"], "agy", "{session}");
+}
+
+#[tokio::test]
 async fn start_drops_reservation_on_failure() {
     let f = start_fixture();
     add_goal(&f).await;
@@ -2009,6 +2022,30 @@ async fn bug_report_starts_agent() {
         )
         .unwrap();
     assert_eq!(holder, id);
+}
+
+#[tokio::test]
+async fn bug_report_starts_agy_agent() {
+    // #2753: the bug button starts every agent type the New agent dialog offers.
+    let f = bug_fixture();
+    let mut body = bug("Agy start refused");
+    body["start"] = json!({"provider": "agy", "reasoning_effort": "high"});
+    let (status, filed) = file(&f, body).await;
+    assert_eq!(status, StatusCode::OK, "{filed}");
+    assert!(filed["start_error"].is_null(), "{filed}");
+    let id = filed["started"]["session_id"].as_str().unwrap();
+    let (_, session) = request(&f.app, "GET", &format!("/sessions/{id}"), None).await;
+    assert_eq!(session["provider"], "agy", "{session}");
+}
+
+#[tokio::test]
+async fn bug_report_refuses_unknown_start_provider() {
+    let f = bug_fixture();
+    let mut body = bug("Unknown provider");
+    body["start"] = json!({"provider": "gemini"});
+    let (status, filed) = file(&f, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{filed}");
+    assert!(f.board.created.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -2017,19 +2017,24 @@ pub(super) fn validate_start(
     })
 }
 
+/// Providers a hand Start, a bug-button Start, or an auto-start may launch:
+/// every agent type the New agent dialog offers (#2753).
+pub(super) fn check_start_provider(provider: &str) -> Result<(), ApiError> {
+    if matches!(provider, "claude" | "codex-fork" | "agy" | "opencode") {
+        Ok(())
+    } else {
+        Err(bad_request(
+            "provider must be claude, codex-fork, agy or opencode",
+        ))
+    }
+}
+
 pub(super) async fn start(
     state: Arc<AppState>,
     payload: StartRequest,
     auto: bool,
 ) -> Result<Value, ApiError> {
-    if !matches!(
-        payload.provider.as_str(),
-        "claude" | "codex-fork" | "opencode"
-    ) {
-        return Err(bad_request(
-            "provider must be claude, codex-fork or opencode",
-        ));
-    }
+    check_start_provider(&payload.provider)?;
     let key = ticket_key(&payload.repo, payload.number)?;
     if let Some(reviewer) = &payload.reviewer {
         crate::review::policy::validate("ticket", reviewer).map_err(bad_request)?;
