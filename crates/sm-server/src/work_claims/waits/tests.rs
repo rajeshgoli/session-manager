@@ -559,3 +559,80 @@ fn sm2611_the_seat_and_ticket_table_migrates_with_its_rows() {
         .unwrap();
     assert_eq!(store.open_waits().unwrap().len(), 2);
 }
+
+#[test]
+fn sm2787_end_job_waits_ends_only_ended_jobs_and_respects_waiter_retired() {
+    let (store, db) = new_store();
+    let dir = directory();
+    let done_job = WaitTarget::Job("job_done00000001".into());
+    let live_job = WaitTarget::Job("job_live00000002".into());
+    store
+        .open_wait(WAITER, &done_job, "restart lock", at(300), at(0))
+        .unwrap();
+    store
+        .open_wait("holder01", &done_job, "restart lock", at(300), at(1))
+        .unwrap();
+    store
+        .open_wait("gone0001", &done_job, "restart lock", at(300), at(2))
+        .unwrap();
+    store
+        .open_wait(WAITER, &live_job, "other job", at(300), at(3))
+        .unwrap();
+    store
+        .open_wait(WAITER, &seat(TARGET), "weights", at(300), at(4))
+        .unwrap();
+    store
+        .open_wait(
+            WAITER,
+            &WaitTarget::External("modal:ap-12".into()),
+            "gpu run",
+            at(300),
+            at(5),
+        )
+        .unwrap();
+
+    // open_job_waits returns only the four queue-job waits.
+    assert_eq!(store.open_job_waits().unwrap().len(), 4);
+
+    // Empty ended map is a no-op.
+    assert!(store
+        .end_job_waits(&BTreeMap::new(), &dir, at(10))
+        .unwrap()
+        .is_empty());
+
+    let ended = BTreeMap::from([(
+        "job_done00000001".to_owned(),
+        EndedJob {
+            text: "sm-2772-restart (job_done00000001) succeeded".into(),
+        },
+    )]);
+    let mut notified = store.end_job_waits(&ended, &dir, at(20)).unwrap();
+    notified.sort();
+    assert_eq!(notified, [WAITER, "holder01"]);
+    assert_eq!(
+        queued(&db, WAITER),
+        ["[sm await] Queue job sm-2772-restart (job_done00000001) succeeded. Your wait on it for \"restart lock\" ended."]
+    );
+    assert_eq!(
+        queued(&db, "holder01"),
+        ["[sm await] Queue job sm-2772-restart (job_done00000001) succeeded. Your wait on it for \"restart lock\" ended."]
+    );
+    assert!(queued(&db, "gone0001").is_empty());
+    assert_eq!(
+        end_reasons(&store),
+        ["job_ended", "job_ended", "waiter_retired"]
+    );
+
+    // The still-running job wait, seat wait, and external wait remain open.
+    let remaining = store.open_waits().unwrap();
+    assert_eq!(remaining.len(), 3);
+    assert_eq!(store.open_job_waits().unwrap().len(), 1);
+
+    // A subsequent full sync pass with the same ended map sends no duplicates.
+    assert!(store
+        .run_wait_endings(&answered(&[]), &ended, &dir, at(25))
+        .unwrap()
+        .is_empty());
+    assert_eq!(queued(&db, WAITER).len(), 1);
+    assert_eq!(queued(&db, "holder01").len(), 1);
+}

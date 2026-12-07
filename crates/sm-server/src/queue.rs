@@ -11,7 +11,10 @@ use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
     thread,
     time::{Duration as StdDuration, Instant},
 };
@@ -2110,7 +2113,7 @@ impl RetainedQueueStore {
                 tx.commit()?;
                 let cancelled = get_queue_job_runtime_conn(&conn, job_id)?
                     .context("cancelled queue job disappeared")?;
-                record_queue_job_completion_notification_conn(
+                let notify_result = record_queue_job_completion_notification_conn(
                     &conn,
                     &cancelled,
                     &cancelled.state,
@@ -2121,7 +2124,9 @@ impl RetainedQueueStore {
                         .context("cancelled job finish time")?,
                     Some(message_queue_db_path),
                     None,
-                )?;
+                );
+                notify_queue_job_terminal();
+                notify_result?;
                 None
             }
         };
@@ -8334,7 +8339,7 @@ fn finish_queue_job_conn_with_policy(
     if changed == 0 {
         return Ok(());
     }
-    record_queue_job_completion_notification_conn(
+    let notify_result = record_queue_job_completion_notification_conn(
         conn,
         job,
         state,
@@ -8342,7 +8347,11 @@ fn finish_queue_job_conn_with_policy(
         &finished_at,
         message_queue_db_path,
         admission_policy,
-    )?;
+    );
+    if conn.is_autocommit() {
+        notify_queue_job_terminal();
+    }
+    notify_result?;
     Ok(())
 }
 
@@ -8478,6 +8487,28 @@ fn record_queue_job_completion_notification_conn(
 pub fn owned_job_terminal_notify() -> &'static tokio::sync::Notify {
     static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
     NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+static QUEUE_JOB_TERMINAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generation counter incremented whenever a queue job commits a terminal state.
+/// Paired with [`queue_job_terminal_notify`] so listeners cannot miss a wake
+/// while running a pass (sm#2787).
+pub fn queue_job_terminal_seq() -> u64 {
+    QUEUE_JOB_TERMINAL_SEQ.load(Ordering::Acquire)
+}
+
+/// Signalled whenever any queue job commits a terminal state so `sm await`
+/// waiters on that job end promptly instead of waiting for the 5-minute claim
+/// sync pass (sm#2787).
+pub fn queue_job_terminal_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+pub(crate) fn notify_queue_job_terminal() {
+    QUEUE_JOB_TERMINAL_SEQ.fetch_add(1, Ordering::Release);
+    queue_job_terminal_notify().notify_waiters();
 }
 
 fn queue_job_completion_notified_at(

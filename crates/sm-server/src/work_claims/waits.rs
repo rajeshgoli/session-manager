@@ -310,6 +310,21 @@ impl WorkClaimStore {
         query_waits(&conn, "WHERE ended_at IS NULL ORDER BY created_at, id", [])
     }
 
+    /// Every open wait on a queue job, oldest first.
+    pub fn open_job_waits(&self) -> Result<Vec<AgentWait>> {
+        let Some(conn) = self.open_read()? else {
+            return Ok(Vec::new());
+        };
+        if !table_exists(&conn, "agent_waits")? {
+            return Ok(Vec::new());
+        }
+        query_waits(
+            &conn,
+            "WHERE ended_at IS NULL AND target_kind = 'job' ORDER BY created_at, id",
+            [],
+        )
+    }
+
     /// Every wait open at some instant after `from`, oldest first, with
     /// when it ended (`None` while open): the board's ticket clock (#2611).
     pub fn waits_since(&self, from: OffsetDateTime) -> Result<Vec<(AgentWait, Option<String>)>> {
@@ -475,15 +490,9 @@ impl WorkClaimStore {
                 )),
                 // Every waiter is told: not every job's end wakes its
                 // notify target (a shell job that ends normally does not).
-                WaitTarget::Job(id) => jobs.get(&id).map(|job| {
-                    (
-                        WaitEnd::JobEnded,
-                        format!(
-                            "[sm await] Queue job {}. Your wait on it for \"{deliverable}\" ended.",
-                            job.text
-                        ),
-                    )
-                }),
+                WaitTarget::Job(id) => jobs
+                    .get(&id)
+                    .map(|job| (WaitEnd::JobEnded, job_ended_message(job, deliverable))),
                 _ => None,
             };
             if ending.is_none() && parse_time(&wait.until_at).is_some_and(|until| until <= now) {
@@ -506,6 +515,64 @@ impl WorkClaimStore {
                 MESSAGE_CATEGORY,
             )?;
             end_wait(&tx, &wait, reason, Some(&message_id), &stamp)?;
+            if !notified.contains(&wait.waiter_session_id) {
+                notified.push(wait.waiter_session_id.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(notified)
+    }
+
+    /// Ends open queue-job waits whose job has ended (`jobs`), or whose waiter
+    /// retired. Runs promptly when a queue job finishes (sm#2787) instead of
+    /// waiting for the 5-minute GitHub claim sync pass. Returns the sessions
+    /// sent a message.
+    pub fn end_job_waits(
+        &self,
+        jobs: &BTreeMap<String, EndedJob>,
+        sessions: &SessionDirectory,
+        now: OffsetDateTime,
+    ) -> Result<Vec<String>> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(mut conn) = self.open_existing()? else {
+            return Ok(Vec::new());
+        };
+        if !table_exists(&conn, "agent_waits")? {
+            return Ok(Vec::new());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stamp = format_time(now);
+        let retired = |id: &str| {
+            sessions
+                .get(id)
+                .is_none_or(|session| session.state == HolderState::Retired)
+        };
+        let mut notified = Vec::new();
+        for wait in query_waits(
+            &tx,
+            "WHERE ended_at IS NULL AND target_kind = 'job' ORDER BY created_at, id",
+            [],
+        )? {
+            let WaitTarget::Job(id) = wait.target() else {
+                continue;
+            };
+            let Some(job) = jobs.get(&id) else {
+                continue;
+            };
+            if retired(&wait.waiter_session_id) {
+                end_wait(&tx, &wait, WaitEnd::WaiterRetired, None, &stamp)?;
+                continue;
+            }
+            let text = job_ended_message(job, &wait.deliverable);
+            let message_id = crate::queue::enqueue_important_in_conn(
+                &tx,
+                &wait.waiter_session_id,
+                &text,
+                MESSAGE_CATEGORY,
+            )?;
+            end_wait(&tx, &wait, WaitEnd::JobEnded, Some(&message_id), &stamp)?;
             if !notified.contains(&wait.waiter_session_id) {
                 notified.push(wait.waiter_session_id.clone());
             }
@@ -563,6 +630,13 @@ impl WorkClaimStore {
         crate::queue::enqueue_important_in_conn(&conn, session_id, &text, MESSAGE_CATEGORY)?;
         Ok(vec![session_id.to_owned()])
     }
+}
+
+fn job_ended_message(job: &EndedJob, deliverable: &str) -> String {
+    format!(
+        "[sm await] Queue job {}. Your wait on it for \"{deliverable}\" ended.",
+        job.text
+    )
 }
 
 /// The waiter's message when this pass found the awaited ticket closed or
