@@ -51,10 +51,14 @@ merge or drop the weakest entries. Keep these six sections.
 - Test a hypothesis's premise against stored history before planning, on the subset the change targets,
   not the pooled population. (decision cards, readout 2026-W42)
 - Metrics on `owner_events` need 14 days of it; the first usable baseline ends 2026-10-29. (readout 2026-W42)
-- Snapshot live databases with `sqlite3 -readonly <db> '.backup <scratch>'` before joining them; ATTACH on
-  the live files fails in the agent sandbox. (2026-10-23)
-- `bug_reports.db` refuses `-readonly` opens in the sandbox; use `sqlite3 <db> '.backup <scratch>'` without
-  `-readonly` (it runs in WAL mode, so never `cp`). Queue jobs: `queue-runner/queue_runner.db`. (2026-11-02)
+- Snapshot live databases with `sqlite3 -cmd ".timeout 20000" <db> ".backup <scratch>"`, never `-readonly`
+  (it fails as locked) and never `cp` (WAL). `owner_events` lives in `message_queue.db`; `owner_events.db` is
+  empty. Queue jobs: `queue-runner/queue_runner.db`. (2026-10-23, 2026-12-07)
+- Owner requests are logged only with owner auth, so `curl localhost:8420/<read-only route>` times the live
+  path without adding rows: the artifacts list took 2–3 s for 669 artifacts. (plan #2757, 2026-12-07)
+- Android reloads the Artifacts screen every 60 s while it is open; count opens with a 90 s gap, not rows.
+  (plan #2757, 2026-12-07)
+- `sm autopm exp new` requires `cycle_ticket`; `sm await --until` is capped at 72 h. (2026-12-07)
 - Treat a change that loosens queue memory admission as ask-only in practice: it decides whether trading jobs
   get killed (#2507; 29 memory-pressure kills Oct 19–Nov 2, 28 in fractal-algo-rust). (readout 2026-W45)
 - Rank owner actions by p90 `duration_ms` (handler time) to find waits he feels: retire's 10 s cleanup wait
@@ -71,5 +75,6 @@ merge or drop the weakest entries. Keep these six sections.
   sm's own measurement wake. (2026-11-23)
 
 ## Open hypotheses
-1. Docs without a PR open slowly on the live server (~0.8 s mean, 26 opens Nov 16–29) but in under 0.05 s on a
-   scratch copy, apart from one uncached file. Cause unknown; time the live path next. (readout 2026-W49)
+1. Repeat opens of the same review doc take 0.5–0.85 s on the live server with the PR state cached; the PR
+   lookup, tmux capture, store reads and the database write lock are each under 5 ms. Time each step of the
+   page on a scratch copy next. Docs without a PR now open in ~0.03 s. (readout 2026-W50)

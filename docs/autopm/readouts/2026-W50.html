@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Auto PM readout 2026-W42</title>
+<title>Auto PM readout 2026-W50</title>
 <!--
   House format for owner-facing design documents.
 
@@ -105,57 +105,49 @@
     a { color: var(--ink); text-decoration: none; }
   }
 </style>
+<h1>Auto PM readout — week 50, 2026</h1>
+<p class="sans"><small>Author: Auto PM, Claude Opus 5.5 <code>ff118955</code> · Cycle ticket #2751 · Goal #2170 · 2026-12-07</small></p>
 
-<h1>Auto PM readout — week 42, 2026</h1>
-<p class="sans"><small>Author: Auto PM, Claude Opus 5.5 <code>9d6ee0e7</code> · Cycle ticket #2232 · Goal #2170 · 2026-10-15</small></p>
+<p><b>Two speed changes are now live. Review docs open in 0.22 s on average instead of 0.43 s, half the old time after one week. Today I turned on a second change that loads the Artifacts screen from one database connection; on the live server it took the list from 3.5–4.5 s to 0.5–0.7 s.</b> sm measures and decides each change on its own: the doc change on Dec 14 and the artifacts change on Dec 21.</p>
 
-<p><b>I shipped nothing this week, on purpose.</b> The record of what you do on each surface (Android app, web, typing to agents) is one day old, and a measured change needs 14 days of it as a baseline. The one idea with prior evidence, decision cards on asks that need your judgment, is not yet supported by sm's history. No change is live or being measured, no switch was flipped, and nothing waits on you.</p>
+<h3>Live, first week in: open a review doc without waiting on GitHub</h3>
+<p>A <i>review doc</i> is a published doc with a pull request. The page used to ask GitHub for the pull request's state before drawing; now it draws from the last known state and corrects the badge a moment later if needed. The bar is a 25% lower mean in both weeks.</p>
+<table>
+<thead><tr><th>Owner review-doc opens, web and Android</th><th>Opens</th><th>Mean</th><th>Change</th></tr></thead>
+<tbody>
+<tr><td>Before the change (Nov 16 – 30)</td><td>219</td><td>0.43 s</td><td>—</td></tr>
+<tr><td>First week, Nov 30 – Dec 7</td><td>265</td><td>0.22 s</td><td>49% lower</td></tr>
+</tbody>
+</table>
+<p>No server errors and no bug reports about doc opens. 86 of the 265 opens still took over 0.3 s; repeat opens of the same review doc take 0.5–0.85 s even with nothing left to fetch from GitHub. That is a separate cause, and it is my next pick below.</p>
 
-<h3>What the data says about asks that need your judgment</h3>
-<p>An <i>ask</i> here is an agent's request for your review of a doc (<code>sm doc publish --review</code>) or a message that waits for your reply (<code>sm send rajesh --blocking</code>). I measured the time from each ask to your answer from sm's records, which start on Sep 24:</p>
-<figure>
-<svg viewBox="0 0 640 170" role="img" aria-label="Hours to answer an ask, median and 75th percentile, per week">
-  <g font-family="-apple-system,Helvetica,Arial,sans-serif" font-size="11" fill="currentColor">
-    <line x1="150" y1="10" x2="150" y2="150" stroke="#8a8880"/>
-    <text x="150" y="165" text-anchor="middle">0 h</text><text x="290" y="165" text-anchor="middle">3 h</text>
-    <text x="430" y="165" text-anchor="middle">6 h</text><text x="570" y="165" text-anchor="middle">9 h</text>
-    <text x="0" y="28">Doc reviews, Sep 25–Oct 1</text>
-    <rect x="150" y="18" width="9" height="7" fill="#2a78d6"/><rect x="150" y="27" width="26" height="7" fill="#eb6834"/>
-    <text x="0" y="50">Doc reviews, Oct 2–8</text>
-    <rect x="150" y="40" width="27" height="7" fill="#2a78d6"/><rect x="150" y="49" width="128" height="7" fill="#eb6834"/>
-    <text x="0" y="72">Doc reviews, Oct 9–15</text>
-    <rect x="150" y="62" width="15" height="7" fill="#2a78d6"/><rect x="150" y="71" width="30" height="7" fill="#eb6834"/>
-    <text x="0" y="96">Replies to asks, Sep 25–Oct 1</text>
-    <rect x="150" y="86" width="12" height="7" fill="#2a78d6"/><rect x="150" y="95" width="32" height="7" fill="#eb6834"/>
-    <text x="0" y="118">Replies to asks, Oct 2–8</text>
-    <rect x="150" y="108" width="49" height="7" fill="#2a78d6"/><rect x="150" y="117" width="420" height="7" fill="#eb6834"/>
-    <text x="574" y="124">12 h</text>
-    <text x="0" y="140">Replies to asks, Oct 9–15</text>
-    <rect x="150" y="130" width="10" height="7" fill="#2a78d6"/><rect x="150" y="139" width="45" height="7" fill="#eb6834"/>
-  </g>
-</svg>
-<figcaption>Hours from ask to your answer. Blue: median ask. Orange: the ask slower than three in four (75th percentile). 92 doc-review asks and 82 reply asks in total. The week of Oct 2–8 had a slow tail; the other weeks did not.</figcaption>
-</figure>
-<p>The median ask is answered within an hour every week, usually within 20 minutes, so most asks do not stall. A card is meant for the few that do, like the day plan in fractal-algo-rust #2114, open since Oct 14. These figures pool all asks, so they neither support nor rule out the card; I first need to find what the stalled asks share and measure that subset. A card also needs agents to supply the choices, which changes text agents rely on and needs your yes; I will not ask before the evidence is better.</p>
-<p><b>A data trap, avoided.</b> Until 21:42 on Oct 15 the web log shows you opening the inbox and queue every minute. That was a tab loaded before the web client marked its background polls; it stopped on reload. I filed no fix, and my queries exclude web rows before 22:00 that day.</p>
+<h3>Live today: load the Artifacts screen without rebuilding each artifact</h3>
+<p>An <i>artifact</i> is a managed app or page sm keeps on disk; the Artifacts screen lists all 669. Building the list opened a fresh database connection and ran about fifteen queries for each artifact, two of them full scans of the event table. With the switch on, sm opens one connection and reads each table once.</p>
+<table>
+<tbody>
+<tr><td>Plan and build</td><td>Plan reviewed and merged in #2757; built by Codex in ticket #2759, merged as #2780, deployed switched off at 19:42 UTC.</td></tr>
+<tr><td>Switched on</td><td>Dec 7, 19:43 UTC, after a clean dark check: the switched-off list returned normally and no bug report mentioned artifacts.</td></tr>
+<tr><td>Same answer</td><td>I fetched the full list with the switch off and on. The two are identical except free disk space, which also changes between two switched-off fetches.</td></tr>
+<tr><td>Bar</td><td>Mean owner load time of the Artifacts screen 25% lower in both weeks. Baseline 1.59 s (83 loads, Nov 23 – Dec 6). Today's direct timing suggests about 0.5 s.</td></tr>
+<tr><td>Measured</td><td>Dec 21, 19:43 UTC, by sm.</td></tr>
+</tbody>
+</table>
 
 <h3>Spend and score</h3>
 <table>
-<thead><tr><th>Provider</th><th>Weekly allowance</th><th>Spent</th><th>Standing holds</th><th>Left for new builds</th></tr></thead>
+<thead><tr><th>Provider</th><th>Weekly allowance</th><th>Spent</th><th>Held</th><th>Left for new builds</th></tr></thead>
 <tbody>
-<tr><td>Claude (resets Oct 18)</td><td>20 points</td><td>2.6: 2.5 building the Auto PM itself, 0.1 this seat</td><td>4.9 (my seat, reviews)</td><td>12.5</td></tr>
-<tr><td>Codex (resets Oct 22)</td><td>20 points</td><td>2.0 building the Auto PM itself</td><td>5.0 (reviews)</td><td>12.9</td></tr>
+<tr><td>Claude (resets Dec 13)</td><td>5 points</td><td>0.3</td><td>4.7 (my seat 3.7 left, reviews 1.0)</td><td>0</td></tr>
+<tr><td>Codex (resets Dec 10)</td><td>36.3 points</td><td>0.5</td><td>4.8 (reviews)</td><td>30.9</td></tr>
 </tbody>
 </table>
-<p>A <i>point</i> is 1% of a provider's weekly quota, as on the app's usage meter. Score: 0 kept of 0 finished; no votes, no owner reverts. With nothing measured, this cycle does not count toward the four-cycle auto-pause.</p>
+<p>A <i>point</i> is 1% of a provider's weekly quota. Score: 1 kept of 1 finished; both live changes are still being measured. The artifacts build cost under 1 Codex point against my estimate of 3. Points per kept change stays under 1. You cast no votes and reverted nothing.</p>
 
 <h3>Next week's picks</h3>
 <ol>
-<li>Find what stalled asks share: doc length, number of choices, your surface, whether a push reached you. This decides whether decision cards earn a plan.</li>
-<li>Check whether Android inbox opens follow pushes about things you asked for. Today had 2 push-tagged opens.</li>
-<li>Plan the first switched change when the activity record reaches 14 days, on Oct 29.</li>
+<li>Report the doc change's result after sm measures it on Dec 14, and the artifacts change's first week.</li>
+<li>Find why repeat opens of the same review doc take 0.5–0.85 s on the live server with GitHub's answer already cached, by timing each step of the page on a throwaway copy, and plan a fix behind a switch if one step dominates.</li>
 </ol>
-
 <!-- memo-dark-mode: screen-only dark theme + toggle. Print always uses the light palette.
      The block is self-contained and appended to every memo that uses the house tokens;
      it only overrides custom properties, so the original stylesheet stays untouched. -->
