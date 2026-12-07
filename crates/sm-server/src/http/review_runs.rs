@@ -427,6 +427,7 @@ pub(super) fn prompt(
 
 const AGY_READONLY_HOOK_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json
+import os
 import shlex
 import sys
 
@@ -439,6 +440,27 @@ ALLOW = json.dumps({"decision": "allow"})
 
 FORBIDDEN_CHARS = (";", "|", "&", "<", ">", "`", "\n", "\r", "\x00")
 FORBIDDEN_SEQS = ("$(", "${")
+GIT_FORBIDDEN_FLAGS = (
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "-c",
+    "--config-env",
+    "--exec-path",
+)
+GIT_FORBIDDEN_PREFIXES = ("--output=", "--exec-path=")
+RG_FORBIDDEN_FLAGS = (
+    "--pre",
+    "--pre-glob",
+    "--hostname-bin",
+    "--hyperlink-format",
+)
+RG_FORBIDDEN_PREFIXES = (
+    "--pre=",
+    "--pre-glob=",
+    "--hostname-bin=",
+    "--hyperlink-format=",
+)
 
 
 def allow_command(cmd: str) -> bool:
@@ -458,6 +480,7 @@ def allow_command(cmd: str) -> bool:
     exe = tokens[0]
     if exe == "git":
         i = 1
+        cwd_real = os.path.realpath(os.getcwd())
         while i < len(tokens):
             tok = tokens[i]
             if tok == "--no-pager":
@@ -465,20 +488,20 @@ def allow_command(cmd: str) -> bool:
             elif tok == "-C":
                 if i + 1 >= len(tokens) or tokens[i + 1].startswith("-"):
                     return False
+                if os.path.realpath(tokens[i + 1]) != cwd_real:
+                    return False
                 i += 2
             else:
                 break
         if i >= len(tokens) or tokens[i] not in ("diff", "log", "show", "status"):
             return False
         for arg in tokens[i + 1:]:
-            if arg in ("--output", "--ext-diff", "-c", "--config-env", "--exec-path"):
-                return False
-            if arg.startswith(("--output=", "--exec-path=")):
+            if arg in GIT_FORBIDDEN_FLAGS or arg.startswith(GIT_FORBIDDEN_PREFIXES):
                 return False
         return True
     if exe == "rg":
         for arg in tokens[1:]:
-            if arg == "--pre" or arg.startswith("--pre="):
+            if arg in RG_FORBIDDEN_FLAGS or arg.startswith(RG_FORBIDDEN_PREFIXES):
                 return False
         return True
     if exe == "ls":
@@ -1289,6 +1312,7 @@ mod tests {
 
         let invoke = |stdin_text: &str| -> Value {
             let mut child = Command::new(&script)
+                .current_dir(&checkout)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1324,11 +1348,12 @@ mod tests {
             assert_eq!(resp["reason"], "Reviewers are read-only");
         }
 
+        let same_checkout_show = format!("git -C {} show HEAD:README.md", checkout.display());
         for allowed_cmd in [
             "git diff main",
             "git --no-pager diff --no-ext-diff abc123..HEAD -- src/lib.rs",
             "git log -n 10 --oneline",
-            "git -C /tmp/wt show HEAD:README.md",
+            same_checkout_show.as_str(),
             "git status --short",
             "rg -n validate_reviewer crates/",
             "ls -la crates/sm-server/src/review",
@@ -1358,8 +1383,16 @@ mod tests {
             "git diff --output=/tmp/out",
             "git diff --output /tmp/out",
             "git diff --ext-diff main",
+            "git diff --textconv main",
             "git -c core.fsmonitor=evil status",
+            "git -C /tmp/other-repo status",
             "rg --pre=sh foo",
+            "rg --pre sh foo",
+            "rg --pre-glob '*.txt' foo",
+            "rg --hostname-bin=./script --hyperlink-format=default foo bar",
+            "rg --hostname-bin ./script foo bar",
+            "rg -e -- --hostname-bin=./script foo bar",
+            "rg --hyperlink-format=default foo bar",
             "rm -rf /tmp/x",
             "python3 -c 'print(1)'",
         ] {
