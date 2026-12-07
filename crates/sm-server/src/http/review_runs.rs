@@ -425,7 +425,7 @@ pub(super) fn prompt(
     Ok(text)
 }
 
-const AGY_READONLY_HOOK_SCRIPT: &str = r#"#!/usr/bin/env python3
+const AGY_READONLY_HOOK_SCRIPT: &str = r##"#!/usr/bin/env python3
 import json
 import os
 import shlex
@@ -463,13 +463,62 @@ RG_FORBIDDEN_PREFIXES = (
 )
 
 
+def has_unsafe_shell_syntax(cmd: str) -> bool:
+    quote = None
+    at_word_start = True
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch in FORBIDDEN_CHARS:
+            return True
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "$":
+                return True
+            if ch == "\\":
+                if i + 1 >= n or cmd[i + 1] in FORBIDDEN_CHARS:
+                    return True
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in (" ", "\t"):
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "'":
+            quote = "'"
+            at_word_start = False
+            i += 1
+            continue
+        if ch == '"':
+            quote = '"'
+            at_word_start = False
+            i += 1
+            continue
+        if ch in ("$", "*", "?", "[", "]", "{", "}", "(", ")", "\\"):
+            return True
+        if at_word_start and ch in ("~", "=", "#", "!"):
+            return True
+        at_word_start = False
+        i += 1
+    return quote is not None
+
+
 def allow_command(cmd: str) -> bool:
     cmd = cmd.strip()
     if not cmd:
         return False
-    if any(ch in cmd for ch in FORBIDDEN_CHARS):
-        return False
     if any(seq in cmd for seq in FORBIDDEN_SEQS):
+        return False
+    if has_unsafe_shell_syntax(cmd):
         return False
     try:
         tokens = shlex.split(cmd, posix=True)
@@ -539,7 +588,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-"#;
+"##;
 
 /// Writes a fail-closed read-only `PreToolUse` hook script outside the worktree
 /// and registers it in `<checkout>/.agents/hooks.json` for `agy` reviews.
@@ -1351,11 +1400,14 @@ mod tests {
         let same_checkout_show = format!("git -C {} show HEAD:README.md", checkout.display());
         for allowed_cmd in [
             "git diff main",
+            "git diff HEAD~1",
             "git --no-pager diff --no-ext-diff abc123..HEAD -- src/lib.rs",
             "git log -n 10 --oneline",
+            "git log --format='%H %s'",
             same_checkout_show.as_str(),
             "git status --short",
             "rg -n validate_reviewer crates/",
+            "rg -g '*.rs' 'foo.*bar$' crates/",
             "ls -la crates/sm-server/src/review",
         ] {
             let resp = invoke(
@@ -1386,7 +1438,19 @@ mod tests {
             "git diff --textconv main",
             "git -c core.fsmonitor=evil status",
             "git -C /tmp/other-repo status",
+            "git diff *",
+            "rg pattern *",
+            "rg pattern ?",
+            "rg pattern [a-z]",
+            "rg {--pre=sh,foo} bar",
+            "rg $FLAG foo",
+            "rg \"$FLAG\" foo",
+            "ls *(e:'touch x':)",
+            "ls ~",
+            "ls =sh",
+            "rg \\--pre=sh foo",
             "rg --pre=sh foo",
+            "rg '--pre=sh' foo",
             "rg --pre sh foo",
             "rg --pre-glob '*.txt' foo",
             "rg --hostname-bin=./script --hyperlink-format=default foo bar",
