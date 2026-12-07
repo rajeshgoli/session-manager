@@ -108,7 +108,6 @@ pub struct TmuxRuntime {
     agy_hooks_dir: PathBuf,
     agy_model_cache_ttl_seconds: u64,
     agy_fallback_models: Vec<String>,
-    agy_state_dir: Option<PathBuf>,
     tmux_native_scrollback: bool,
     tmux_history_limit: Option<u64>,
     prompt_mode: String,
@@ -399,7 +398,6 @@ impl TmuxRuntime {
             agy_hooks_dir,
             agy_model_cache_ttl_seconds: 60,
             agy_fallback_models: Vec::new(),
-            agy_state_dir: None,
             tmux_native_scrollback: config.tmux_native_scrollback.unwrap_or(false),
             tmux_history_limit: config.tmux_history_limit.filter(|value| *value > 0),
             prompt_mode: config
@@ -496,9 +494,6 @@ impl TmuxRuntime {
         runtime.agy_hooks_dir = crate::sessions::expand_home(&config.agy.hooks_dir);
         runtime.agy_model_cache_ttl_seconds = config.agy.model_cache_ttl_seconds;
         runtime.agy_fallback_models = config.agy.fallback_models.clone();
-        runtime.agy_state_dir = crate::sessions::expand_home(&config.paths.state_file)
-            .parent()
-            .map(Path::to_path_buf);
         runtime
     }
 
@@ -2171,46 +2166,14 @@ impl TmuxRuntime {
         let executable =
             resolve_agy_launch_command(&self.agy_command, Path::new(&spec.working_dir))?;
         let executable_str = executable.to_string_lossy().into_owned();
-        let mut parts = executable_command_parts(&executable_str, &self.agy_args);
-        if let Some(settings_path) = self.ensure_agy_session_settings_file()? {
+        let (filtered_args, merged_settings) =
+            prepare_agy_settings_args(&self.agy_args, &spec.working_dir, &self.agy_hooks_dir)?;
+        let mut parts = executable_command_parts(&executable_str, &filtered_args);
+        if let Some(settings_json) = merged_settings {
             parts.push("--settings".to_owned());
-            parts.push(shell_quote_path(&settings_path));
+            parts.push(shell_quote(&settings_json));
         }
         Ok(parts)
-    }
-
-    fn ensure_agy_session_settings_file(&self) -> Result<Option<PathBuf>> {
-        let Some(state_dir) = &self.agy_state_dir else {
-            return Ok(None);
-        };
-        let monitor_script = self.agy_hooks_dir.join("agy_context_monitor.sh");
-        if !monitor_script.is_file() {
-            return Ok(None);
-        }
-        fs::create_dir_all(state_dir)?;
-        let settings_path = state_dir.join("agy-session-settings.json");
-        let body = serde_json::to_vec_pretty(&serde_json::json!({
-            "statusLine": {
-                "type": "command",
-                "command": monitor_script.to_string_lossy(),
-                "enabled": true,
-            }
-        }))?;
-        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = state_dir.join(format!(
-            "agy-session-settings.{}.{}.tmp",
-            std::process::id(),
-            seq
-        ));
-        fs::write(&tmp_path, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(&tmp_path, &settings_path)?;
-        Ok(Some(settings_path))
     }
 
     fn agy_session_models(&self, working_dir: &Path, timeout: Duration) -> Result<Vec<String>> {
@@ -2673,8 +2636,8 @@ impl TmuxRuntime {
     ) -> Result<()> {
         let deadline = Instant::now() + self.initial_brief_ready_timeout;
         let mut directory_trust_accepted = false;
-        let mut claude_trust_seen = false;
-        let mut claude_trust_last_action: Option<Instant> = None;
+        let mut trust_prompt_seen = false;
+        let mut trust_last_action: Option<Instant> = None;
         loop {
             if provider != "opencode" && !self.session_exists(tmux_session)? {
                 return Err(InitialBriefDeliveryError::SessionExited {
@@ -2691,29 +2654,40 @@ impl TmuxRuntime {
                 self.send_key(tmux_session, "Enter")?;
                 directory_trust_accepted = true;
             }
-            if provider == "claude" {
-                if let Some(trust_selected) = self
-                    .capture_pane_text(tmux_session)
-                    .as_deref()
-                    .and_then(claude_directory_trust_selection)
-                {
-                    claude_trust_seen = true;
-                    if self.session_has_attached_clients(tmux_session)? {
-                        bail!("refusing to answer the Claude folder-trust prompt while a tmux client is attached");
+            if matches!(provider, "claude" | "agy") {
+                let selection = self.capture_pane_text(tmux_session).and_then(|pane| {
+                    if provider == "claude" {
+                        claude_directory_trust_selection(&pane)
+                    } else {
+                        agy_directory_trust_selection(&pane)
                     }
-                    if claude_trust_last_action
+                });
+                if let Some(trust_selected) = selection {
+                    trust_prompt_seen = true;
+                    if self.session_has_attached_clients(tmux_session)? {
+                        let label = if provider == "claude" {
+                            "Claude"
+                        } else {
+                            "agy"
+                        };
+                        bail!(
+                            "refusing to answer the {label} folder-trust prompt while a tmux client is attached"
+                        );
+                    }
+                    if trust_last_action
                         .is_none_or(|last| last.elapsed() >= Duration::from_millis(250))
                     {
                         if trust_selected {
                             // Use the same literal submit byte as the brief.
                             self.run_tmux(["send-keys", "-t", tmux_session, "-H", "0d"])?;
                         } else {
-                            self.send_key(tmux_session, "Down")?;
+                            let move_key = if provider == "claude" { "Down" } else { "Up" };
+                            self.send_key(tmux_session, move_key)?;
                         }
                         // Startup can repaint/reset this picker after input.
                         // Re-capture after settling and handle only a picker
                         // still present; confirming it is not proof of readiness.
-                        claude_trust_last_action = Some(Instant::now());
+                        trust_last_action = Some(Instant::now());
                     }
                 }
             }
@@ -2721,7 +2695,7 @@ impl TmuxRuntime {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                if claude_trust_seen {
+                if trust_prompt_seen {
                     return Err(InitialBriefDeliveryError::DirectoryTrustBlocked {
                         provider: provider.to_owned(),
                     }
@@ -3991,6 +3965,251 @@ fn claude_directory_trust_selection(pane: &str) -> Option<bool> {
         Some(true)
     } else {
         None
+    }
+}
+
+/// Identify Antigravity CLI's startup workspace trust picker and whether
+/// `Yes, I trust this folder` is highlighted. Requires the live navigation
+/// footer in the bottom lines and both options so quoted transcript text
+/// cannot trigger startup input.
+fn agy_directory_trust_selection(pane: &str) -> Option<bool> {
+    let non_blank: Vec<&str> = pane
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_blank.is_empty() {
+        return None;
+    }
+    let footer_start = non_blank.len().saturating_sub(3);
+    let footer = &non_blank[footer_start..];
+    let has_nav_footer = footer.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("↑/↓ navigate") || (lower.contains("navigate") && lower.contains("confirm"))
+    });
+    if !has_nav_footer {
+        return None;
+    }
+    let tail_start = non_blank.len().saturating_sub(16);
+    let tail = &non_blank[tail_start..];
+    let has_accessing = tail
+        .iter()
+        .any(|line| line.to_ascii_lowercase().contains("accessing workspace:"));
+    let has_question = tail.iter().any(|line| {
+        line.to_ascii_lowercase()
+            .contains("do you trust the contents of this project?")
+    });
+    if !has_accessing || !has_question {
+        return None;
+    }
+
+    let mut yes_selected = false;
+    let mut yes_unselected = false;
+    let mut no_selected = false;
+    let mut no_unselected = false;
+    for line in tail {
+        let stripped = line.trim_start_matches(['>', '›', '❯']);
+        let selected = stripped.len() != line.len();
+        let label = stripped.trim().to_ascii_lowercase();
+        if label == "yes, i trust this folder" {
+            if selected {
+                yes_selected = true;
+            } else {
+                yes_unselected = true;
+            }
+        } else if label == "no, exit" {
+            if selected {
+                no_selected = true;
+            } else {
+                no_unselected = true;
+            }
+        }
+    }
+
+    if yes_selected && !yes_unselected && no_unselected && !no_selected {
+        Some(true)
+    } else if no_selected && !no_unselected && yes_unselected && !yes_selected {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn push_agy_trusted_workspace(target: &mut Vec<String>, raw_path: &str, base_dir: Option<&Path>) {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let expanded = crate::sessions::expand_home(trimmed);
+    let resolved = if expanded.is_relative() {
+        base_dir.map(|dir| dir.join(&expanded)).unwrap_or(expanded)
+    } else {
+        expanded
+    };
+    if let Ok(canonical) = fs::canonicalize(&resolved) {
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        if !target.contains(&canonical_str) {
+            target.push(canonical_str);
+        }
+    }
+    let resolved_str = resolved.to_string_lossy().into_owned();
+    if !target.contains(&resolved_str) {
+        target.push(resolved_str);
+    }
+}
+
+fn parse_agy_settings_override(
+    raw: &str,
+    base_dir: &Path,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text = if trimmed.starts_with('{') {
+        trimmed.to_owned()
+    } else {
+        let expanded = crate::sessions::expand_home(trimmed);
+        let path = if expanded.is_relative() {
+            base_dir.join(expanded)
+        } else {
+            expanded
+        };
+        fs::read_to_string(path).ok()?
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()?
+        .as_object()
+        .cloned()
+}
+
+/// Build session-only `--settings` JSON for `agy` without mutating global
+/// `~/.gemini/antigravity-cli/settings.json`. Pre-trusts the session's working
+/// directory (and any `--add-dir` workspaces) using canonicalized paths so
+/// automated launches such as paired reviewers do not stall on the folder-trust
+/// prompt, and injects the sm `statusLine` hook when installed.
+fn prepare_agy_settings_args(
+    raw_args: &[String],
+    working_dir: &str,
+    agy_hooks_dir: &Path,
+) -> Result<(Vec<String>, Option<String>)> {
+    let working_dir_path = crate::sessions::expand_home(working_dir.trim());
+    let mut filtered_args = Vec::with_capacity(raw_args.len());
+    let mut base_settings = serde_json::Map::new();
+    let mut saw_unparseable_settings = false;
+    let mut add_dirs = Vec::new();
+
+    let mut idx = 0;
+    while idx < raw_args.len() {
+        let arg = &raw_args[idx];
+        if arg == "--" {
+            filtered_args.extend(raw_args[idx..].iter().cloned());
+            break;
+        }
+        if arg == "--settings" {
+            if let Some(value) = raw_args.get(idx + 1) {
+                if let Some(parsed) = parse_agy_settings_override(value, &working_dir_path) {
+                    for (k, v) in parsed {
+                        base_settings.insert(k, v);
+                    }
+                    idx += 2;
+                    continue;
+                }
+            }
+            saw_unparseable_settings = true;
+            filtered_args.push(arg.clone());
+            if let Some(value) = raw_args.get(idx + 1) {
+                filtered_args.push(value.clone());
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--settings=") {
+            if let Some(parsed) = parse_agy_settings_override(value, &working_dir_path) {
+                for (k, v) in parsed {
+                    base_settings.insert(k, v);
+                }
+            } else {
+                saw_unparseable_settings = true;
+                filtered_args.push(arg.clone());
+            }
+            idx += 1;
+            continue;
+        }
+        if arg == "--add-dir" {
+            filtered_args.push(arg.clone());
+            if let Some(value) = raw_args.get(idx + 1) {
+                add_dirs.push(value.clone());
+                filtered_args.push(value.clone());
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--add-dir=") {
+            add_dirs.push(value.to_owned());
+        }
+        filtered_args.push(arg.clone());
+        idx += 1;
+    }
+
+    if saw_unparseable_settings {
+        return Ok((raw_args.to_vec(), None));
+    }
+
+    let mut trusted_workspaces: Vec<String> = base_settings
+        .get("trustedWorkspaces")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    push_agy_trusted_workspace(&mut trusted_workspaces, working_dir, None);
+    for dir in &add_dirs {
+        push_agy_trusted_workspace(&mut trusted_workspaces, dir, Some(&working_dir_path));
+    }
+    if !trusted_workspaces.is_empty() {
+        base_settings.insert(
+            "trustedWorkspaces".to_owned(),
+            serde_json::Value::Array(
+                trusted_workspaces
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+    }
+
+    if !base_settings.contains_key("statusLine") {
+        let monitor_script = agy_hooks_dir.join("agy_context_monitor.sh");
+        if monitor_script.is_file() {
+            base_settings.insert(
+                "statusLine".to_owned(),
+                serde_json::json!({
+                    "type": "command",
+                    "command": monitor_script.to_string_lossy(),
+                    "enabled": true,
+                }),
+            );
+        }
+    }
+
+    if base_settings.is_empty() {
+        Ok((filtered_args, None))
+    } else {
+        Ok((
+            filtered_args,
+            Some(serde_json::to_string(&serde_json::Value::Object(
+                base_settings,
+            ))?),
+        ))
     }
 }
 
@@ -7708,6 +7927,172 @@ esac
 
     #[cfg(unix)]
     #[test]
+    fn agy_launch_command_pretrusts_workspace_and_merges_settings() {
+        let root = tempfile_path("agy-pretrust");
+        let real_worktree = root.join("real-wt");
+        let symlink_worktree = root.join("link-wt");
+        let extra_dir = root.join("extra-dir");
+        let hooks_dir = root.join("hooks");
+        fs::create_dir_all(&real_worktree).unwrap();
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::create_dir_all(&hooks_dir).unwrap();
+        std::os::unix::fs::symlink(&real_worktree, &symlink_worktree).unwrap();
+        let monitor_script = hooks_dir.join("agy_context_monitor.sh");
+        fs::write(&monitor_script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&monitor_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_agy = root.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let canon_wt = fs::canonicalize(&real_worktree)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canon_extra = fs::canonicalize(&extra_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // 1. Default args: pre-trusts canonical + raw symlink path and includes statusLine.
+        let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+        runtime.agy_command = fake_agy.to_string_lossy().into_owned();
+        runtime.agy_args = vec![
+            "--dangerously-skip-permissions".to_owned(),
+            "--add-dir".to_owned(),
+            extra_dir.to_string_lossy().into_owned(),
+        ];
+        runtime.agy_hooks_dir = hooks_dir.clone();
+
+        let spec = TmuxSessionSpec {
+            session_id: "agy-trust-1".to_owned(),
+            session_credential: None,
+            tmux_session: "sm-rust-agy-trust-1".to_owned(),
+            working_dir: symlink_worktree.to_string_lossy().into_owned(),
+            log_file: root.join("agy.log"),
+            provider: "agy".to_owned(),
+            initial_message: None,
+            force_initial_prompt_stdin: false,
+            claude_session_id: None,
+            model: Some("gemini-4-neon-high".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let cmd = runtime.launch_command(&spec, "argv").unwrap();
+        let settings_marker = "--settings '";
+        let settings_start = cmd
+            .find(settings_marker)
+            .expect("launch command must pass --settings")
+            + settings_marker.len();
+        let settings_end = cmd[settings_start..]
+            .find('\'')
+            .expect("settings arg must be quoted")
+            + settings_start;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&cmd[settings_start..settings_end]).unwrap();
+        let trusted: Vec<&str> = parsed["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(trusted.contains(&canon_wt.as_str()), "{trusted:?}");
+        assert!(
+            trusted.contains(&symlink_worktree.to_string_lossy().as_ref()),
+            "{trusted:?}"
+        );
+        assert!(trusted.contains(&canon_extra.as_str()), "{trusted:?}");
+        assert_eq!(parsed["statusLine"]["type"], "command");
+        assert_eq!(
+            parsed["statusLine"]["command"],
+            monitor_script.to_string_lossy().as_ref()
+        );
+        assert_eq!(parsed["statusLine"]["enabled"], true);
+
+        // 2. Existing inline --settings is preserved and merged without clobbering user keys.
+        let (filtered, merged) = prepare_agy_settings_args(
+            &[
+                "--dangerously-skip-permissions".to_owned(),
+                "--settings".to_owned(),
+                r#"{"colorScheme":"dark","trustedWorkspaces":["/already/trusted"],"statusLine":{"type":"command","command":"/custom/sl","enabled":true}}"#.to_owned(),
+            ],
+            &canon_wt,
+            &hooks_dir,
+        )
+        .unwrap();
+        assert_eq!(filtered, vec!["--dangerously-skip-permissions"]);
+        let merged_json: serde_json::Value = serde_json::from_str(&merged.unwrap()).unwrap();
+        assert_eq!(merged_json["colorScheme"], "dark");
+        assert_eq!(merged_json["statusLine"]["command"], "/custom/sl");
+        let merged_trusted: Vec<&str> = merged_json["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(merged_trusted, vec!["/already/trusted", canon_wt.as_str()]);
+
+        // 3. Unparseable operator --settings is kept intact without emitting a duplicate flag.
+        let raw_bad = vec![
+            "--dangerously-skip-permissions".to_owned(),
+            "--settings".to_owned(),
+            "/nonexistent/agy-settings.json".to_owned(),
+        ];
+        let (kept, none_merged) =
+            prepare_agy_settings_args(&raw_bad, &real_worktree.to_string_lossy(), &hooks_dir)
+                .unwrap();
+        assert_eq!(kept, raw_bad);
+        assert!(none_merged.is_none());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn agy_directory_trust_requires_complete_picker_and_selected_option() {
+        let yes_selected = "\
+Accessing workspace:
+
+/Users/rajesh/worktrees/2965-readout
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+Gemini 4 Carbon (High) · 0% ctx
+";
+        assert_eq!(agy_directory_trust_selection(yes_selected), Some(true));
+
+        let with_spinner = yes_selected.replace("Accessing workspace:", "⣻ Accessing workspace:");
+        assert_eq!(agy_directory_trust_selection(&with_spinner), Some(true));
+
+        let no_selected = yes_selected
+            .replace("> Yes, I trust this folder", "  Yes, I trust this folder")
+            .replace("  No, exit", "> No, exit");
+        assert_eq!(agy_directory_trust_selection(&no_selected), Some(false));
+
+        for changed in [
+            yes_selected.replace("Accessing workspace:", ""),
+            yes_selected.replace("Do you trust the contents of this project?", ""),
+            yes_selected.replace("> Yes, I trust this folder", "  Yes, I trust this folder"),
+            yes_selected.replace("No, exit", "Cancel"),
+            yes_selected.replace("↑/↓ Navigate · enter Confirm", ""),
+            format!(
+                "{yes_selected}\n────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────\nGemini 4 Neon (High) · 1.0% ctx\n"
+            ),
+        ] {
+            assert_eq!(
+                agy_directory_trust_selection(&changed),
+                None,
+                "{changed}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn send_input_for_provider_cleans_up_paste_buffer_on_paste_failure() {
         let (tmux_binary, log_path, temp_dir) = fake_tmux_binary();
         fs::write(
@@ -7752,6 +8137,124 @@ esac
             "failed paste-buffer must delete temporary buffer; log: {lines:?}"
         );
         fs::remove_dir_all(&temp_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_wait_for_initial_brief_readiness_answers_workspace_trust_prompt() {
+        let root = tempfile_path("agy-trust-ready");
+        fs::create_dir_all(&root).unwrap();
+        let state_path = root.join("pane-state.txt");
+        let keys_log = root.join("keys.log");
+        let fake_tmux = root.join("fake-tmux.sh");
+
+        let trust_no = "\
+Accessing workspace:
+
+/Users/rajesh/worktrees/2965-readout
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+  Yes, I trust this folder
+> No, exit
+
+  ↑/↓ Navigate · enter Confirm
+";
+        let trust_yes = trust_no
+            .replace("  Yes, I trust this folder", "> Yes, I trust this folder")
+            .replace("> No, exit", "  No, exit");
+        let ready_pane = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+Gemini 4 Neon (High) · 0% ctx
+";
+        fs::write(root.join("pane_no.txt"), trust_no).unwrap();
+        fs::write(root.join("pane_yes.txt"), trust_yes).unwrap();
+        fs::write(root.join("pane_ready.txt"), ready_pane).unwrap();
+
+        let script = format!(
+            r#"#!/bin/sh
+STATE="{state}"
+KEYS="{keys}"
+ROOT="{root}"
+case "$1" in
+  has-session) exit 0 ;;
+  list-clients) exit 0 ;;
+  capture-pane)
+    s=$(cat "$STATE")
+    cat "$ROOT/pane_${{s}}.txt"
+    exit 0
+    ;;
+  send-keys)
+    shift
+    echo "$@" >> "$KEYS"
+    s=$(cat "$STATE")
+    case "$*" in
+      *" Up"*)
+        if [ "$s" = "no" ]; then echo "yes" > "$STATE"; fi
+        ;;
+      *" -H 0d"*)
+        if [ "$s" = "yes" ]; then echo "ready" > "$STATE"; fi
+        ;;
+    esac
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+            state = state_path.display(),
+            keys = keys_log.display(),
+            root = root.display(),
+        );
+        fs::write(&fake_tmux, script).unwrap();
+        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default())
+            .with_tmux_binary_for_test(fake_tmux.display().to_string());
+        runtime.initial_brief_ready_timeout = Duration::from_secs(3);
+
+        // Starts on "No, exit": must press Up, then CR (0d), then observe ready composer.
+        fs::write(&state_path, "no").unwrap();
+        runtime
+            .wait_for_initial_brief_readiness("sm-agy-trust", "agy")
+            .unwrap();
+        let logged = fs::read_to_string(&keys_log).unwrap();
+        let up_pos = logged.find("Up").expect("expected Up keystroke");
+        let cr_pos = logged.find("-H 0d").expect("expected CR submit");
+        assert!(
+            up_pos < cr_pos,
+            "must select Yes before confirming: {logged}"
+        );
+
+        // Stuck trust prompt times out with DirectoryTrustBlocked.
+        let stuck_tmux = root.join("stuck-tmux.sh");
+        fs::write(
+            &stuck_tmux,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  has-session|list-clients|send-keys) exit 0 ;;\n  capture-pane) cat \"{root}/pane_yes.txt\"; exit 0 ;;\nesac\nexit 0\n",
+                root = root.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stuck_tmux, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut stuck_runtime = TmuxRuntime::from_config(&RustCoreConfig::default())
+            .with_tmux_binary_for_test(stuck_tmux.display().to_string());
+        stuck_runtime.initial_brief_ready_timeout = Duration::from_millis(200);
+        let err = stuck_runtime
+            .wait_for_initial_brief_readiness("sm-agy-stuck", "agy")
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<InitialBriefDeliveryError>(),
+                Some(InitialBriefDeliveryError::DirectoryTrustBlocked { provider }) if provider == "agy"
+            ),
+            "expected DirectoryTrustBlocked(agy), got: {err:#}"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 
     fn position_after(lines: &[&str], needle: &str, start: usize) -> usize {
