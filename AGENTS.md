@@ -54,12 +54,12 @@ and a reason. "Should we delete this?" is not a question for me; "I recommend de
 
 **Match the model to the work.** Ill-defined problems, design authority, and spec authorship take the top tier; well-specified implementation and review the middle; mechanical work — inventory, fixture plumbing, narrow docs — the low. State tier and effort explicitly on every spawn.
 
-| Tier | Claude | Codex |
-|---|---|---|
-| Top | fable, xhigh effort | astra, high effort |
-| Mid | opus 1M, high | terra, high or sol, medium |
-| Low | sonnet 1M, high | luna, high |
-| Local | — | — |
+| Tier | Claude | Codex | Antigravity (agy) |
+|---|---|---|---|
+| Top | fable, xhigh effort | astra, high effort | gemini-4-neon-xhigh |
+| Mid | opus 1M, high | terra, high or sol, medium | gemini-4-neon-high |
+| Low | sonnet 1M, high | luna, high | gemini-4-hydrogen-high |
+| Local | — | — | — |
 
 Local: `sm spawn local`; well-specified fixes whose failure a test reproduces inside the checkout, plus inventory, fixture plumbing, narrow docs and triage. Not bugs that need live reproduction against a running sm. Never spec, design, review or maintainer.
 
