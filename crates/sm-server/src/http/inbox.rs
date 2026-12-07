@@ -785,6 +785,7 @@ fn answered_label(message: &OwnerMessage) -> &'static str {
         Some("claude_prompt") => "You answered in Claude",
         Some("codex_prompt") => "You answered in Codex",
         Some("inbox") => "Answered in the Inbox",
+        Some("doc_review") => "You reviewed the doc",
         Some("resolved") => "sm resolved this",
         Some("superseded") => "A newer alert replaced this",
         _ => "Marked answered",

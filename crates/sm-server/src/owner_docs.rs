@@ -1570,6 +1570,45 @@ impl OwnerDocStore {
         Ok(facts)
     }
 
+    /// Each session's newest posted doc review delivered to it (epoch ms),
+    /// so ordinary messages sent before that review count as answered too.
+    pub fn last_delivered_review_by_session(&self) -> Result<BTreeMap<String, i64>> {
+        let Some(conn) = self.open_read()? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut statement = conn.prepare(
+            "SELECT delivered_to_session_id, submitted_at, posted_at FROM owner_doc_reviews
+             WHERE status = 'posted' AND delivered_to_session_id IS NOT NULL",
+        )?;
+        let mut latest = BTreeMap::<String, i64>::new();
+        for row in statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })? {
+            let (session_id, submitted_at, posted_at) = row?;
+            let to_ms = |ts: &str| {
+                crate::owner_push::parse_ts(ts)
+                    .map(|at| (at.unix_timestamp_nanos() / 1_000_000) as i64)
+            };
+            let Some(at_ms) = [Some(submitted_at.as_str()), posted_at.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter_map(to_ms)
+                .max()
+            else {
+                continue;
+            };
+            latest
+                .entry(session_id)
+                .and_modify(|existing| *existing = (*existing).max(at_ms))
+                .or_insert(at_ms);
+        }
+        Ok(latest)
+    }
+
     /// The doc's review submissions, oldest first.
     /// Read all requested docs in one query, preserving each doc's row order.
     pub fn reviews_for(&self, doc_ids: &[String]) -> Result<BTreeMap<String, Vec<OwnerDocReview>>> {

@@ -470,23 +470,32 @@ function AgentActions({ agent, onSaved, onRetired }) {
 }
 
 /** Hand off… and ⋯, in the Details panel and in the terminal bar. `compact` folds Hand off…
- * into ⋯ for the phone's bar; `small` sizes the buttons for a bar. */
-export function AgentMenus({ agent, onSaved, compact = false, small = false, align }) {
+ * into ⋯; `extra` and `docs` hold bar controls folded into ⋯ when the bar is narrow (#2756). */
+export function AgentMenus({ agent, onSaved, compact = false, small = false, align, extra = [], docs = null }) {
   const [menu, setMenu] = useState(null);
   const live = agent.state !== 'stopped';
   const close = () => setMenu(null);
   const btn = small ? 'btn sm' : 'btn';
-  if (isShell(agent)) return html`<${ShellMenu} shell=${agent} small=${small} align=${align} />`;
+  if (isShell(agent)) return html`<${ShellMenu} shell=${agent} small=${small} align=${align} extra=${extra} />`;
+  const multiDocs = docs && docs.items.length > 1;
   return html`${live && !compact
       ? html`<span class="anchor"><button type="button" class=${btn} data-pop-anchor
           onClick=${() => setMenu(menu === 'handoff' ? null : 'handoff')}>Hand off…</button>
           ${menu === 'handoff' ? html`<${HandoffPopover} agent=${agent} align=${align} onClose=${close} showAskNow=${false} />` : null}</span>`
       : null}
     <span class="anchor"><button type="button" class=${btn} data-pop-anchor aria-label="More"
-      onClick=${() => setMenu(menu === 'more' || (compact && menu) ? null : 'more')}>⋯</button>
+      onClick=${() => setMenu(menu === 'more' || (compact && menu === 'handoff') || (multiDocs && menu === 'docs') ? null : 'more')}>⋯</button>
       ${menu === 'more' ? html`<${MoreMenu} agent=${agent} align=${align} onClose=${close} onSaved=${onSaved}
+        extra=${extra} docs=${docs} onDocs=${multiDocs ? () => setMenu('docs') : null}
         onHandoff=${live && compact ? () => setMenu('handoff') : null} />` : null}
-      ${menu === 'handoff' && compact ? html`<${HandoffPopover} agent=${agent} align=${align} onClose=${close} showAskNow=${false} />` : null}</span>`;
+      ${menu === 'handoff' && compact ? html`<${HandoffPopover} agent=${agent} align=${align} onClose=${close} showAskNow=${false} />` : null}
+      ${menu === 'docs' && multiDocs ? html`<${Popover} align=${align} onClose=${close} className="term-docs-pop">
+        <div class="hidden-shells-head">Docs from ${agent.name}</div>
+        ${docs.items.map((doc) => html`<button type="button" key=${doc.id} class="term-doc"
+          onClick=${() => { close(); docs.onOpen(doc.reader); }}>
+          <span class="term-doc-name">${doc.title}</span>
+          <span class=${`term-doc-fact${doc.review ? ' review' : ''}`}>${doc.fact}</span></button>`)}
+      <//>` : null}</span>`;
 }
 
 function FollowButton({ id, menu = false, onClose }) {
@@ -511,7 +520,7 @@ function FollowButton({ id, menu = false, onClose }) {
     disabled=${busy || !follows} onClick=${toggle}>${following ? menu ? 'Unfollow' : 'Following' : 'Follow'}</button>`;
 }
 
-function MoreMenu({ agent, align, onClose, onSaved, onHandoff }) {
+function MoreMenu({ agent, align, onClose, onSaved, onHandoff, extra = [], docs = null, onDocs = null }) {
   const [asking, setAsking] = useState(false);
   const [editing, setEditing] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -546,7 +555,16 @@ function MoreMenu({ agent, align, onClose, onSaved, onHandoff }) {
     // A fresh Popover, so it re-fits the viewport for the wider editor.
     return html`<${Popover} key=${editing} onClose=${onClose} align=${align}><${Editor} agent=${agent} onSaved=${onSaved} onClose=${onClose} /><//>`;
   }
+  const hasDocsItem = !!(docs && docs.items.length);
+  const hasFolded = hasDocsItem || extra.length > 0;
   return html`<${Popover} onClose=${onClose} align=${align} className="menu">
+    ${hasDocsItem ? (onDocs
+      ? html`<button type="button" onClick=${onDocs}>Docs (${docs.items.length})…</button>`
+      : html`<button type="button" title=${docs.items[0].title}
+          onClick=${() => { onClose(); docs.onOpen(docs.items[0].reader); }}>Doc: ${docs.items[0].title}</button>`) : null}
+    ${extra.map((item) => html`<button type="button" key=${item.label} disabled=${!!item.disabled}
+      onClick=${() => { onClose(); item.onClick(); }}>${item.label}</button>`)}
+    ${hasFolded ? html`<hr class="menu-sep" />` : null}
     ${onHandoff ? html`<button type="button" onClick=${onHandoff}>Hand off…</button>` : null}
     ${agent.state !== 'stopped'
       ? asking
