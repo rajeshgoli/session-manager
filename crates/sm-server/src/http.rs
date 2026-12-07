@@ -8511,7 +8511,7 @@ fn session_obligations_with_inputs(
     let session_records = &inputs.records;
     let live_sessions: BTreeSet<_> = session_records
         .iter()
-        .filter(|session| session.status != "stopped" && !messages::session_ended(session))
+        .filter(|session| !session.is_stopped() && !messages::session_ended(session))
         .map(|session| session.id.as_str())
         .collect();
     // A review request from an agent that has ended waits on nobody.
@@ -8534,6 +8534,7 @@ fn session_obligations_with_inputs(
         &claims,
         docs::doc_browser_base_url(&state.config).as_deref(),
         &ended_sessions,
+        &live_sessions,
     );
     let mut sessions: BTreeMap<String, Value> = projected["sessions"]
         .as_array_mut()
@@ -8627,6 +8628,7 @@ fn project_session_obligations(
     claims: &[crate::work_claims::ClaimView],
     doc_browser_base: Option<&str>,
     ended_sessions: &BTreeSet<String>,
+    live_sessions: &BTreeSet<&str>,
 ) -> Value {
     let mut sessions = BTreeMap::<String, Value>::new();
     for job in jobs
@@ -8700,6 +8702,24 @@ fn project_session_obligations(
                 .or_insert_with(|| new_obligation_entry(requester));
         }
     }
+    // Index live active PR claimants so an open doc review request attributes
+    // its wait to the live PR holder when the recorded author is stopped/ended
+    // or no longer holds the PR, matching `review_wake_recipient` (sm#2777).
+    let mut live_pr_claimants = BTreeMap::<(String, i64), Vec<&str>>::new();
+    for view in claims {
+        if view.claim.kind == "pr"
+            && view.claim.ended_at.is_none()
+            && live_sessions.contains(view.claim.session_id.as_str())
+        {
+            live_pr_claimants
+                .entry((
+                    crate::work_claims::canonical_repo(&view.claim.repo),
+                    view.claim.number,
+                ))
+                .or_default()
+                .push(view.claim.session_id.as_str());
+        }
+    }
     // Docs attach to the session that wrote them, newest publish first.
     let mut docs: Vec<_> = docs.iter().collect();
     docs.sort_by(|a, b| b.published_at.cmp(&a.published_at));
@@ -8712,15 +8732,38 @@ fn project_session_obligations(
             .as_array_mut()
             .unwrap()
             .push(docs::obligation_doc_entry(doc, doc_browser_base));
-        // A review request blocks the author on the owner, until it ends.
-        if doc.state == crate::owner_docs::OwnerDocState::ReviewRequested
-            && !ended_sessions.contains(author)
-        {
-            entry["waiting_on"].as_array_mut().unwrap().push(json!({
-                "kind": "owner_review", "id": doc.doc.id,
-                "label": format!("Owner review · {}", doc.doc.title),
-                "state": "review_requested", "since": doc.published_at,
-            }));
+        // A review request blocks the live PR claimant (when one exists and the
+        // recorded author is not among them) or otherwise the author until it ends.
+        if doc.state == crate::owner_docs::OwnerDocState::ReviewRequested {
+            let wait_target = match doc.doc.pr_number {
+                Some(pr) => {
+                    let key = (crate::work_claims::canonical_repo(&doc.doc.repo), pr);
+                    match live_pr_claimants.get(&key) {
+                        Some(claimants) if !claimants.is_empty() => {
+                            if claimants.contains(&author.as_str()) {
+                                Some(author.as_str())
+                            } else {
+                                Some(claimants[0])
+                            }
+                        }
+                        _ => (!ended_sessions.contains(author)).then_some(author.as_str()),
+                    }
+                }
+                None => (!ended_sessions.contains(author)).then_some(author.as_str()),
+            };
+            if let Some(target) = wait_target {
+                let wait_entry = sessions
+                    .entry(target.to_owned())
+                    .or_insert_with(|| new_obligation_entry(target));
+                wait_entry["waiting_on"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({
+                        "kind": "owner_review", "id": doc.doc.id,
+                        "label": format!("Owner review · {}", doc.doc.title),
+                        "state": "review_requested", "since": doc.published_at,
+                    }));
+            }
         }
     }
     // Active claims, in claim order (sm#1452).
@@ -19505,7 +19548,15 @@ mod tests {
             })
             .collect();
         let start = std::time::Instant::now();
-        let retained = project_session_obligations(&[], &history, &[], &[], None, &BTreeSet::new());
+        let retained = project_session_obligations(
+            &[],
+            &history,
+            &[],
+            &[],
+            None,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
         eprintln!("4000 retained reviews projected in {:?}", start.elapsed());
         let retained_sessions = retained["sessions"].as_array().unwrap();
         assert_eq!(retained_sessions.len(), 8000);
@@ -19521,6 +19572,7 @@ mod tests {
             &[],
             &[],
             None,
+            &BTreeSet::new(),
             &BTreeSet::new(),
         );
         let sessions = projected["sessions"].as_array().unwrap();
@@ -19543,14 +19595,119 @@ mod tests {
         );
         let mut finished = job;
         finished.state = "succeeded".into();
-        assert!(
-            project_session_obligations(&[finished], &[], &[], &[], None, &BTreeSet::new())
-                ["sessions"]
+        assert!(project_session_obligations(
+            &[finished],
+            &[],
+            &[],
+            &[],
+            None,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(is_protected_read_surface("GET", "/session-obligations"));
+    }
+
+    #[test]
+    fn owner_review_wait_attributes_to_live_pr_claimant_when_author_is_stopped_or_superseded() {
+        let doc_summary =
+            |id: &str, pr: Option<i64>, author: &str| crate::owner_docs::OwnerDocSummary {
+                doc: crate::owner_docs::OwnerDoc {
+                    id: id.into(),
+                    repo: "rajeshgoli/fractal-algo-rust".into(),
+                    path: format!("docs/working/{id}.html"),
+                    pr_number: pr,
+                    author_session_id: author.into(),
+                    author_session_name: Some(author.into()),
+                    title: format!("Doc {id}"),
+                    note: None,
+                    retracted_at: None,
+                    created_at: "2026-12-07T00:00:00Z".into(),
+                    updated_at: "2026-12-07T00:00:00Z".into(),
+                },
+                state: crate::owner_docs::OwnerDocState::ReviewRequested,
+                latest_commit_sha: "a".repeat(40),
+                latest_blob_sha: "1".repeat(40),
+                published_at: "2026-12-07T00:05:00Z".into(),
+                publish_count: 1,
+                publisher_ids: BTreeSet::from([author.to_owned()]),
+                review_undelivered: false,
+            };
+        let pr_claim = |pr: i64, session_id: &str| crate::work_claims::ClaimView {
+            claim: crate::work_claims::WorkClaim {
+                id: format!("c-{pr}-{session_id}"),
+                repo: "rajeshgoli/fractal-algo-rust".into(),
+                number: pr,
+                kind: "pr".into(),
+                session_id: session_id.into(),
+                session_name: Some(session_id.into()),
+                parent_session_id: None,
+                source: "explicit".into(),
+                worktree_path: None,
+                branch: None,
+                claimed_at: "2026-12-07T00:01:00Z".into(),
+                ended_at: None,
+                end_reason: None,
+                ended_by_session_id: None,
+                nudged_idle_at: None,
+                managed_worktree: false,
+                base_sha: None,
+                reserved_at: None,
+                check_b_due_at: None,
+            },
+            title: format!("PR #{pr}"),
+            state: "open".into(),
+            url: format!("https://github.com/rajeshgoli/fractal-algo-rust/pull/{pr}"),
+            history_path: format!("/history/fractal-algo-rust/{pr}"),
+        };
+
+        // 1. Stopped author (not retired) + live PR claimant => wait moves to live PR claimant.
+        // 2. Live author who no longer holds the PR + live PR claimant => wait moves to live PR claimant.
+        // 3. Live author co-holding the PR with another live claimant => wait stays on author.
+        // 4. Commit-only doc with no PR => wait stays on author when not ended.
+        let docs = vec![
+            doc_summary("doc-stopped", Some(2964), "tsurugi3"),
+            doc_summary("doc-taken", Some(2965), "oldlive"),
+            doc_summary("doc-coheld", Some(2966), "coauthor"),
+            doc_summary("doc-nopr", None, "solo"),
+        ];
+        let claims = vec![
+            pr_claim(2964, "tsurugi2"),
+            pr_claim(2965, "newlive"),
+            pr_claim(2966, "lead"),
+            pr_claim(2966, "coauthor"),
+        ];
+        let live: BTreeSet<&str> = ["tsurugi2", "oldlive", "newlive", "lead", "coauthor", "solo"]
+            .into_iter()
+            .collect();
+        let projected =
+            project_session_obligations(&[], &[], &docs, &claims, None, &BTreeSet::new(), &live);
+        let waiting_ids = |session_id: &str| -> Vec<String> {
+            projected["sessions"]
                 .as_array()
                 .unwrap()
-                .is_empty()
-        );
-        assert!(is_protected_read_surface("GET", "/session-obligations"));
+                .iter()
+                .find(|s| s["session_id"] == session_id)
+                .map(|s| {
+                    s["waiting_on"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|w| w["kind"] == "owner_review")
+                        .map(|w| w["id"].as_str().unwrap().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(waiting_ids("tsurugi2"), vec!["doc-stopped"]);
+        assert!(waiting_ids("tsurugi3").is_empty());
+        assert_eq!(waiting_ids("newlive"), vec!["doc-taken"]);
+        assert!(waiting_ids("oldlive").is_empty());
+        assert_eq!(waiting_ids("coauthor"), vec!["doc-coheld"]);
+        assert!(waiting_ids("lead").is_empty());
+        assert_eq!(waiting_ids("solo"), vec!["doc-nopr"]);
     }
 
     #[test]

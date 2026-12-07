@@ -1075,6 +1075,20 @@ pub(super) async fn publish_owner_doc(
     } else {
         None
     };
+    let publisher_is_live = !author.is_stopped() && !review::is_retired(&author);
+    let pr_claimants: BTreeSet<String> = match payload.pr_number {
+        Some(pr) => super::claims::work_claim_store(&state)
+            .claims_for_item(&crate::work_claims::canonical_repo(&repo), pr)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|claim| {
+                claim.kind == "pr" && claim.ended_at.is_none() && claim.reserved_at.is_none()
+            })
+            .map(|claim| claim.session_id)
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let publisher_holds_pr = publisher_is_live && pr_claimants.contains(&author.id);
     let published = store.publish_moving(
         PublishOwnerDoc {
             repo,
@@ -1099,10 +1113,26 @@ pub(super) async fn publish_owner_doc(
                 .filter(|root| StdPath::new(root).is_absolute())
                 .map(ToOwned::to_owned),
         },
-        |author_id| {
+        |recorded_author_id| {
+            // A live publisher holding the linked PR takes over authorship when
+            // the recorded author does not hold that PR, keeping Author, review
+            // wakes, and owner_review wait attribution aligned (sm#2777).
+            if publisher_holds_pr && !pr_claimants.contains(recorded_author_id) {
+                return false;
+            }
             // An unreadable session store keeps the recorded author.
-            match state.session_store.get_session(author_id) {
-                Ok(Some(author)) => !review::is_retired(&author),
+            match state.session_store.get_session(recorded_author_id) {
+                Ok(Some(recorded)) => {
+                    if review::is_retired(&recorded) {
+                        false
+                    } else if recorded.is_stopped() {
+                        // A live publisher takes over from a stopped author
+                        // (e.g., crashed session or failed handoff successor).
+                        !publisher_is_live
+                    } else {
+                        true
+                    }
+                }
                 Ok(None) => false,
                 Err(_) => true,
             }
@@ -2856,5 +2886,194 @@ mod tests {
             doc_reader_url(&headers, path()),
             format!("https://127.0.0.1:8420{}", path())
         );
+    }
+
+    #[tokio::test]
+    async fn republish_updates_author_from_stopped_author_or_for_live_pr_claimant() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-doc-republish-author-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        std::fs::write(
+            &state_file,
+            json!({"sessions": [
+                {"id": "tsurugi2", "name": "tsurugi-h2", "friendly_name": "tsurugi-h2",
+                 "provider": "agy", "working_dir": dir, "tmux_session": "tsurugi2",
+                 "status": "idle", "created_at": "2026-12-07T00:00:00Z",
+                 "last_activity": "2026-12-07T00:00:00Z"},
+                {"id": "tsurugi3", "name": "tsurugi-h3", "friendly_name": "tsurugi-h3",
+                 "provider": "agy", "working_dir": dir, "tmux_session": "tsurugi3",
+                 "status": "stopped", "stopped_at": "2026-12-07T00:01:00Z",
+                 "created_at": "2026-12-07T00:00:30Z",
+                 "last_activity": "2026-12-07T00:00:30Z"},
+                {"id": "stopped2", "name": "stopped-other", "friendly_name": "stopped-other",
+                 "provider": "agy", "working_dir": dir, "tmux_session": "stopped2",
+                 "status": "stopped", "stopped_at": "2026-12-07T00:01:00Z",
+                 "created_at": "2026-12-07T00:00:30Z",
+                 "last_activity": "2026-12-07T00:00:30Z"},
+                {"id": "livehold", "name": "live-holder", "friendly_name": "live-holder",
+                 "provider": "agy", "working_dir": dir, "tmux_session": "livehold",
+                 "status": "idle", "created_at": "2026-12-07T00:00:00Z",
+                 "last_activity": "2026-12-07T00:00:00Z"},
+                {"id": "bystandr", "name": "live-bystander", "friendly_name": "live-bystander",
+                 "provider": "agy", "working_dir": dir, "tmux_session": "bystandr",
+                 "status": "idle", "created_at": "2026-12-07T00:00:00Z",
+                 "last_activity": "2026-12-07T00:00:00Z"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = dir.join("queue.db").display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let pr = DocPullRequest {
+            node_id: "PR_2964".into(),
+            state: "open".into(),
+            head_sha: "b".repeat(40),
+            url: "https://github.com/acme/widgets/pull/2964".into(),
+        };
+        let source = Arc::new(PrSource {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Ok(pr)),
+        });
+        let state = Arc::new(AppState::new(config).with_owner_doc_source(source));
+        let store = owner_doc_store(&state);
+        // Simulate a failed deferred handoff that left authorship on stopped tsurugi-h3.
+        let initial = store
+            .publish(
+                PublishOwnerDoc {
+                    repo: "acme/widgets".into(),
+                    path: "docs/working/2950_lineage_review.html".into(),
+                    pr_number: Some(2964),
+                    session_id: "tsurugi3".into(),
+                    session_name: Some("tsurugi-h3".into()),
+                    title: "Lineage review".into(),
+                    note: None,
+                    commit_sha: "a".repeat(40),
+                    blob_sha: git_blob_sha(b"# Decision memo\n\nBuy.\n"),
+                    review_requested: true,
+                    checkout_root: None,
+                },
+                |_| true,
+            )
+            .unwrap()
+            .doc;
+        let post = |session_id: &str, commit_sha: String, review: bool| {
+            let state = state.clone();
+            let session_id = session_id.to_owned();
+            async move {
+                let peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+                publish_owner_doc(
+                    State(state),
+                    ConnectInfo(peer),
+                    HeaderMap::new(),
+                    Json(PublishOwnerDocRequest {
+                        repo: "acme/widgets".into(),
+                        path: "docs/working/2950_lineage_review.html".into(),
+                        commit_sha,
+                        session_id,
+                        pr_number: Some(2964),
+                        title: Some("Lineage review".into()),
+                        note: None,
+                        review,
+                        checkout_root: None,
+                    }),
+                )
+                .await
+                .unwrap()
+                .0
+            }
+        };
+
+        // Another stopped session republishing does not churn authorship away from a stopped author.
+        let kept_stopped = post("stopped2", "1".repeat(40), false).await;
+        assert_eq!(kept_stopped["author_session_id"], "tsurugi3");
+
+        // Live tsurugi-h2 republishing with --review takes over from stopped tsurugi-h3.
+        let taken = post("tsurugi2", "b".repeat(40), true).await;
+        assert_eq!(taken["id"], initial.id);
+        assert_eq!(taken["author_session_id"], "tsurugi2");
+        assert_eq!(taken["author_session_name"], "tsurugi-h2");
+        assert_eq!(taken["state"], "review_requested");
+
+        // Obligations attribute the pending owner_review wait to tsurugi-h2,
+        // and review_wake_recipient routes the review wake to tsurugi-h2.
+        let obligations = super::session_obligations(&state).unwrap();
+        let h2 = obligations["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == "tsurugi2")
+            .unwrap();
+        assert!(h2["waiting_on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "owner_review" && item["id"] == initial.id));
+        let updated_doc = store.get(&initial.id).unwrap().unwrap();
+        assert_eq!(
+            review::review_wake_recipient(&state, &updated_doc).as_deref(),
+            Some("tsurugi2")
+        );
+
+        // Another live session that does NOT hold the PR keeps live author tsurugi-h2.
+        let kept_live = post("bystandr", "c".repeat(40), false).await;
+        assert_eq!(kept_live["author_session_id"], "tsurugi2");
+
+        // When live-holder takes over the PR claim (ending tsurugi-h2's claim)
+        // and republishes, authorship moves to live-holder.
+        let claims_store = super::claims::work_claim_store(&state);
+        let dir_sessions = super::claims::session_directory(&state).unwrap();
+        let gh = crate::work_claims::GhItem {
+            kind: crate::work_claims::WorkKind::Pr,
+            title: "Lineage review".into(),
+            state: "open".into(),
+            state_reason: None,
+            is_draft: false,
+            url: "https://github.com/acme/widgets/pull/2964".into(),
+            head_ref: None,
+            head_sha: Some("d".repeat(40)),
+            closed_at: None,
+            merged_at: None,
+            closing_refs: None,
+        };
+        let take_result = claims_store
+            .claim_explicit(
+                &crate::work_claims::ClaimRequest {
+                    repo: "acme/widgets".into(),
+                    number: 2964,
+                    kind: crate::work_claims::WorkKind::Pr,
+                    claimant: dir_sessions.get("livehold").unwrap().clone(),
+                    source: crate::work_claims::ClaimSource::Explicit,
+                    take: true,
+                    worktree_path: None,
+                    branch: None,
+                    tickets: Vec::new(),
+                    reserve: false,
+                },
+                Ok(BTreeMap::from([(
+                    2964,
+                    crate::work_claims::ItemFetch::Found(Box::new(gh)),
+                )])),
+                &dir_sessions,
+            )
+            .unwrap();
+        assert!(matches!(
+            take_result.outcome,
+            crate::work_claims::ClaimOutcome::Claimed { .. }
+        ));
+        let moved_to_pr_holder = post("livehold", "d".repeat(40), true).await;
+        assert_eq!(moved_to_pr_holder["author_session_id"], "livehold");
+        assert_eq!(moved_to_pr_holder["author_session_name"], "live-holder");
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
