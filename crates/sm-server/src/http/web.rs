@@ -301,7 +301,10 @@ mod tests {
         // handoff) adds ~1 KiB.
         // Agy Quick Start preset cards, board lane ConfigFields, and notes
         // provider option (#2745) add ~1.1 KiB.
-        const BUDGET: usize = 556 * 1024;
+        // main at 7f702448 had reached 562.5 KiB unbudgeted after terminal bar
+        // folding (#2756); disabling xterm normal reflow on scrollback: 0 (#2758)
+        // adds ~0.2 KiB.
+        const BUDGET: usize = 564 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",
