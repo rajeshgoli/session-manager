@@ -894,6 +894,32 @@ impl OwnerDocStore {
         Ok(())
     }
 
+    /// Reverse a failed handoff whose successor never started: return every
+    /// document and assigned review still attributed to `successor_id` back to
+    /// `predecessor_id`, regardless of whether the review request stayed open.
+    pub fn rollback_hand_off(
+        &self,
+        successor_id: &str,
+        predecessor_id: &str,
+        predecessor_name: &str,
+    ) -> Result<()> {
+        if !self.db_path.exists() {
+            return Ok(());
+        }
+        let conn = self.open_write()?;
+        conn.execute(
+            "UPDATE owner_docs SET author_session_id = ?2, author_session_name = ?3
+              WHERE author_session_id = ?1 AND retracted_at IS NULL",
+            params![successor_id, predecessor_id, predecessor_name],
+        )?;
+        conn.execute(
+            "UPDATE owner_doc_reviews SET assigned_session_id = ?2
+              WHERE assigned_session_id = ?1",
+            params![successor_id, predecessor_id],
+        )?;
+        Ok(())
+    }
+
     /// No review needed: clears the latest publish's open review request.
     /// Returns whether a request was cleared.
     pub fn dismiss_review(&self, doc_id: &str) -> Result<bool> {

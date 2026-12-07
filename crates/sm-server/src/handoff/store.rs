@@ -652,6 +652,29 @@ impl SessionStore {
                 self.queue_handoff_message(state, session_id, &reminder, runtime)?;
                 Ok(true)
             }
+            Some(Ok(record))
+                if record.state == HandoffPhase::Failed
+                    && record.successor_session_id.is_none()
+                    && used_percentage >= context.policy.threshold_percent
+                    && record.failed_at.as_deref().is_some_and(|failed_at| {
+                        OffsetDateTime::parse(failed_at.trim(), &Rfc3339).is_ok_and(|at| {
+                            OffsetDateTime::now_utc() - at
+                                >= time::Duration::seconds(
+                                    policy::FAILED_HANDOFF_REASK_COOLDOWN_SECS,
+                                )
+                        })
+                    }) =>
+            {
+                self.ask_handoff(
+                    state,
+                    session_id,
+                    &AskReason::Context {
+                        percent: used_percentage,
+                    },
+                    runtime,
+                )?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -663,7 +686,7 @@ impl SessionStore {
     /// Switching the policy off withdraws any ask. A change that leaves an
     /// already-off policy off does not, so editing the defaults never undoes
     /// Hand off now on an agent whose policy was off to begin with.
-    fn recheck_handoff_policy(
+    pub(super) fn recheck_handoff_policy(
         &self,
         state: &mut Value,
         session_id: &str,
@@ -738,7 +761,7 @@ impl SessionStore {
     }
 
     /// Record state `asked` and queue D.1.
-    fn ask_handoff(
+    pub(super) fn ask_handoff(
         &self,
         state: &mut Value,
         session_id: &str,
@@ -1581,5 +1604,57 @@ mod tests {
             work.subagents,
             Some(vec!["agy-subagent (research)".to_owned()])
         );
+    }
+
+    #[test]
+    fn failed_rolled_back_handoff_reasks_after_cooldown_when_above_threshold() {
+        let store = store("failed-cooldown");
+        let recent = now_rfc3339();
+        let old = (OffsetDateTime::now_utc()
+            - time::Duration::seconds(policy::FAILED_HANDOFF_REASK_COOLDOWN_SECS + 30))
+        .format(&Rfc3339)
+        .unwrap();
+        {
+            let mut state = store.load_raw_json_value().unwrap();
+            let sessions = ensure_sessions_array_mut(&mut state).unwrap();
+            let agent = session_object_mut(sessions, "agent001").unwrap();
+            agent.insert(
+                policy::STATE_KEY.to_owned(),
+                json!({
+                    "state": "failed",
+                    "trigger": "context",
+                    "failed_at": recent,
+                    "successor_session_id": null,
+                    "error": "transient failure"
+                }),
+            );
+            store.write_raw_json_value(&state).unwrap();
+        }
+        // Within cooldown: must not re-ask yet.
+        sample(&store, "agent001", 40.0);
+        let handoff = store
+            .get_session("agent001")
+            .unwrap()
+            .unwrap()
+            .handoff
+            .unwrap();
+        assert_eq!(handoff["state"], "failed");
+
+        // Past cooldown: context sample above threshold re-asks cleanly.
+        {
+            let mut state = store.load_raw_json_value().unwrap();
+            let sessions = ensure_sessions_array_mut(&mut state).unwrap();
+            let agent = session_object_mut(sessions, "agent001").unwrap();
+            agent["handoff"]["failed_at"] = json!(old);
+            store.write_raw_json_value(&state).unwrap();
+        }
+        sample(&store, "agent001", 42.0);
+        let handoff = store
+            .get_session("agent001")
+            .unwrap()
+            .unwrap()
+            .handoff
+            .unwrap();
+        assert_eq!(handoff["state"], "asked");
     }
 }

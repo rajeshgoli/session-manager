@@ -36,6 +36,25 @@ const CODEX_REVIEW_FLOOR_PERCENT: f64 = 50.0;
 /// points after the ask, never later than the cap (spec Appendix C.2).
 const REMINDER_STEP_PERCENT: f64 = 10.0;
 const REMINDER_CAP_PERCENT: f64 = 90.0;
+
+/// Automatic retries for a provably-unsubmitted deferred handoff launch while
+/// the predecessor stays idle with no new turns (initial attempt + 2 retries).
+pub const MAX_DEFERRED_LAUNCH_RETRIES: u32 = 2;
+/// Backoff delays (in seconds) before retry #1 and retry #2.
+pub const DEFERRED_LAUNCH_RETRY_BACKOFFS_SECS: [i64; 2] = [15, 45];
+/// Cooldown after a rolled-back failed handoff before context-threshold checks
+/// re-ask a predecessor that kept working above threshold.
+pub const FAILED_HANDOFF_REASK_COOLDOWN_SECS: i64 = 600;
+
+pub fn deferred_launch_retry_backoff_secs(retry_count: u32) -> Option<i64> {
+    DEFERRED_LAUNCH_RETRY_BACKOFFS_SECS
+        .get(retry_count as usize)
+        .copied()
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
 const DEFAULT_FIELDS: [&str; 7] = [
     "providers",
     "threshold_percent",
@@ -632,6 +651,20 @@ pub struct HandoffRecord {
     pub failed_at: Option<String>,
     #[serde(default)]
     pub completeness_warned_at: Option<String>,
+    /// Idle boundary when `claim_handoff_start` began spawning/transferring.
+    /// Activity after this timestamp proves the predecessor resumed work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_started_at: Option<String>,
+    /// Number of automatic deferred-launch retries already attempted.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub launch_retry_count: u32,
+    /// Earliest timestamp for the next automatic deferred-launch retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<String>,
+    /// Launch id already inspected and found non-recoverable in `failed` state,
+    /// so the 2-second sweeper does not re-probe fail-closed launches forever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_checked_launch_id: Option<String>,
 }
 
 impl HandoffRecord {
@@ -648,6 +681,10 @@ impl HandoffRecord {
             error: None,
             failed_at: None,
             completeness_warned_at: None,
+            transfer_started_at: None,
+            launch_retry_count: 0,
+            next_retry_at: None,
+            recovery_checked_launch_id: None,
         }
     }
 
