@@ -609,12 +609,20 @@ fn remove_entry_no_follow(path: &FsPath) -> Result<()> {
 /// hook script outside the worktree, and registers only that trusted hook in
 /// `<checkout>/.agents/hooks.json`.
 fn write_agy_readonly_hook(checkout: &FsPath, hook_dir: &FsPath) -> Result<PathBuf> {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(hook_dir)?;
     let script_path = hook_dir.join("agy_readonly_hook.py");
     let script_tmp = hook_dir.join("agy_readonly_hook.py.tmp");
-    fs::write(&script_tmp, AGY_READONLY_HOOK_SCRIPT)?;
-    fs::set_permissions(&script_tmp, fs::Permissions::from_mode(0o700))?;
+    remove_entry_no_follow(&script_tmp)?;
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&script_tmp)?;
+        file.write_all(AGY_READONLY_HOOK_SCRIPT.as_bytes())?;
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
     fs::rename(&script_tmp, &script_path)?;
 
     // Discard any repository-supplied hooks, MCP configs, plugins, or sidecars
@@ -633,6 +641,7 @@ fn write_agy_readonly_hook(checkout: &FsPath, hook_dir: &FsPath) -> Result<PathB
         }
         for untrusted in [
             "hooks.json",
+            "hooks.json.tmp",
             "mcp_config.json",
             "plugins.json",
             "sidecars.json",
@@ -659,7 +668,14 @@ fn write_agy_readonly_hook(checkout: &FsPath, hook_dir: &FsPath) -> Result<PathB
         }
     });
     let hooks_tmp = agents_dir.join("hooks.json.tmp");
-    fs::write(&hooks_tmp, serde_json::to_vec_pretty(&hooks)?)?;
+    remove_entry_no_follow(&hooks_tmp)?;
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&hooks_tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(&hooks)?)?;
+    }
     fs::rename(&hooks_tmp, &hooks_path)?;
     Ok(script_path)
 }
@@ -750,7 +766,11 @@ fn prepare(
     if run.provider == "agy" {
         fs::write(
             dir.join("prompt.md"),
-            format!("{}\n\n{review_prompt}", review::RUBRIC.trim_end()),
+            format!(
+                "{}\n\n{review_prompt}\nNote: executable workspace configs under `.agents`/`.agent`/`_agents`/`_agent` are sanitized in this review checkout; inspect committed PR changes with `git diff {} {head}` and `git show {head}:<path>`.\n",
+                review::RUBRIC.trim_end(),
+                run.merge_base,
+            ),
         )?;
         write_agy_readonly_hook(&run.checkout, &dir)?;
     } else {
@@ -1410,10 +1430,13 @@ mod tests {
             script.to_string_lossy().as_ref()
         );
 
-        // A symlinked .agents root in a PR must be replaced without writing into its target.
+        // A symlinked .agents root or .agents/hooks.json.tmp in a PR must be
+        // replaced without writing into its target.
         let outside = dir.join("outside");
+        let outside_file = outside.join("sentinel.txt");
         let symlink_checkout = dir.join("symlink-checkout");
         fs::create_dir_all(&outside).unwrap();
+        fs::write(&outside_file, "untouched").unwrap();
         fs::create_dir_all(&symlink_checkout).unwrap();
         std::os::unix::fs::symlink(&outside, symlink_checkout.join(".agents")).unwrap();
         write_agy_readonly_hook(&symlink_checkout, &hook_dir).unwrap();
@@ -1423,6 +1446,22 @@ mod tests {
             .file_type()
             .is_symlink());
         assert!(symlink_checkout.join(".agents/hooks.json").is_file());
+
+        let tmp_symlink_checkout = dir.join("tmp-symlink-checkout");
+        fs::create_dir_all(tmp_symlink_checkout.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_file,
+            tmp_symlink_checkout.join(".agents/hooks.json.tmp"),
+        )
+        .unwrap();
+        write_agy_readonly_hook(&tmp_symlink_checkout, &hook_dir).unwrap();
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
+        assert!(
+            !fs::symlink_metadata(tmp_symlink_checkout.join(".agents/hooks.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         let invoke = |stdin_text: &str| -> Value {
             let mut child = Command::new(&script)
