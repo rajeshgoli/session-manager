@@ -1438,7 +1438,7 @@ impl SessionStore {
         let deferred_handoff = state["handoff_deferred_sessions"][&launch.session_id] == true;
         if launch.force_initial_prompt_stdin
             && (launch.provider == "claude"
-                || (launch.provider == "codex-fork" && deferred_handoff))
+                || (matches!(launch.provider.as_str(), "codex-fork" | "agy") && deferred_handoff))
         {
             // A restart cannot determine whether tmux delivered the immutable
             // first brief before the process died. Replaying it risks
@@ -2060,6 +2060,7 @@ impl SessionStore {
             created_at: now.clone(),
             updated_at: now.clone(),
             failure_reason: None,
+            unsubmitted_teardown_confirmed: false,
         });
         rotations[rotation_index].status = "relaunching".to_owned();
         rotations[rotation_index].idle_proof_at = Some(now.clone());
@@ -5420,11 +5421,19 @@ impl SessionStore {
     /// None means no launch was attempted; otherwise the launch ledger owns
     /// recovery and prompt replay is forbidden here.
     pub(crate) fn handoff_runtime_launch_status(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .handoff_runtime_launch_record(id)?
+            .map(|launch| launch.status))
+    }
+
+    pub(crate) fn handoff_runtime_launch_record(
+        &self,
+        id: &str,
+    ) -> Result<Option<SessionRuntimeLaunchRecord>> {
         Ok(
             session_runtime_launch_records(&self.load_parsed_state()?.raw)?
                 .into_iter()
-                .find(|launch| is_current_create_launch(launch, id))
-                .map(|launch| launch.status),
+                .find(|launch| is_current_create_launch(launch, id)),
         )
     }
 
@@ -5791,6 +5800,7 @@ impl SessionStore {
             created_at: launch_time.clone(),
             updated_at: launch_time,
             failure_reason: None,
+            unsubmitted_teardown_confirmed: false,
         });
         record.status = "stopped".to_owned();
         record.stopped_at = Some(now_rfc3339());
@@ -5877,12 +5887,18 @@ impl SessionStore {
                 );
                 let remove_provisional_session = existing_id.is_none()
                     && remove_failed_provisional_runtime_session(&state, &record.id);
-                mark_runtime_launch_failed(
+                let unsubmitted_teardown_confirmed = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<crate::runtime::PreSubmissionLaunchError>()
+                        .is_some_and(|pre| pre.teardown_confirmed)
+                });
+                mark_runtime_launch_failed_with_unsubmitted(
                     &mut state,
                     &launch_id,
                     &record.id,
                     remove_provisional_session,
                     &failure_reason,
+                    unsubmitted_teardown_confirmed,
                 )?;
                 self.write_raw_json_value(&state)?;
                 return Err(match recovery_detail {
@@ -7232,6 +7248,7 @@ impl SessionStore {
             created_at: launch_time.clone(),
             updated_at: launch_time,
             failure_reason: None,
+            unsubmitted_teardown_confirmed: false,
         });
         {
             let sessions = ensure_sessions_array_mut(&mut state)?;
@@ -16865,6 +16882,24 @@ fn mark_runtime_launch_failed(
     remove_provisional_session: bool,
     failure_reason: &str,
 ) -> Result<()> {
+    mark_runtime_launch_failed_with_unsubmitted(
+        state,
+        launch_id,
+        session_id,
+        remove_provisional_session,
+        failure_reason,
+        false,
+    )
+}
+
+fn mark_runtime_launch_failed_with_unsubmitted(
+    state: &mut Value,
+    launch_id: &str,
+    session_id: &str,
+    remove_provisional_session: bool,
+    failure_reason: &str,
+    unsubmitted_teardown_confirmed: bool,
+) -> Result<()> {
     // A deferred handoff already owns transferred work. Keep its stopped
     // record even when startup/recovery cannot confirm prompt acceptance.
     let remove_provisional_session =
@@ -16877,6 +16912,7 @@ fn mark_runtime_launch_failed(
     record.status = "failed".to_owned();
     record.updated_at = now_rfc3339();
     record.failure_reason = Some(failure_reason.to_owned());
+    record.unsubmitted_teardown_confirmed = unsubmitted_teardown_confirmed;
     let credential_rotation_id = record.credential_rotation_id.clone();
     store_session_runtime_launch_records(state, &records)?;
     if let Some(credential_rotation_id) = credential_rotation_id {
@@ -18123,6 +18159,11 @@ pub struct SessionRuntimeLaunchRecord {
     pub updated_at: String,
     #[serde(default)]
     pub failure_reason: Option<String>,
+    /// True only when a live launch failed strictly before any byte of the
+    /// initial brief was sent to the provider and no tmux session survives.
+    /// Legacy records default false (fail closed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsubmitted_teardown_confirmed: bool,
 }
 
 impl SessionRuntimeLaunchRecord {
