@@ -810,12 +810,15 @@ pub(super) fn card(conn: &Connection, device: &str, at: i64) -> Result<Value> {
 
 pub fn owner_summary(manager: &ManagedArtifacts) -> Result<Value> {
     let conn = manager.store.open()?;
+    owner_summary_on_connection(manager, &conn)
+}
+pub fn owner_summary_on_connection(manager: &ManagedArtifacts, conn: &Connection) -> Result<Value> {
     let mut devices = Vec::new();
     for device in &manager.config.backup.puller_devices {
-        let runs=artifact_store::query(&conn,"SELECT id,state,created_at,ready_at,acked_at,estimate_bytes,ack_json,error FROM backup_requests WHERE device=?1 ORDER BY created_at DESC,id DESC LIMIT 7",&[device])?;
-        devices.push(json!({"device":device,"confirmed":confirmed(&conn,device)?.map(|m|m.manifest_id),"runs":runs,"rates":rates(&conn,device,parse_rate(&manager.config.backup.backup_rate_default)?)?,"card":card(&conn,device,epoch())?}));
+        let runs=artifact_store::query(conn,"SELECT id,state,created_at,ready_at,acked_at,estimate_bytes,ack_json,error FROM backup_requests WHERE device=?1 ORDER BY created_at DESC,id DESC LIMIT 7",&[device])?;
+        devices.push(json!({"device":device,"confirmed":confirmed(conn,device)?.map(|m|m.manifest_id),"runs":runs,"rates":rates(conn,device,parse_rate(&manager.config.backup.backup_rate_default)?)?,"card":card(conn,device,epoch())?}));
     }
-    let mut runs=artifact_store::query(&conn,"SELECT id,state,created_at,ready_at,acked_at,estimate_bytes,ack_json,error FROM backup_requests ORDER BY created_at DESC,id DESC LIMIT 7",&[])?;
+    let mut runs=artifact_store::query(conn,"SELECT id,state,created_at,ready_at,acked_at,estimate_bytes,ack_json,error FROM backup_requests ORDER BY created_at DESC,id DESC LIMIT 7",&[])?;
     for run in &mut runs {
         for (source, target) in [("created_at", "started_at"), ("acked_at", "finished_at")] {
             run[target] = run[source]
@@ -845,7 +848,7 @@ pub fn owner_summary(manager: &ManagedArtifacts) -> Result<Value> {
         .map(|d| d["card"].clone())
         .unwrap_or(Value::Null);
     let confirmed_at = artifact_store::query(
-        &conn,
+        conn,
         "SELECT acked_at FROM backup_requests WHERE state='acked' ORDER BY acked_at DESC LIMIT 1",
         &[],
     )?
@@ -857,7 +860,7 @@ pub fn owner_summary(manager: &ManagedArtifacts) -> Result<Value> {
     .transpose()?;
     // The latest self-update the mini reported, success or failure (#2264).
     let update = artifact_store::query(
-        &conn,
+        conn,
         "SELECT finished_at,update_json FROM backup_runs WHERE update_json IS NOT NULL ORDER BY id DESC LIMIT 1",
         &[],
     )?

@@ -63,6 +63,156 @@ impl Fixture {
             .unwrap()
     }
 }
+
+#[test]
+fn batched_list_matches_per_artifact_detail_across_roots_and_filters() {
+    let f = Fixture::new();
+    f.create("Alpha");
+    f.create("beta");
+    f.create("deleted");
+    f.create("unrecorded");
+    let conn = f.svc.store.open().unwrap();
+    conn.execute(
+        "UPDATE artifacts SET state='live',epic='epic-1' WHERE name='Alpha'",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE artifacts SET state='frozen' WHERE name='beta'", [])
+        .unwrap();
+    conn.execute(
+        "UPDATE artifacts SET state='deleted' WHERE name='deleted'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE artifacts SET state='unrecorded' WHERE name='unrecorded'",
+        [],
+    )
+    .unwrap();
+    for (repo, number) in [("z/repo", 2), ("a/repo", 1)] {
+        conn.execute("INSERT INTO artifact_consumers(root,name,repo,number,last_state) VALUES(?1,'Alpha',?2,?3,'CLOSED')", rusqlite::params![f.root.path,repo,number]).unwrap();
+    }
+    conn.execute("INSERT INTO artifact_consumers(root,name,repo,number,checked_at) VALUES(?1,'Alpha','m/repo',3,'2026-01-01T00:00:00Z')", [&f.root.path]).unwrap();
+    for alias in ["z-alias", "a-alias"] {
+        conn.execute(
+            "INSERT INTO artifact_aliases(root,alias,target_name) VALUES(?1,?2,'Alpha')",
+            rusqlite::params![f.root.path, alias],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO artifact_signals(root,name,kind) VALUES(?1,'Alpha','named')",
+        [&f.root.path],
+    )
+    .unwrap();
+    for (job, seq) in [("late", 2), ("early", 1)] {
+        conn.execute("INSERT INTO artifact_jobs(root,name,job_id,seq,state,wall_seconds) VALUES(?1,'Alpha',?2,?3,'succeeded',1)", rusqlite::params![f.root.path,job,seq]).unwrap();
+    }
+    for input in ["z-missing", "beta"] {
+        conn.execute("INSERT INTO artifact_inputs(root,name,input,source,job_id) VALUES(?1,'Alpha',?2,'declared','early')", rusqlite::params![f.root.path,input]).unwrap();
+    }
+    conn.execute("INSERT INTO artifact_operations(root,set_id,kind,phase,members_json,actor,created_at) VALUES('other','other','freeze','queued','[]','agent','2026-01-01T00:00:00Z')", []).unwrap();
+    conn.execute("INSERT INTO artifact_operations(root,set_id,kind,phase,members_json,actor,created_at) VALUES(?1,'Alpha','freeze','queued','[]','agent','2026-01-01T00:00:00Z')", [&f.root.path]).unwrap();
+    for n in 0..60 {
+        conn.execute("INSERT INTO artifact_events(root,name,at,kind,actor,detail_json) VALUES(?1,'aLPHa','2026-01-01T00:00:00Z',?2,'agent','{}')", rusqlite::params![f.root.path, if n == 10 {"report"} else {"used"}]).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO artifact_meta(key,value) VALUES(?1,'30') ON CONFLICT(key) DO UPDATE SET value='30'",
+        [format!("cold_days:{}", f.root.path)],
+    )
+    .unwrap();
+    for (key, value) in [
+        (format!("investigating:{}:alpha", f.root.path), "job-1"),
+        (format!("size_error:{}:Alpha", f.root.path), "unreadable"),
+    ] {
+        conn.execute(
+            "INSERT INTO artifact_meta(key,value) VALUES(?1,?2)",
+            rusqlite::params![key, value],
+        )
+        .unwrap();
+    }
+    let second_root = format!("{}-second", f.root.path);
+    conn.execute("INSERT INTO artifacts SELECT ?1,name,state,op,location,set_id,origin,owner_session_id,owner_session_name,repo,ticket,epic,note,description,project,keep_until,keep_live_until,recipe_complete,gpu_hours,gpu_cost_usd,disk_bytes,data_bytes,frozen_bytes,ratio_estimate,ratio_sampled_at,content_stamp,size_measured_at,last_used_at,created_at,first_seen_at,grace_until,recorded_at,frozen_at,thawed_at,deleted_at,deleted_by,delete_reason,rebuildable,backed_up_at,backup_stamp FROM artifacts WHERE root=?2 AND name='beta'", rusqlite::params![second_root,f.root.path]).unwrap();
+    for (root, state, epic) in [
+        (f.root.path.as_str(), None, None),
+        (f.root.path.as_str(), Some("frozen"), None),
+        (f.root.path.as_str(), None, Some("epic-1")),
+        (second_root.as_str(), None, None),
+    ] {
+        let expected: Vec<_> = f
+            .svc
+            .store
+            .list(root)
+            .unwrap()
+            .into_iter()
+            .filter(|a| {
+                state.is_none_or(|s| a["state"] == s) && epic.is_none_or(|e| a["epic"] == e)
+            })
+            .map(|a| {
+                f.svc
+                    .store
+                    .detail(root, a["name"].as_str().unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let (actual, _) =
+            store::list_details_batched(&conn, root, state, epic, "2026-01-01").unwrap();
+        assert_eq!(actual, expected);
+    }
+    assert!(
+        store::list_details_batched(&conn, "empty", None, None, "2026-01-01")
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}
+
+/// Run explicitly against a SQLite `.backup` copy of the live artifacts DB.
+#[test]
+#[ignore]
+fn batched_list_release_speed_check() {
+    let path =
+        std::env::var("SM_ARTIFACT_BENCH_DB").expect("set SM_ARTIFACT_BENCH_DB to a backup copy");
+    let store = store::ArtifactStore::new(path.into());
+    let conn = store.open().unwrap();
+    let roots = store::query(&conn, "SELECT DISTINCT root FROM artifacts", &[]).unwrap();
+    let mut off_times = Vec::new();
+    let mut on_times = Vec::new();
+    for _ in 0..3 {
+        let start = std::time::Instant::now();
+        let mut expected = Vec::new();
+        for root in &roots {
+            let root = root["root"].as_str().unwrap();
+            for artifact in store.list(root).unwrap() {
+                expected.push(
+                    store
+                        .detail(root, artifact["name"].as_str().unwrap())
+                        .unwrap(),
+                );
+            }
+        }
+        off_times.push(start.elapsed());
+        let start = std::time::Instant::now();
+        let conn = store.open().unwrap();
+        let mut actual = Vec::new();
+        for root in &roots {
+            actual.extend(
+                store::list_details_batched(
+                    &conn,
+                    root["root"].as_str().unwrap(),
+                    None,
+                    None,
+                    "2026-01-01",
+                )
+                .unwrap()
+                .0,
+            );
+        }
+        on_times.push(start.elapsed());
+        assert_eq!(actual, expected);
+    }
+    eprintln!("artifact list off={off_times:?} on={on_times:?}");
+}
 #[test]
 fn owner_delete_preserves_recipes_reports_dependents_and_refuses_in_use() {
     let f = Fixture::new();

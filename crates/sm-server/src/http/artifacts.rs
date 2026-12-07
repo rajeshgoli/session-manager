@@ -62,30 +62,67 @@ pub(super) async fn list(
     let mut disks = Vec::new();
     let mut recent_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut epics: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let batch = crate::autopm::switches::is_on("autopm.artifact-list-batch");
     let conn = svc.store.open()?;
     let since = (time::OffsetDateTime::now_utc() - time::Duration::days(7))
         .format(&time::format_description::well_known::Rfc3339)?;
     for root in roots {
-        disks.extend(filesystems(svc, root));
-        for event in artifact_store::query(&conn, "SELECT kind,COUNT(*) count FROM artifact_events WHERE root=?1 AND kind IN ('frozen','thawed','deleted','moved') AND at>=?2 GROUP BY kind", &[&root.path,&since])? {
-        *recent_counts.entry(event["kind"].as_str().unwrap_or_default().into()).or_default() += event["count"].as_u64().unwrap_or(0);
-    }
-        for a in svc.store.list(&root.path)? {
-            if q.state.as_ref().is_some_and(|s| a["state"] != s.as_str())
-                || q.epic.as_ref().is_some_and(|e| a["epic"] != e.as_str())
-            {
-                continue;
+        disks.extend(if batch {
+            ma::queue::disk_status_on_connection(&conn, svc, root)
+                .unwrap_or_else(|error| vec![json!({"path":root.path,"error":error.to_string()})])
+        } else {
+            filesystems(svc, root)
+        });
+        let details = if batch {
+            let (details, recent) = artifact_store::list_details_batched(
+                &conn,
+                &root.path,
+                q.state.as_deref(),
+                q.epic.as_deref(),
+                &since,
+            )?;
+            for event in recent {
+                *recent_counts
+                    .entry(event["kind"].as_str().unwrap_or_default().into())
+                    .or_default() += event["count"].as_u64().unwrap_or(0);
             }
-            let mut value = svc.store.detail(&root.path, a["name"].as_str().unwrap())?;
-            backup_estimate(svc, &mut value);
-            markdown_fields(&mut value);
-            ma::activity::enrich(root, &mut value);
-            if let Some(epic) = value["epic"].as_str() {
-                let e = epics.entry(epic.into()).or_default();
-                e.0 += value["disk_bytes"].as_u64().unwrap_or(0);
-                e.1 += 1;
+            Some(details)
+        } else {
+            for event in artifact_store::query(&conn, "SELECT kind,COUNT(*) count FROM artifact_events WHERE root=?1 AND kind IN ('frozen','thawed','deleted','moved') AND at>=?2 GROUP BY kind", &[&root.path,&since])? {
+                *recent_counts.entry(event["kind"].as_str().unwrap_or_default().into()).or_default() += event["count"].as_u64().unwrap_or(0);
             }
-            artifacts.push(value);
+            None
+        };
+        if let Some(details) = details {
+            for mut value in details {
+                backup_estimate(svc, &mut value);
+                markdown_fields(&mut value);
+                ma::activity::enrich(root, &mut value);
+                if let Some(epic) = value["epic"].as_str() {
+                    let e = epics.entry(epic.into()).or_default();
+                    e.0 += value["disk_bytes"].as_u64().unwrap_or(0);
+                    e.1 += 1;
+                }
+                artifacts.push(value);
+            }
+        } else {
+            for a in svc.store.list(&root.path)? {
+                if q.state.as_ref().is_some_and(|s| a["state"] != s.as_str())
+                    || q.epic.as_ref().is_some_and(|e| a["epic"] != e.as_str())
+                {
+                    continue;
+                }
+                let mut value = svc.store.detail(&root.path, a["name"].as_str().unwrap())?;
+                backup_estimate(svc, &mut value);
+                markdown_fields(&mut value);
+                ma::activity::enrich(root, &mut value);
+                if let Some(epic) = value["epic"].as_str() {
+                    let e = epics.entry(epic.into()).or_default();
+                    e.0 += value["disk_bytes"].as_u64().unwrap_or(0);
+                    e.1 += 1;
+                }
+                artifacts.push(value);
+            }
         }
     }
     let needs_you: Vec<_> = artifacts
@@ -98,7 +135,11 @@ pub(super) async fn list(
         .collect();
     disks.sort_by_key(|d| d["path"].as_str().unwrap_or_default().to_owned());
     disks.dedup_by(|a, b| a["path"] == b["path"]);
-    let backup = ma::backup::lifecycle::owner_summary(svc)?;
+    let backup = if batch {
+        ma::backup::lifecycle::owner_summary_on_connection(svc, &conn)?
+    } else {
+        ma::backup::lifecycle::owner_summary(svc)?
+    };
     let can_act = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()

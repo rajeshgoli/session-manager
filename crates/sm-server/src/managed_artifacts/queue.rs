@@ -907,13 +907,20 @@ mod tests;
 /// Read-only owner surface, sharing admission's reservation arithmetic.
 pub fn disk_status(manager: &ManagedArtifacts, root: &ArtifactRoot) -> Result<Vec<Value>> {
     let conn = manager.store.open()?;
-    let waiting=store::query(&conn,"SELECT job_id,disk_bytes,first_disk_hold_at FROM artifact_job_reservations WHERE root=?1 AND first_disk_hold_at IS NOT NULL AND start_bytes IS NULL",&[&root.path])?;
+    disk_status_on_connection(&conn, manager, root)
+}
+pub fn disk_status_on_connection(
+    conn: &Connection,
+    manager: &ManagedArtifacts,
+    root: &ArtifactRoot,
+) -> Result<Vec<Value>> {
+    let waiting=store::query(conn,"SELECT job_id,disk_bytes,first_disk_hold_at FROM artifact_job_reservations WHERE root=?1 AND first_disk_hold_at IS NOT NULL AND start_bytes IS NULL",&[&root.path])?;
     let mut result = Vec::new();
     for (role, path) in [("root", &root.path), ("cold", &root.cold_store)] {
         match fs_stats(path,manager.config.floor_percent) {
             Ok((free,floor,device)) if role=="root" || super::moves::cold_mounted(root) => {
                 let stat=nix::sys::statvfs::statvfs(Path::new(path))?;
-                result.push(json!({"path":path,"role":role,"mounted":true,"bytes":u64::from(stat.blocks())*stat.fragment_size(),"free":free,"floor":floor,"enough":super::pressure::enough(&conn,manager,device,floor)?,"outstanding":outstanding(&conn,manager,device)?,"waiting_jobs":waiting}));
+                result.push(json!({"path":path,"role":role,"mounted":true,"bytes":u64::from(stat.blocks())*stat.fragment_size(),"free":free,"floor":floor,"enough":super::pressure::enough(conn,manager,device,floor)?,"outstanding":outstanding(conn,manager,device)?,"waiting_jobs":waiting}));
             }
             _=>result.push(json!({"path":path,"role":role,"mounted":false,"bytes":null,"free":null,"floor":null,"enough":null,"outstanding":0,"waiting_jobs":waiting})),
         }
