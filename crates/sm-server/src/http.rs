@@ -11923,6 +11923,7 @@ fn capture_claude_btw_result(
     let before = runtime
         .list_buffer_ids()?
         .into_iter()
+        .filter(|buffer_id| !buffer_id.starts_with(crate::runtime::SM_PASTE_BUFFER_PREFIX))
         .collect::<BTreeSet<_>>();
     if !runtime.send_key_input_while_locked(&target.tmux_session, "c")? {
         anyhow::bail!("target tmux session stopped before native copy");
@@ -11933,7 +11934,10 @@ fn capture_claude_btw_result(
             let after = runtime
                 .list_buffer_ids()?
                 .into_iter()
-                .filter(|buffer_id| !before.contains(buffer_id))
+                .filter(|buffer_id| {
+                    !buffer_id.starts_with(crate::runtime::SM_PASTE_BUFFER_PREFIX)
+                        && !before.contains(buffer_id)
+                })
                 .collect::<Vec<_>>();
             if after.len() == 1 {
                 break after[0].clone();

@@ -6346,7 +6346,7 @@ impl SessionStore {
             let delivered = match &target.delivery_route {
                 ReparentRuntimeDeliveryRoute::Tmux => runtime
                     .for_socket_name(target.tmux_socket_name.as_deref())
-                    .send_input(&target.tmux_session, &text)?,
+                    .send_input_for_provider(&target.tmux_session, &target.provider, &text)?,
                 ReparentRuntimeDeliveryRoute::CodexForkControl { control_socket } => {
                     match control_socket
                         .as_ref()
@@ -6722,8 +6722,9 @@ impl SessionStore {
         } else {
             "/clear"
         };
-        let delivered = session_runtime.clear_session(
+        let delivered = session_runtime.clear_session_for_provider(
             &tmux_session,
+            &provider,
             clear_command,
             prompt.as_deref(),
             wake_completed,
@@ -13049,6 +13050,7 @@ fn deliver_runtime_text_to_session_raw(
 struct ReparentRuntimeDeliveryTarget {
     tmux_session: String,
     tmux_socket_name: Option<String>,
+    provider: String,
     delivery_route: ReparentRuntimeDeliveryRoute,
 }
 
@@ -13089,6 +13091,7 @@ fn reparent_runtime_delivery_target(
     Ok(Some(ReparentRuntimeDeliveryTarget {
         tmux_session,
         tmux_socket_name: json_text(session.get("tmux_socket_name")),
+        provider,
         delivery_route,
     }))
 }
@@ -13148,9 +13151,13 @@ fn deliver_runtime_text_to_session_with_ready_fence_raw(
                 Some(false) => (false, false),
                 None => {
                     let delivered = if require_ready_fence {
-                        session_runtime.send_input_while_locked(&tmux_session, text)?
+                        session_runtime.send_input_while_locked_for_provider(
+                            &tmux_session,
+                            &provider,
+                            text,
+                        )?
                     } else {
-                        session_runtime.send_input(&tmux_session, text)?
+                        session_runtime.send_input_for_provider(&tmux_session, &provider, text)?
                     };
                     (delivered, true)
                 }
@@ -13221,8 +13228,9 @@ fn deliver_urgent_runtime_text_to_session_raw(
                 ),
                 Some(false) => (false, false),
                 None => (
-                    session_runtime.send_urgent_input(
+                    session_runtime.send_urgent_input_for_provider(
                         &tmux_session,
+                        &provider,
                         text,
                         provider.eq_ignore_ascii_case("claude"),
                     )?,

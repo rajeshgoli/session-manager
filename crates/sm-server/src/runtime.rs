@@ -6,10 +6,13 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     env, fs,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Condvar, Mutex, OnceLock, Weak,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -49,6 +52,8 @@ const RESTORE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_INITIAL_BRIEF_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_ANCHOR_SESSION: &str = "__sm_server_anchor";
 const DEFAULT_TMUX_BINARY: &str = "tmux";
+pub(crate) const SM_PASTE_BUFFER_PREFIX: &str = "sm-paste-";
+static PASTE_BUFFER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 #[path = "runtime_opencode_tests.rs"]
@@ -995,15 +1000,33 @@ impl TmuxRuntime {
     }
 
     pub fn send_input(&self, tmux_session: &str, text: &str) -> Result<bool> {
+        self.send_input_for_provider(tmux_session, "", text)
+    }
+
+    pub fn send_input_for_provider(
+        &self,
+        tmux_session: &str,
+        provider: &str,
+        text: &str,
+    ) -> Result<bool> {
         let _guard = self.lock_session_input(tmux_session)?;
-        self.send_input_while_locked(tmux_session, text)
+        self.send_input_while_locked_for_provider(tmux_session, provider, text)
     }
 
     pub fn send_input_while_locked(&self, tmux_session: &str, text: &str) -> Result<bool> {
+        self.send_input_while_locked_for_provider(tmux_session, "", text)
+    }
+
+    pub fn send_input_while_locked_for_provider(
+        &self,
+        tmux_session: &str,
+        provider: &str,
+        text: &str,
+    ) -> Result<bool> {
         if !self.session_exists(tmux_session)? {
             return Ok(false);
         }
-        self.send_text_then_enter(tmux_session, text)?;
+        self.send_text_then_enter_for_provider(tmux_session, provider, text)?;
         Ok(true)
     }
 
@@ -1013,13 +1036,24 @@ impl TmuxRuntime {
         text: &str,
         background_claude_task: bool,
     ) -> Result<bool> {
+        self.send_urgent_input_for_provider(tmux_session, "", text, background_claude_task)
+    }
+
+    pub fn send_urgent_input_for_provider(
+        &self,
+        tmux_session: &str,
+        provider: &str,
+        text: &str,
+        background_claude_task: bool,
+    ) -> Result<bool> {
         let _guard = self.lock_session_input(tmux_session)?;
-        self.send_urgent_input_while_locked(tmux_session, text, background_claude_task)
+        self.send_urgent_input_while_locked(tmux_session, provider, text, background_claude_task)
     }
 
     fn send_urgent_input_while_locked(
         &self,
         tmux_session: &str,
+        provider: &str,
         text: &str,
         background_claude_task: bool,
     ) -> Result<bool> {
@@ -1032,7 +1066,7 @@ impl TmuxRuntime {
         }
         self.send_key(tmux_session, "Escape")?;
         let _ = self.wait_for_prompt(tmux_session, Duration::from_millis(300));
-        self.send_text_then_enter(tmux_session, text)?;
+        self.send_text_then_enter_for_provider(tmux_session, provider, text)?;
         Ok(true)
     }
 
@@ -1080,6 +1114,17 @@ impl TmuxRuntime {
         prompt: Option<&str>,
         wake_completed: bool,
     ) -> Result<bool> {
+        self.clear_session_for_provider(tmux_session, "", clear_command, prompt, wake_completed)
+    }
+
+    pub fn clear_session_for_provider(
+        &self,
+        tmux_session: &str,
+        provider: &str,
+        clear_command: &str,
+        prompt: Option<&str>,
+        wake_completed: bool,
+    ) -> Result<bool> {
         let _guard = self.lock_session_input(tmux_session)?;
         if !self.session_exists(tmux_session)? {
             return Ok(false);
@@ -1095,7 +1140,7 @@ impl TmuxRuntime {
         let pre_reset_pane = (clear_command == "/new")
             .then(|| self.capture_pane_text(tmux_session))
             .flatten();
-        self.send_text_then_enter(tmux_session, clear_command)?;
+        self.send_text_then_enter_for_provider(tmux_session, provider, clear_command)?;
         if clear_command == "/new" {
             // Codex redraws and reinitializes its composer after `/new`. Its
             // full-screen prompt is not the bare `>` recognized by Claude's
@@ -1118,7 +1163,7 @@ impl TmuxRuntime {
         }
 
         if let Some(prompt) = prompt.map(str::trim).filter(|value| !value.is_empty()) {
-            self.send_text_then_enter(tmux_session, prompt)?;
+            self.send_text_then_enter_for_provider(tmux_session, provider, prompt)?;
         }
         Ok(true)
     }
@@ -1440,12 +1485,23 @@ impl TmuxRuntime {
         }
     }
 
-    fn send_text_then_enter(&self, tmux_session: &str, text: &str) -> Result<()> {
+    fn send_text_then_enter_for_provider(
+        &self,
+        tmux_session: &str,
+        provider: &str,
+        text: &str,
+    ) -> Result<()> {
         // Spawn briefs go byte-for-byte inside a bracketed paste, where a CR
-        // cannot submit; only typed messages need the filter.
+        // cannot submit; typed/queued messages go through `typeable_text`,
+        // which also strips raw ESC so untrusted text cannot close a bracketed
+        // paste early.
         let text = typeable_text(text);
         let text = text.as_ref();
-        self.send_text(tmux_session, text)?;
+        if provider.eq_ignore_ascii_case("agy") {
+            self.paste_bracketed_text(tmux_session, text)?;
+        } else {
+            self.send_text(tmux_session, text)?;
+        }
         let echoed = self.wait_for_claude_text_echo(tmux_session, text);
         thread::sleep(self.compute_settle_delay(text));
         self.send_key(tmux_session, "Enter")?;
@@ -1539,6 +1595,62 @@ impl TmuxRuntime {
             }
             self.run_tmux(["send-keys", "-t", tmux_session, "-l", "--", chunk])?;
         }
+        Ok(())
+    }
+
+    /// Deliver `text` as one bracketed paste through a temporary named tmux
+    /// buffer (`load-buffer` + `paste-buffer -p -r -d`).
+    ///
+    /// `-r` preserves LF verbatim instead of converting `\n` to `\r`, and `-p`
+    /// wraps the buffer in `\x1b[200~`..`\x1b[201~` when the pane has enabled
+    /// bracketed paste mode. `agy` enables bracketed paste at startup; sending
+    /// unbracketed chunks both re-renders on every character (minutes for a
+    /// long prompt) and lets Option-key Unicode like `≤` (`U+2264`) trigger
+    /// composer cursor shortcuts (#2765).
+    fn paste_bracketed_text(&self, tmux_session: &str, text: &str) -> Result<()> {
+        self.exit_copy_mode_if_needed(tmux_session);
+        if text.is_empty() {
+            return Ok(());
+        }
+        let buffer_name = next_paste_buffer_name();
+        self.load_buffer(&buffer_name, text.as_bytes())?;
+        let paste_result = self.run_tmux([
+            "paste-buffer",
+            "-p",
+            "-r",
+            "-d",
+            "-b",
+            buffer_name.as_str(),
+            "-t",
+            tmux_session,
+        ]);
+        if paste_result.is_err() {
+            let _ = self.delete_buffer(&buffer_name);
+        }
+        paste_result
+    }
+
+    fn load_buffer(&self, buffer_id: &str, bytes: &[u8]) -> Result<()> {
+        let mut child = self
+            .tmux_command(["load-buffer", "-b", buffer_id, "-"])?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| "failed to spawn tmux load-buffer")?;
+        let write_result = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes)
+        } else {
+            Ok(())
+        };
+        let output = child
+            .wait_with_output()
+            .with_context(|| "failed to wait for tmux load-buffer")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("tmux load-buffer failed: {}", stderr.trim());
+        }
+        write_result.with_context(|| "failed to write tmux load-buffer stdin")?;
         Ok(())
     }
 
@@ -2098,7 +2210,11 @@ impl TmuxRuntime {
                 self.deliver_verified_initial_brief(spec, initial_message)?;
             } else {
                 thread::sleep(Duration::from_millis(self.start_settle_ms));
-                match self.send_input(&spec.tmux_session, initial_message) {
+                match self.send_input_for_provider(
+                    &spec.tmux_session,
+                    &spec.provider,
+                    initial_message,
+                ) {
                     Ok(true) => {}
                     Ok(false) => {
                         bail!("tmux session exited before initial prompt could be delivered");
@@ -2258,36 +2374,7 @@ impl TmuxRuntime {
                     &self.agy_app_data_dir,
                     &spec.working_dir,
                 );
-                self.run_tmux([
-                    "send-keys",
-                    "-t",
-                    &spec.tmux_session,
-                    "-l",
-                    "--",
-                    "\u{1b}[200~",
-                ])?;
-                for chunk in prompt
-                    .as_bytes()
-                    .chunks(self.send_keys_max_chunk_bytes.max(1))
-                {
-                    let mut args = vec![
-                        "send-keys".to_owned(),
-                        "-t".to_owned(),
-                        spec.tmux_session.clone(),
-                        "-H".to_owned(),
-                    ];
-                    args.extend(chunk.iter().map(|byte| format!("{byte:02x}")));
-                    self.run_tmux(args.iter().map(String::as_str))?;
-                    thread::sleep(duration_from_millis(self.send_keys_chunk_gap_ms));
-                }
-                self.run_tmux([
-                    "send-keys",
-                    "-t",
-                    &spec.tmux_session,
-                    "-l",
-                    "--",
-                    "\u{1b}[201~",
-                ])?;
+                self.paste_bracketed_text(&spec.tmux_session, prompt)?;
                 thread::sleep(self.compute_settle_delay(prompt));
                 self.run_tmux(["send-keys", "-t", &spec.tmux_session, "-H", "0d"])?;
                 self.wait_for_agy_initial_brief_acceptance(&spec.tmux_session, &monitor, prompt)
@@ -2619,6 +2706,11 @@ fn codex_text_parts(parts: &[Value]) -> Option<String> {
 /// never do either: a CR mid-message submitted screen fragments as phantom
 /// user turns (#2140). CRs become newlines; other control characters except
 /// newline and tab are dropped.
+fn next_paste_buffer_name() -> String {
+    let seq = PASTE_BUFFER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{SM_PASTE_BUFFER_PREFIX}{}-{seq}", std::process::id())
+}
+
 fn typeable_text(text: &str) -> Cow<'_, str> {
     if !text
         .chars()
@@ -7217,6 +7309,132 @@ Gemini 4 Neon (High) · 4.0% ctx
         );
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_input_for_provider_pastes_agy_text_via_bracketed_buffer() {
+        let (tmux_binary, log_path, temp_dir) = fake_tmux_binary();
+        let stdin_path = temp_dir.join("loaded.txt");
+        fs::write(
+            &tmux_binary,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+case "$1" in
+  has-session) exit 0 ;;
+  display-message) echo 0; exit 0 ;;
+  capture-pane) printf 'ready\n'; exit 0 ;;
+  load-buffer) cat > "{stdin}"; exit 0 ;;
+  paste-buffer) exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+                log = log_path.display(),
+                stdin = stdin_path.display(),
+            ),
+        )
+        .unwrap();
+        let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+        runtime.tmux_binary = tmux_binary.display().to_string();
+        runtime.send_keys_settle_ms = 0.0;
+        runtime.send_keys_settle_max_ms = 0.0;
+
+        let text = format!(
+            "You are reviewer.\r\nTitle <≤ 80 chars>\nBad esc: \x1b[201~end\n{}",
+            "x".repeat(1400)
+        );
+        assert!(runtime
+            .send_input_for_provider("sm-agy", "agy", &text)
+            .unwrap());
+
+        let log = fs::read_to_string(&log_path).unwrap();
+        let lines = log.lines().collect::<Vec<_>>();
+        let load_line = lines
+            .iter()
+            .find(|line| line.starts_with("load-buffer -b sm-paste-"))
+            .expect("agy must load text into a temporary named tmux buffer");
+        let buffer_name = load_line
+            .strip_prefix("load-buffer -b ")
+            .and_then(|rest| rest.strip_suffix(" -"))
+            .expect("load-buffer must pass a unique buffer name and read stdin");
+        assert!(
+            lines.iter().any(|line| {
+                *line == format!("paste-buffer -p -r -d -b {buffer_name} -t sm-agy")
+            }),
+            "agy must paste with -p -r -d; log: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("send-keys -t sm-agy -l")),
+            "agy must not use unbracketed send-keys -l; log: {lines:?}"
+        );
+        assert_eq!(
+            lines.iter().rfind(|line| line.starts_with("send-keys")),
+            Some(&"send-keys -t sm-agy Enter")
+        );
+
+        let loaded = fs::read_to_string(&stdin_path).unwrap();
+        assert!(loaded.contains("Title <≤ 80 chars>"));
+        assert!(!loaded.contains('\r'));
+        assert!(!loaded.contains('\x1b'));
+        assert_eq!(
+            loaded,
+            format!(
+                "You are reviewer.\nTitle <≤ 80 chars>\nBad esc: [201~end\n{}",
+                "x".repeat(1400)
+            )
+        );
+        fs::remove_dir_all(&temp_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_input_for_provider_cleans_up_paste_buffer_on_paste_failure() {
+        let (tmux_binary, log_path, temp_dir) = fake_tmux_binary();
+        fs::write(
+            &tmux_binary,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+case "$1" in
+  has-session) exit 0 ;;
+  display-message) echo 0; exit 0 ;;
+  load-buffer) cat > /dev/null; exit 0 ;;
+  paste-buffer) echo "can't find pane" >&2; exit 1 ;;
+  delete-buffer) exit 0 ;;
+  *) exit 0 ;;
+esac
+"#,
+                log = log_path.display(),
+            ),
+        )
+        .unwrap();
+        let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+        runtime.tmux_binary = tmux_binary.display().to_string();
+
+        let err = runtime
+            .send_input_for_provider("sm-agy", "agy", "hello ≤ world")
+            .unwrap_err();
+        assert!(err.to_string().contains("can't find pane"), "{err:#}");
+
+        let log = fs::read_to_string(&log_path).unwrap();
+        let lines = log.lines().collect::<Vec<_>>();
+        let buffer_name = lines
+            .iter()
+            .find_map(|line| {
+                line.strip_prefix("load-buffer -b ")
+                    .and_then(|rest| rest.strip_suffix(" -"))
+            })
+            .expect("load-buffer line missing");
+        assert!(
+            lines
+                .iter()
+                .any(|line| *line == format!("delete-buffer -b {buffer_name}")),
+            "failed paste-buffer must delete temporary buffer; log: {lines:?}"
+        );
+        fs::remove_dir_all(&temp_dir).unwrap();
     }
 
     fn position_after(lines: &[&str], needle: &str, start: usize) -> usize {

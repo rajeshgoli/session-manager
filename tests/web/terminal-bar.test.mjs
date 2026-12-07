@@ -25,7 +25,7 @@ await terminal.link((name, parent) => load(
         : resolve(dirname(parent.identifier), name),
 ));
 await terminal.evaluate();
-const { desktopBarLayout, needsYou } = terminal.namespace;
+const { desktopBarLayout, needsYou, usesBracketedNoteInsert } = terminal.namespace;
 
 const fullAgent = {
   shell: false,
@@ -118,4 +118,13 @@ test('shell terminal folds Hide and secondary buttons when narrow without ever s
   assert.equal(narrowShell.showHide, false);
   assert.equal(narrowShell.showDetails, false);
   assert.equal(narrowShell.showNotes, false);
+});
+
+test('note insert uses bracketed paste for shells and agy, and typed chunks for Claude/Codex (#2765)', () => {
+  assert.equal(usesBracketedNoteInsert('shell', 'shell'), true);
+  assert.equal(usesBracketedNoteInsert('agent', 'agy'), true);
+  assert.equal(usesBracketedNoteInsert('agent', 'AGY'), true);
+  assert.equal(usesBracketedNoteInsert('agent', 'claude'), false);
+  assert.equal(usesBracketedNoteInsert('agent', 'codex-fork'), false);
+  assert.equal(usesBracketedNoteInsert('agent', undefined), false);
 });
