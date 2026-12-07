@@ -348,6 +348,7 @@ pub(super) fn prompt(
     pr: &Value,
     base: &str,
     merge_base: &str,
+    embed_tickets: bool,
 ) -> Result<String> {
     let title = pr["title"].as_str().unwrap_or("");
     let head = r.requested_head_sha.as_deref().context("no head")?;
@@ -371,54 +372,33 @@ pub(super) fn prompt(
             }
         }
     }
+    // A review run has no network, so it gets the tickets' text. A paired
+    // reviewer is an agent with `gh`: it gets their titles and reads more
+    // only when it needs to.
+    if !embed_tickets && !linked.is_empty() {
+        text.push_str("\nThe tickets it serves; read one with `gh issue view <number> --repo <repo>` when you need its detail:\n");
+    }
     for (repo, n, goal) in linked {
         let issue = gh(&["api", &format!("repos/{repo}/issues/{n}")])?;
-        text.push_str(&format!(
-            "\n### {}#{n} {}\n{}\n",
-            if goal { "Lane goal " } else { "" },
-            issue["title"].as_str().unwrap_or(""),
-            cut(issue["body"].as_str().unwrap_or(""), 4000)
-        ));
+        let lane = if goal { "Lane goal " } else { "" };
+        let title = issue["title"].as_str().unwrap_or("");
+        if embed_tickets {
+            text.push_str(&format!(
+                "\n### {lane}#{n} {title}\n{}\n",
+                cut(issue["body"].as_str().unwrap_or(""), 4000)
+            ));
+        } else {
+            text.push_str(&format!("- {lane}{repo}#{n} {title}\n"));
+        }
     }
     let route = format!("repos/{}/pulls/{}", r.repo, r.pr_number);
-    let mut reviews = api_list(&format!("{route}/reviews"))?;
+    let reviews = api_list(&format!("{route}/reviews"))?;
     let lines = api_list(&format!("{route}/comments"))?;
     let replies = api_list(&format!("repos/{}/issues/{}/comments", r.repo, r.pr_number))?;
-    reviews.sort_by(|a, b| b["submitted_at"].as_str().cmp(&a["submitted_at"].as_str()));
-    let mut history = String::new();
-    for rev in reviews {
-        let body = rev["body"].as_str().unwrap_or("");
-        if !github_actor_is_codex(&rev) && !body.contains("<!-- sm-review-request:") {
-            continue;
-        }
-        history.push_str(&format!(
-            "\n{}\n{body}\n",
-            rev["html_url"].as_str().unwrap_or("")
-        ));
-        for line in &lines {
-            if line["pull_request_review_id"] == rev["id"] {
-                history.push_str(&format!(
-                    "{}:{} {}\n",
-                    line["path"].as_str().unwrap_or(""),
-                    line["line"],
-                    line["body"].as_str().unwrap_or("")
-                ));
-            }
-        }
-        for reply in &replies {
-            if reply["created_at"].as_str() >= rev["submitted_at"].as_str() {
-                history.push_str(&format!(
-                    "{}: {}\n",
-                    reply["user"]["login"].as_str().unwrap_or(""),
-                    reply["body"].as_str().unwrap_or("")
-                ));
-            }
-        }
-        if history.chars().count() >= 20000 {
-            break;
-        }
+    let history = review::earlier_reviews(&reviews, &lines, &replies, github_actor_is_codex, 20000);
+    if !history.trim().is_empty() {
+        text.push_str(&format!("\n## Earlier reviews on this PR, and the author's replies\n{history}\nDo not repeat a finding that the author has answered unless you disagree with the answer. If you disagree, say why in the finding.\n"));
     }
-    text.push_str(&format!("\n## Earlier reviews on this PR, and the author's replies\n{}\nDo not repeat a finding that the author has answered unless you disagree with the answer. If you disagree, say why in the finding.\n",cut(&history,20000)));
     if let Some(steer) = &r.steer {
         text.push_str(&format!("\n## The author asks you to focus on\n{steer}\n"));
     }
@@ -762,7 +742,7 @@ fn prepare(
             ],
         )?;
     }
-    let review_prompt = prompt(state, r, &pr, base, &run.merge_base)?;
+    let review_prompt = prompt(state, r, &pr, base, &run.merge_base, true)?;
     if run.provider == "agy" {
         fs::write(
             dir.join("prompt.md"),

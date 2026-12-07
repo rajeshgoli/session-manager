@@ -669,7 +669,7 @@ sm: woke far-1848</div>
 <p>This is for paired reviewers only. The body is a <code>ReviewOutputEvent</code> JSON document (A5), read from stdin when <code>--file</code> is absent. Checks, in order, each exit 1 with the quoted text:</p>
 <ol>
   <li>If the caller is not the paired reviewer of an active request: <code>You are not reviewing an active request.</code></li>
-  <li>If the JSON fails E4: <code>The review is not valid: {first problem}. The schema is in the brief.</code></li>
+  <li>If the JSON fails E4: <code>The review is not valid: {first problem}. The JSON shape is in your brief.</code></li>
   <li>If the PR head is no longer the request's head: <code>PR #{n} moved to {new7}; your review of {old7} is not posted. Stay idle.</code> sm then treats the request as head-moved (D5).</li>
   <li>If the author's checkout has a different <code>HEAD</code>, or different <code>git status --porcelain --untracked-files=no</code> output, from the snapshot sm took when it sent the round: <code>You changed {files, or HEAD} in {author}'s checkout. Restore it, then submit again.</code></li>
 </ol>
@@ -893,13 +893,25 @@ sm: woke far-1848</div>
 {for each linked ticket: ### #{t} {title}  +  first 4,000 characters of its body}
 {lane: ### Lane goal #{goal} {title}  +  first 4,000 characters of its body}
 
-## Earlier reviews on this PR, and the author's replies
-{newest first, first 20,000 characters in all: each earlier sm or GitHub Codex review (summary and findings), each followed by the PR comments posted after it}
-Do not repeat a finding that the author has answered unless you disagree with the answer. If you disagree, say why in the finding.
+{history: ## Earlier reviews on this PR, and the author's replies
+{history}
+Do not repeat a finding that the author has answered unless you disagree with the answer. If you disagree, say why in the finding.}
 
 {steer: ## The author asks you to focus on
 {steer}}</code></pre>
 <p>sm fetches all of this with <code>gh</code> before the run starts, so the run needs no network or GitHub access.</p>
+<p><code>{history}</code> holds each earlier sm or GitHub Codex review, newest first, cut to 20,000 characters in all. Each review shows its summary, then each of its line findings as <code>{path}:{line}</code> (or <code>{path}:{original line} (outdated)</code> when the line no longer exists at the head) followed by the replies to that finding, then the PR comments posted after it and before the next review. Comments by Codex itself and review requests (<code>@codex review</code>) are left out. Every text has HTML comments, <code>&lt;details&gt;</code> blocks, priority badge images (shown as <code>[P2]</code>) and Codex's "Useful?" line removed (<code>review::clean_github_text</code>). Example, for a Codex review with one finding the author answered in the thread and then in a PR comment:</p>
+<pre><code>https://github.com/o/r/pull/7#pullrequestreview-11
+### 💡 Codex Review
+
+Here are some automated review suggestions for this pull request.
+
+**Reviewed commit:** `3533cef12c`
+docs/plan.html:117 (outdated) **[P2] Describe the price as an estimate**
+
+The figures are extrapolated, not bounds.
+  reply from author: Fixed: now called a provisional estimate.
+author: Both findings fixed in a1a0aa9.</code></pre>
 <h4>E2. Codex run</h4>
 <pre><code>{codex-fork command from config} exec -m {model} -c model_reasoning_effort="{effort}" \
   -s read-only --json review - &lt; prompt.md &gt; events.jsonl</code></pre>
@@ -911,7 +923,7 @@ Do not repeat a finding that the author has answered unless you disagree with th
   --disallowedTools "Edit" "Write" "NotebookEdit" "WebFetch" "WebSearch" \
   &lt; prompt.md &gt; result.json</code></pre>
 <ul>
-  <li><code>rubric.md</code> is a copy of Codex's rubric, kept at <code>crates/sm-server/src/review/rubric.md</code> with its Apache-2.0 notice.</li>
+  <li><code>rubric.md</code> is sm's own provider-neutral rubric, kept at <code>crates/sm-server/src/review/rubric.md</code>: what counts as a finding (a defect this change introduces, with a named trigger), what does not (style, wording, pre-existing problems, guesses), the meaning of priorities 0 to 3, each field of a finding, the verdict rule (<code>patch is incorrect</code> when a priority 0 or 1 finding stands), and a one-line example of the JSON object. It carries no provider-specific instructions; the Codex run uses Codex's built-in rubric instead.</li>
   <li><code>schema.json</code> is the JSON Schema of <code>ReviewOutputEvent</code>, at <code>crates/sm-server/src/review/schema.json</code>.</li>
   <li>Output: the structured output in <code>result.json</code>.</li>
 </ul>
@@ -920,14 +932,17 @@ Do not repeat a finding that the author has answered unless you disagree with th
 
 {the rubric: crates/sm-server/src/review/rubric.md}
 
-{E1's prompt for this PR}
+{E1's prompt for this PR, with the ticket blocks replaced as below}
 {if HEAD differs: The checkout is at {head7}, not the PR head {sha7}. Read the PR's diff with git this round, and do not build or run anything.}
 
 You may build and run tests. Run anything longer than a minute with `sm queue run --type tests --cwd {checkout}`.
 
-When done, write your review as JSON matching this schema, and run `sm review submit --file <path>`:
-{crates/sm-server/src/review/schema.json}
-Then stay idle. If the author pushes and asks again, sm sends you the next round.</code></pre>
+When done, save your review as the JSON object described above to a file, and run `sm review submit --file <path>`. Then stay idle. If the author pushes and asks again, sm sends you the next round.</code></pre>
+<p>A paired reviewer is an agent with <code>gh</code>, so its brief names the linked tickets and the lane goal instead of embedding their text. In place of E1's ticket blocks it carries:</p>
+<pre><code>The tickets it serves; read one with `gh issue view &lt;number&gt; --repo &lt;repo&gt;` when you need its detail:
+- {repo}#{t} {title}
+- Lane goal {repo}#{goal} {title}</code></pre>
+<p>Example: <code>- example/repo#2965 Probe readout</code> then <code>- Lane goal example/repo#2102 Day plans</code>. A Codex paired reviewer's brief also says that <code>sm</code> and <code>gh</code> commands the sandbox blocks are run again with escalated permissions.</p>
 <h4>E6. Paired reviewer: later rounds</h4>
 <pre><code>[sm review] Round {k} of PR #{n}: the author pushed and asked again. The head is now {sha}{, and the checkout is at it | ; the checkout is at {head7}, so do not build or run anything this round}. Read the author's replies to your last review first ({last_review_url}). Then review the whole PR again. Do not raise a finding the author has answered unless you disagree, and then say why.
 {steer: The author asks you to focus on: {steer}}
