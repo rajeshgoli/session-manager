@@ -1317,7 +1317,9 @@ fn rollback_handoff_work_with_mode(
         error,
         mode,
         &state.config.owner_name,
-    )
+    )?;
+    super::board::request_recompute(state);
+    Ok(())
 }
 
 /// G steps 1-6. Every step is safe to repeat, so a restart resumes here.
@@ -1742,8 +1744,66 @@ mod tests {
                 &[],
             )
             .unwrap();
+        let doc_store = docs::owner_doc_store(&state);
+        let open_doc = doc_store
+            .publish(
+                crate::owner_docs::PublishOwnerDoc {
+                    repo: "acme/widgets".into(),
+                    path: "docs/working/open.html".into(),
+                    pr_number: Some(2964),
+                    session_id: "pred2761rb".into(),
+                    session_name: Some("worker".into()),
+                    title: "Open review doc".into(),
+                    note: None,
+                    commit_sha: "a".repeat(40),
+                    blob_sha: "1".repeat(40),
+                    review_requested: true,
+                    checkout_root: None,
+                },
+                |_| true,
+            )
+            .unwrap()
+            .doc;
+        let dismissed_doc = doc_store
+            .publish(
+                crate::owner_docs::PublishOwnerDoc {
+                    repo: "acme/widgets".into(),
+                    path: "docs/working/dismissed.html".into(),
+                    pr_number: Some(2965),
+                    session_id: "pred2761rb".into(),
+                    session_name: Some("worker".into()),
+                    title: "Dismissed before rollback".into(),
+                    note: None,
+                    commit_sha: "b".repeat(40),
+                    blob_sha: "2".repeat(40),
+                    review_requested: true,
+                    checkout_root: None,
+                },
+                |_| true,
+            )
+            .unwrap()
+            .doc;
         let brief = move_work(&state, &state.session_store, "pred2761rb", &successor.id).unwrap();
         assert!(brief.ordinary.contains("child2761rb"));
+        assert_eq!(
+            doc_store
+                .get(&open_doc.id)
+                .unwrap()
+                .unwrap()
+                .author_session_id,
+            successor.id
+        );
+        assert_eq!(
+            doc_store
+                .get(&dismissed_doc.id)
+                .unwrap()
+                .unwrap()
+                .author_session_id,
+            successor.id
+        );
+        // Even if a doc's review request closes before rollback runs, rollback
+        // must still return authorship to the predecessor (#2777).
+        assert!(doc_store.dismiss_review(&dismissed_doc.id).unwrap());
         // Verify transfer rewrote predecessor's self-directed context_monitor_notify.
         let transferred: Value =
             serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
@@ -1847,6 +1907,11 @@ mod tests {
         complete_handoff(&state, "pred2761rb", &successor.id)
             .await
             .unwrap();
+        for doc_id in [&open_doc.id, &dismissed_doc.id] {
+            let doc = doc_store.get(doc_id).unwrap().unwrap();
+            assert_eq!(doc.author_session_id, "pred2761rb");
+            assert_eq!(doc.author_session_name.as_deref(), Some("worker"));
+        }
         let queue_store = RetainedQueueStore::new(expand_home(&state.config.sm_send.db_path));
         let pred_queued = queue_store
             .pending_messages_for_target("pred2761rb", 20)

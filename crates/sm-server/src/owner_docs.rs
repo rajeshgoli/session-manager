@@ -718,15 +718,16 @@ impl OwnerDocStore {
     }
 
     /// Adds a publish event, creating the doc on first publish of its key.
-    /// A republish takes over authorship when `author_is_live` says the
-    /// recorded author is retired or gone, so owner reviews wake the agent
-    /// still working the doc; a live author keeps it.
+    /// A republish takes over authorship when `keep_recorded_author` returns
+    /// false (for example, the recorded author is stopped, retired, gone, or
+    /// superseded by the live PR claimant), so owner reviews and review-wait
+    /// attribution follow the agent working the doc.
     pub fn publish(
         &self,
         request: PublishOwnerDoc,
-        author_is_live: impl FnOnce(&str) -> bool,
+        keep_recorded_author: impl FnOnce(&str) -> bool,
     ) -> Result<PublishedOwnerDoc> {
-        self.publish_moving(request, author_is_live, None)
+        self.publish_moving(request, keep_recorded_author, None)
     }
 
     pub fn move_candidate(&self, repo: &str, path: &str, pr: i64) -> Result<Option<OwnerDoc>> {
@@ -894,9 +895,11 @@ impl OwnerDocStore {
         Ok(())
     }
 
-    /// Reverse a failed handoff whose successor never started: return every
-    /// document and assigned review still attributed to `successor_id` back to
-    /// `predecessor_id`, regardless of whether the review request stayed open.
+    /// Reverses `hand_off` when a deferred handoff launch failed before the
+    /// successor ran (sm#2777). Unlike forward `hand_off`, this restores every
+    /// doc still attributed to `successor_id` even if its review was posted,
+    /// dismissed, retracted, or republished without `--review` before rollback.
+    /// Safe to repeat.
     pub fn rollback_hand_off(
         &self,
         successor_id: &str,
@@ -906,17 +909,19 @@ impl OwnerDocStore {
         if !self.db_path.exists() {
             return Ok(());
         }
-        let conn = self.open_write()?;
-        conn.execute(
+        let mut conn = self.open_write()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE owner_docs SET author_session_id = ?2, author_session_name = ?3
-              WHERE author_session_id = ?1 AND retracted_at IS NULL",
+              WHERE author_session_id = ?1",
             params![successor_id, predecessor_id, predecessor_name],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE owner_doc_reviews SET assigned_session_id = ?2
               WHERE assigned_session_id = ?1",
             params![successor_id, predecessor_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2833,6 +2838,115 @@ mod tests {
                 panic!("liveness checked for the author's own republish")
             })
             .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rollback_hand_off_restores_all_successor_docs_and_assigned_reviews() {
+        let (store, dir) = store();
+        let mut open_req = publish(Some(7), "a", "1");
+        open_req.review_requested = true;
+        let open_doc = store.publish(open_req, |_| true).unwrap().doc;
+
+        let mut dismissed_req = publish(Some(8), "b", "2");
+        dismissed_req.path = "specs/second.html".into();
+        dismissed_req.review_requested = true;
+        let dismissed_doc = store.publish(dismissed_req, |_| true).unwrap().doc;
+
+        let mut retracted_req = publish(Some(9), "c", "3");
+        retracted_req.path = "specs/third.html".into();
+        retracted_req.review_requested = true;
+        let retracted_doc = store.publish(retracted_req, |_| true).unwrap().doc;
+
+        // Also seed an assigned review on open_doc that hand_off moves.
+        store
+            .begin_review(
+                "sub-rb00001",
+                &open_doc.id,
+                &"a".repeat(40),
+                &"1".repeat(40),
+                OwnerDocVerdict::Comment,
+                None,
+            )
+            .unwrap();
+        store
+            .finish_review(
+                "sub-rb00001",
+                &PostedOwnerDocReview {
+                    github_review_id: Some(11),
+                    github_review_url: "https://github.com/acme/widgets/pull/7".into(),
+                    posted_at: Some("2025-01-01T00:00:00Z".into()),
+                    line_comment_count: 1,
+                    file_comment_count: 0,
+                    draft_ids: Vec::new(),
+                    wake: None,
+                },
+            )
+            .unwrap();
+        assert!(store.assign_review("sub-rb00001", "agent001").unwrap());
+        // Republish open_doc with --review so it has an open review request
+        // after the earlier assigned review.
+        let mut open_req_v2 = publish(Some(7), "d", "4");
+        open_req_v2.review_requested = true;
+        store.publish(open_req_v2, |_| true).unwrap();
+
+        // Forward hand_off moves all three open-review docs and the assigned review.
+        store.hand_off("agent001", "succ0001", "succ-h2").unwrap();
+        for id in [&open_doc.id, &dismissed_doc.id, &retracted_doc.id] {
+            let doc = store.get(id).unwrap().unwrap();
+            assert_eq!(doc.author_session_id, "succ0001");
+            assert_eq!(doc.author_session_name.as_deref(), Some("succ-h2"));
+        }
+        assert_eq!(
+            store.assigned_doc_session(&open_doc.id).unwrap().as_deref(),
+            Some("succ0001")
+        );
+
+        // Before rollback runs, dismissed_doc is dismissed, retracted_doc is
+        // retracted, and open_doc receives a posted review (closing its request).
+        assert!(store.dismiss_review(&dismissed_doc.id).unwrap());
+        assert!(store.retract(&retracted_doc.id).unwrap().is_some());
+        store
+            .begin_review(
+                "sub-rb00002",
+                &open_doc.id,
+                &"d".repeat(40),
+                &"4".repeat(40),
+                OwnerDocVerdict::Approve,
+                None,
+            )
+            .unwrap();
+        store
+            .finish_review(
+                "sub-rb00002",
+                &PostedOwnerDocReview {
+                    github_review_id: Some(12),
+                    github_review_url: "https://github.com/acme/widgets/pull/7".into(),
+                    posted_at: Some("2026-12-07T00:00:00Z".into()),
+                    line_comment_count: 0,
+                    file_comment_count: 0,
+                    draft_ids: Vec::new(),
+                    wake: None,
+                },
+            )
+            .unwrap();
+
+        // Rollback must still restore every doc and assigned review to agent001,
+        // and remain idempotent when repeated.
+        for _ in 0..2 {
+            store
+                .rollback_hand_off("succ0001", "agent001", "memo-writer")
+                .unwrap();
+            for id in [&open_doc.id, &dismissed_doc.id, &retracted_doc.id] {
+                let doc = store.get(id).unwrap().unwrap();
+                assert_eq!(doc.author_session_id, "agent001");
+                assert_eq!(doc.author_session_name.as_deref(), Some("memo-writer"));
+            }
+            assert_eq!(
+                store.assigned_doc_session(&open_doc.id).unwrap().as_deref(),
+                Some("agent001")
+            );
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
