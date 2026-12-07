@@ -1708,3 +1708,304 @@ async fn the_sync_pass_ends_a_ticket_wait_and_task_complete_names_waiters() {
     );
     assert_eq!(f.store().open_waits().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn sm2787_multiple_job_waits_end_promptly_when_queue_job_completes() {
+    let dir = temp_dir();
+    let state_file = dir.join("sessions.json");
+    let queue_state_dir = dir.join("queue-runner");
+    let working_dir = dir.join("job-cwd");
+    fs::create_dir_all(&working_dir).unwrap();
+    let tmux_socket = format!(
+        "sm-2787-test-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let session = |id: &str, status: &str| {
+        json!({
+            "id": id, "name": format!("claude-{id}"), "friendly_name": format!("{id}-agent"),
+            "working_dir": working_dir.display().to_string(),
+            "tmux_session": format!("claude-{id}"),
+            "tmux_socket_name": tmux_socket,
+            "log_file": dir.join(format!("{id}.log")).display().to_string(),
+            "status": status,
+            "created_at": "2026-09-24T00:00:00Z", "last_activity": "2026-09-24T00:01:00Z",
+            "parent_session_id": null,
+        })
+    };
+    fs::write(
+        &state_file,
+        json!({"sessions": [
+            session("lead0001", "idle"),
+            session("eng00001", "idle"),
+            session("eng00002", "idle"),
+            session("other001", "running"),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = AppConfig {
+        paths: PathsConfig {
+            state_file: state_file.display().to_string(),
+            ..PathsConfig::default()
+        },
+        sm_send: SmSendConfig {
+            db_path: dir.join("message_queue.db").display().to_string(),
+        },
+        ..AppConfig::default()
+    };
+    config.queue_runner.state_dir = queue_state_dir.display().to_string();
+    config.rust_core.runtime_enabled = true;
+    config.rust_core.fixture_writes_enabled = true;
+    config.rust_core.tmux_socket_name = Some(tmux_socket);
+    config.rust_core.log_dir = Some(dir.join("logs").display().to_string());
+    // Push the claim sync interval far out so this test proves waits end from
+    // the job-completion path rather than waiting for the 5-minute sync pass.
+    config.work_claims.sync_interval_seconds = 3600;
+    let items = StubItems::default();
+    let state = AppState::new(config)
+        .with_work_item_source(Arc::new(items.clone()))
+        .with_merge_hold_source(Arc::new(items))
+        .with_owner_doc_source(Arc::new(StubDocs));
+    WorkClaimStore::new(dir.join("message_queue.db"))
+        .ensure_schema()
+        .unwrap();
+    let f = Fixture {
+        app: router(state.clone()),
+        state: state.clone(),
+        items: StubItems::default(),
+        findings: StubFindings::default(),
+        dir: dir.clone(),
+    };
+
+    // Start a real gated queue job that stays running until we create `gate`.
+    let (status, job) = request(
+        &f.app,
+        "POST",
+        "/queue-jobs",
+        Some(json!({
+            "type": "tests",
+            "label": "sm-2787-restart",
+            "argv": ["/bin/sh", "-c", "while [ ! -e gate ]; do sleep 0.05; done"],
+            "cwd": working_dir.display().to_string(),
+            "notify_target": "other001",
+            "requester_session_id": "other001",
+            "timeout_seconds": 30
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{job}");
+    let job_id = job["id"].as_str().unwrap().to_owned();
+
+    // Three agents wait on the same running job, as in sm#2787.
+    let target = format!("queue:{job_id}");
+    for waiter in ["lead0001", "eng00001", "eng00002"] {
+        let (status, body) = open_wait(&f, waiter, &target, &eta(60)).await;
+        assert_eq!(status, StatusCode::CREATED, "{waiter}: {body}");
+        assert_eq!(body["target_kind"], "job");
+        assert_eq!(body["target_ref"], job_id);
+    }
+    let (_, feed) = request(&f.app, "GET", "/session-obligations", None).await;
+    for waiter in ["lead0001", "eng00001", "eng00002"] {
+        assert_eq!(
+            feed_entry(&feed, waiter)["waiting_on"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "{waiter} should be waiting before job ends"
+        );
+    }
+
+    // Release the gate so the job completes with exit 0.
+    fs::write(working_dir.join("gate"), "").unwrap();
+
+    // Without running run_work_claims_sync_pass(), all three waits must end
+    // promptly and enqueue their [sm await] wakes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if f.store().open_waits().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        f.store().open_waits().unwrap().is_empty(),
+        "waits remained open after queue job completed: {:?}",
+        f.store().open_waits().unwrap()
+    );
+
+    let expected = format!(
+        "[sm await] Queue job sm-2787-restart ({job_id}) succeeded. Your wait on it for \"hashes\" ended."
+    );
+    for waiter in ["lead0001", "eng00001", "eng00002"] {
+        assert_eq!(queued_texts(&f, waiter), [expected.as_str()], "{waiter}");
+    }
+    let (_, feed) = request(&f.app, "GET", "/session-obligations", None).await;
+    for waiter in ["lead0001", "eng00001", "eng00002"] {
+        let waiting_on = feed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["session_id"] == waiter)
+            .and_then(|entry| entry["waiting_on"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(waiting_on.is_empty(), "{waiter}: {waiting_on:?}");
+        let (status, listed) = request(
+            &f.app,
+            "GET",
+            &format!("/claims/waits?session_id={waiter}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{waiter}: {listed}");
+        assert_eq!(listed["waiting_on"], json!([]), "{waiter}: {listed}");
+    }
+
+    // A later claim sync pass must not re-notify any waiter.
+    f.state.run_work_claims_sync_pass().unwrap();
+    for waiter in ["lead0001", "eng00001", "eng00002"] {
+        assert_eq!(queued_texts(&f, waiter), [expected.as_str()], "{waiter}");
+    }
+
+    state.shutdown().stop();
+}
+
+#[tokio::test]
+async fn sm2787_cancelled_pending_job_ends_waits_promptly() {
+    let dir = temp_dir();
+    let state_file = dir.join("sessions.json");
+    let queue_state_dir = dir.join("queue-runner");
+    let working_dir = dir.join("job-cwd");
+    fs::create_dir_all(&working_dir).unwrap();
+    let tmux_socket = format!(
+        "sm-2787-cancel-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let session = |id: &str| {
+        json!({
+            "id": id, "name": format!("claude-{id}"), "friendly_name": format!("{id}-agent"),
+            "working_dir": working_dir.display().to_string(),
+            "tmux_session": format!("claude-{id}"),
+            "tmux_socket_name": tmux_socket,
+            "log_file": dir.join(format!("{id}.log")).display().to_string(),
+            "status": "idle",
+            "created_at": "2026-09-24T00:00:00Z", "last_activity": "2026-09-24T00:01:00Z",
+            "parent_session_id": null,
+        })
+    };
+    fs::write(
+        &state_file,
+        json!({"sessions": [session("lead0001"), session("other001")]}).to_string(),
+    )
+    .unwrap();
+    let mut config = AppConfig {
+        paths: PathsConfig {
+            state_file: state_file.display().to_string(),
+            ..PathsConfig::default()
+        },
+        sm_send: SmSendConfig {
+            db_path: dir.join("message_queue.db").display().to_string(),
+        },
+        ..AppConfig::default()
+    };
+    config.queue_runner.state_dir = queue_state_dir.display().to_string();
+    config.queue_runner.max_running_jobs = 1;
+    config.rust_core.runtime_enabled = true;
+    config.rust_core.fixture_writes_enabled = true;
+    config.rust_core.tmux_socket_name = Some(tmux_socket);
+    config.rust_core.log_dir = Some(dir.join("logs").display().to_string());
+    config.work_claims.sync_interval_seconds = 3600;
+    let items = StubItems::default();
+    let state = AppState::new(config)
+        .with_work_item_source(Arc::new(items.clone()))
+        .with_merge_hold_source(Arc::new(items))
+        .with_owner_doc_source(Arc::new(StubDocs));
+    WorkClaimStore::new(dir.join("message_queue.db"))
+        .ensure_schema()
+        .unwrap();
+    let f = Fixture {
+        app: router(state.clone()),
+        state: state.clone(),
+        items: StubItems::default(),
+        findings: StubFindings::default(),
+        dir: dir.clone(),
+    };
+
+    // First job occupies the single tests slot; second job stays pending.
+    let (status, blocker) = request(
+        &f.app,
+        "POST",
+        "/queue-jobs",
+        Some(json!({
+            "type": "tests",
+            "label": "blocker",
+            "argv": ["/bin/sh", "-c", "while [ ! -e gate ]; do sleep 0.05; done"],
+            "cwd": working_dir.display().to_string(),
+            "notify_target": "other001",
+            "requester_session_id": "other001",
+            "timeout_seconds": 30
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocker}");
+    let (status, pending) = request(
+        &f.app,
+        "POST",
+        "/queue-jobs",
+        Some(json!({
+            "type": "tests",
+            "label": "pending-target",
+            "argv": ["/bin/sh", "-c", "true"],
+            "cwd": working_dir.display().to_string(),
+            "notify_target": "other001",
+            "requester_session_id": "other001",
+            "timeout_seconds": 30
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["state"], "pending");
+    let pending_id = pending["id"].as_str().unwrap().to_owned();
+
+    let (status, body) = open_wait(&f, "lead0001", &format!("queue:{pending_id}"), &eta(60)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Cancel the pending job (uses the transactional cancel path).
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("/queue-jobs/{pending_id}/cancel"),
+        Some(json!({ "requester_session_id": "other001" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "cancelled");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if f.store().open_waits().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(f.store().open_waits().unwrap().is_empty());
+    assert_eq!(
+        queued_texts(&f, "lead0001"),
+        [format!(
+            "[sm await] Queue job pending-target ({pending_id}) cancelled. Your wait on it for \"hashes\" ended."
+        )]
+    );
+
+    // Let the blocker finish cleanly before shutting down.
+    fs::write(working_dir.join("gate"), "").unwrap();
+    state.shutdown().stop();
+}

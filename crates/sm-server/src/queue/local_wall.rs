@@ -228,6 +228,7 @@ pub(crate) fn cancel_pending_jobs_for_restaging(state_dir: &Path, agent: &str) -
     let connection = open_queue_jobs_connection(&state_dir.join("queue_runner.db"))?;
     init_queue_jobs_schema(&connection)?;
     let transaction = connection.unchecked_transaction()?;
+    let mut cancelled_any = false;
     for job in list_queue_job_runtime_records_recent_conn(
         &transaction,
         &runtime_finished_since(QueueAdmissionPolicy::default()),
@@ -242,8 +243,12 @@ pub(crate) fn cancel_pending_jobs_for_restaging(state_dir: &Path, agent: &str) -
         // The normal completion path retains a durable notification for the
         // queue's next delivery pass, without starting any replacement work.
         finish_queue_job_conn(&transaction, &job, "cancelled", None, None)?;
+        cancelled_any = true;
     }
     transaction.commit()?;
+    if cancelled_any {
+        super::notify_queue_job_terminal();
+    }
     Ok(())
 }
 

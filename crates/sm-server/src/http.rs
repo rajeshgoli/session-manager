@@ -1170,6 +1170,13 @@ impl AppState {
         claims::run_sync_pass(self)
     }
 
+    /// Ends open queue-job waits whose job has already finished and delivers
+    /// their wakes (sm#2787). The live server runs this on queue job
+    /// completion; tests call it directly.
+    pub fn run_job_wait_endings_pass(&self) -> anyhow::Result<Vec<String>> {
+        agent_waits::run_job_wait_endings_pass(self)
+    }
+
     /// The sync pass's doc step alone: end review requests on merged or
     /// closed PRs. Tests call it without the claims machinery.
     pub fn end_closed_pr_review_requests(&self) -> anyhow::Result<()> {

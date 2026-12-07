@@ -46,6 +46,15 @@ pub(super) async fn post_wait(
     let target = parse_target(&state, &waiter.id, &payload.target, false)?;
     let store = claims::work_claim_store(&state);
     let (wait, created) = store.open_wait(&waiter.id, &target, &deliverable, until, now)?;
+    // If the job finished between parse_target and open_wait, wake the watcher
+    // so the new wait does not wait for the next fallback sweep (sm#2787).
+    if let WaitTarget::Job(ref id) = target {
+        match RetainedQueueStore::get_queue_job_strict_from_path(&queue_db(&state), id) {
+            Ok(Some(job)) if matches!(job.state.as_str(), "pending" | "running") => {}
+            Ok(_) => crate::queue::notify_queue_job_terminal(),
+            Err(_) => {}
+        }
+    }
     let sessions = claims::session_directory(&state)?;
     let mut view = wait_view(&wait, &sessions, &ticket_titles(&state, [&wait])?);
     view["created"] = json!(created);
@@ -242,6 +251,85 @@ pub(super) fn ended_jobs(state: &AppState, waits: &[AgentWait]) -> BTreeMap<Stri
         ended.insert(id, job);
     }
     ended
+}
+
+/// Fallback sweep interval for queue-job waits in case a job ended before the
+/// watcher started or outside the in-process terminal signal.
+const JOB_WAIT_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends open waits on queue jobs that have already finished and delivers their
+/// wake messages immediately (sm#2787). Runs on queue job completion and on a
+/// short fallback interval instead of waiting for the 5-minute claim sync pass.
+pub(super) fn run_job_wait_endings_pass(state: &AppState) -> anyhow::Result<Vec<String>> {
+    if !expand_home(&state.config.sm_send.db_path).exists() {
+        return Ok(Vec::new());
+    }
+    let store = claims::work_claim_store(state);
+    let waits = store.open_job_waits()?;
+    if waits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let jobs = ended_jobs(state, &waits);
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sessions = claims::session_directory(state)?;
+    let notified = store.end_job_waits(&jobs, &sessions, time::OffsetDateTime::now_utc())?;
+    if !notified.is_empty() {
+        claims::deliver_claim_notices(state, &notified);
+    }
+    Ok(notified)
+}
+
+async fn run_job_wait_endings_blocking(state: &Arc<AppState>) {
+    let pass_state = state.clone();
+    match tokio::task::spawn_blocking(move || run_job_wait_endings_pass(&pass_state)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => eprintln!("queue job wait endings pass failed: {error:#}"),
+        Err(error) => eprintln!("queue job wait endings task failed: {error}"),
+    }
+}
+
+/// Background task that ends `sm await queue:<job>` waits as soon as a queue
+/// job finishes, with a short fallback sweep for restart/recovery races
+/// (sm#2787).
+pub(super) fn spawn_job_wait_watcher(state: Arc<AppState>) {
+    let mut shutdown = state.shutdown().subscribe();
+    tokio::spawn(async move {
+        let mut seen = crate::queue::queue_job_terminal_seq();
+        // Run once on startup so jobs that finished during a server restart
+        // or handover clear their waits immediately.
+        run_job_wait_endings_blocking(&state).await;
+        loop {
+            if state.shutdown().is_stopped() {
+                return;
+            }
+            let notified = crate::queue::queue_job_terminal_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = crate::queue::queue_job_terminal_seq();
+            if current != seen {
+                seen = current;
+                run_job_wait_endings_blocking(&state).await;
+                continue;
+            }
+            tokio::select! {
+                _ = &mut notified => {
+                    seen = crate::queue::queue_job_terminal_seq();
+                    run_job_wait_endings_blocking(&state).await;
+                }
+                _ = tokio::time::sleep(JOB_WAIT_SWEEP_INTERVAL) => {
+                    seen = crate::queue::queue_job_terminal_seq();
+                    run_job_wait_endings_blocking(&state).await;
+                }
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Cached titles of the tickets the waits name, by `(repo, number)`.

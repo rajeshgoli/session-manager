@@ -799,6 +799,7 @@ pub(super) fn init_work_claims(state: Arc<AppState>) {
     if !state.config.rust_core.runtime_enabled {
         return;
     }
+    super::agent_waits::spawn_job_wait_watcher(state.clone());
     let interval = state.config.work_claims.sync_interval();
     tokio::spawn(async move {
         loop {
