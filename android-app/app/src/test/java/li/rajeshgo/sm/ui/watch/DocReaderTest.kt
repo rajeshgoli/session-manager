@@ -244,4 +244,20 @@ class DocReaderTest {
         assertEquals(31_000L, schedule.sumOf { it!! })
         assertNull(readerRetryDelayMs(7))
     }
+
+    @Test
+    fun clientCertRequestsForTheSmHostAreNeverCancelled() {
+        // sm#2789: WebView remembers a cancel per host until the process dies, so a missing
+        // certificate must reload (and ignore if still missing), never cancel.
+        assertEquals(ClientCertAnswer.Proceed, clientCertAnswer(server, "sm-app.example.com", hasCertificate = true))
+        assertEquals(ClientCertAnswer.Proceed, clientCertAnswer(" $server/ ", "SM-APP.example.com", hasCertificate = true))
+        assertEquals(ClientCertAnswer.Reload, clientCertAnswer(server, "sm-app.example.com", hasCertificate = false))
+    }
+
+    @Test
+    fun clientCertRequestsFromOtherHostsAreCancelled() {
+        assertEquals(ClientCertAnswer.Cancel, clientCertAnswer(server, "sm.example.com", hasCertificate = true))
+        assertEquals(ClientCertAnswer.Cancel, clientCertAnswer(server, null, hasCertificate = true))
+        assertEquals(ClientCertAnswer.Cancel, clientCertAnswer("not a url", "sm-app.example.com", hasCertificate = true))
+    }
 }
