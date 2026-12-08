@@ -959,3 +959,29 @@ test('opening the messages panel narrows a full terminal without corrupting rows
     await context.close();
   } finally { await browser.close(); }
 });
+
+test('emoji redraws above the prompt keep relative CSI B cursor moves aligned (#2791)', async () => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  try {
+    const { context, page, errors } = await open(browser, { viewport: { width: 1440, height: 900 } });
+    await page.goto(`${ORIGIN}/terminal/sm-1726-engineer`);
+    await page.locator('.term-page[data-connection="Live"]').waitFor();
+    await page.evaluate(() => {
+      const attachment = '  \u25b8 \u{1f4ce} 1 media attached (file, 4.3 MB, image/png)  (ctrl+o to expand)';
+      const stream =
+        "\x1b[10;1H> Still kind of missing the face, the body is ok. What's the update p" +
+        `\x1b[8;1H\x1b[K${attachment}\x1b[2Br` +
+        `\x1b[8;1H\x1b[K${attachment}\x1b[2Bro` +
+        `\x1b[8;1H\x1b[K${attachment}\x1b[2Brom` +
+        `\x1b[8;1H\x1b[K${attachment}\x1b[10;73Hp` +
+        `\x1b[8;1H\x1b[K${attachment}\x1b[10;73Hpt for it?`;
+      const bytes = new TextEncoder().encode(stream);
+      let binary = '';
+      for (const b of bytes) binary += String.fromCharCode(b);
+      window.sockets[0].onmessage({ data: JSON.stringify({ type: 'output', sequence: 2, data: btoa(binary) }) });
+    });
+    await page.locator('.xterm-rows', { hasText: "What's the update prompt for it?" }).waitFor();
+    assert.deepEqual(errors, []);
+    await context.close();
+  } finally { await browser.close(); }
+});

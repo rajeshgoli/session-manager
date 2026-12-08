@@ -10,7 +10,7 @@ const root = resolve('crates/sm-server/src/web');
 const modules = new Map();
 function load(path) {
   if (modules.has(path)) return modules.get(path);
-  const src = path.endsWith('/vendor/xterm.js') || path.endsWith('/vendor/addon-fit.js')
+  const src = path.endsWith('/vendor/xterm.js') || path.endsWith('/vendor/addon-fit.js') || path.endsWith('/vendor/addon-unicode-graphemes.js')
     ? 'export {};'
     : readFileSync(path, 'utf8');
   const m = new SourceTextModule(src, { identifier: path });

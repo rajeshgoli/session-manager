@@ -1052,6 +1052,7 @@ private fun terminalAssetResponse(context: android.content.Context, uri: Uri?): 
         "/vendor/xterm.css" -> "sm_terminal/vendor/xterm.css"
         "/vendor/xterm.js" -> "sm_terminal/vendor/xterm.js"
         "/vendor/addon-fit.js" -> "sm_terminal/vendor/addon-fit.js"
+        "/vendor/addon-unicode-graphemes.js" -> "sm_terminal/vendor/addon-unicode-graphemes.js"
         else -> return blockedTerminalAssetResponse()
     }
     val mimeType = when {

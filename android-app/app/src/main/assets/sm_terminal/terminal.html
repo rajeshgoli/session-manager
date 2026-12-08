@@ -144,6 +144,7 @@
   </div>
   <script src="vendor/xterm.js"></script>
   <script src="vendor/addon-fit.js"></script>
+  <script src="vendor/addon-unicode-graphemes.js"></script>
   <script src="terminal_keys.js"></script>
   <script>
     const terminalElement = document.getElementById("terminal");
@@ -159,8 +160,9 @@
     let resizeAnchor = null;
     let resizeAnchorTimer = null;
     const fitAddon = new FitAddon.FitAddon();
+    const unicodeAddon = new UnicodeGraphemesAddon.UnicodeGraphemesAddon();
     const term = new Terminal({
-      allowProposedApi: false,
+      allowProposedApi: true,
       convertEol: false,
       cursorBlink: true,
       cursorStyle: "block",
@@ -193,6 +195,9 @@
       }
     });
     term.loadAddon(fitAddon);
+    // Match tmux's modern Unicode emoji and variation-selector widths so relative cursor moves stay aligned (#2791).
+    term.loadAddon(unicodeAddon);
+    term.unicode.activeVersion = "15-graphemes";
 
     // tmux with `mouse on` asks the terminal to report clicks, so a tap would reach
     // tmux. The page keeps taps for itself and only remembers the request: while the
