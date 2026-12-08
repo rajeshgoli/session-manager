@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,8 +51,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.net.URI
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import li.rajeshgo.sm.data.model.SessionClaim
 import li.rajeshgo.sm.data.model.SessionDoc
 import li.rajeshgo.sm.data.model.SessionMessage
@@ -70,8 +74,13 @@ import li.rajeshgo.sm.ui.inbox.ThreadTarget
 class DocReaderAuth(
     val serverUrl: String,
     val accessToken: String,
-    val clientCertificate: DeviceClientCertificate?,
+    clientCertificate: DeviceClientCertificate?,
+    /** Loads the certificate again when it was missing at open (a transient keystore failure). */
+    val reloadCertificate: suspend () -> DeviceClientCertificate? = { null },
 ) {
+    @Volatile
+    var clientCertificate: DeviceClientCertificate? = clientCertificate
+
     val headers: Map<String, String> get() = mapOf("Authorization" to "Bearer $accessToken")
 }
 
@@ -80,10 +89,12 @@ suspend fun loadDocReaderAuth(settingsRepository: SettingsRepository): DocReader
     val serverUrl = settingsRepository.serverUrl.first().trim()
     val accessToken = settingsRepository.accessToken.first().trim()
     if (serverUrl.isBlank() || accessToken.isBlank()) return null
+    val factory = HttpClientFactory(settingsRepository)
     return DocReaderAuth(
         serverUrl = serverUrl,
         accessToken = accessToken,
-        clientCertificate = HttpClientFactory(settingsRepository).deviceClientCertificate(),
+        clientCertificate = factory.deviceClientCertificate(),
+        reloadCertificate = { factory.deviceClientCertificate() },
     )
 }
 
@@ -221,6 +232,30 @@ private fun originOf(url: String): String? {
     val scheme = uri.scheme ?: return null
     val authority = uri.rawAuthority ?: return null
     return "$scheme://$authority"
+}
+
+/**
+ * How the reader answers a TLS client-certificate request (sm#2789). WebView remembers a proceed or a
+ * cancel for that host and port until the app process dies, so one cancel to the sm host makes every
+ * later page load reach Cloudflare without the device certificate, which refuses it with a 403.
+ */
+enum class ClientCertAnswer {
+    /** The sm host, certificate in hand: send it. */
+    Proceed,
+
+    /** The sm host, but the certificate did not load: load it again, then send it or ignore. */
+    Reload,
+
+    /** Any other host: never send it the device certificate. */
+    Cancel,
+}
+
+fun clientCertAnswer(serverUrl: String, requestHost: String?, hasCertificate: Boolean): ClientCertAnswer {
+    val serverHost = runCatching { URI(serverUrl.trim()).host }.getOrNull()
+    if (serverHost == null || requestHost == null || !requestHost.equals(serverHost, ignoreCase = true)) {
+        return ClientCertAnswer.Cancel
+    }
+    return if (hasCertificate) ClientCertAnswer.Proceed else ClientCertAnswer.Reload
 }
 
 enum class DocNavigation {
@@ -502,6 +537,7 @@ private fun DocReaderWebView(
     onServerDown: (url: String) -> Unit,
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val scope = rememberCoroutineScope()
     DisposableEffect(Unit) {
         onDispose {
             webViewRef?.destroy()
@@ -547,11 +583,22 @@ private fun DocReaderWebView(
 
                     override fun onReceivedClientCertRequest(view: WebView, request: ClientCertRequest) {
                         val certificate = auth.clientCertificate
-                        val serverHost = runCatching { URI(auth.serverUrl.trim()).host }.getOrNull()
-                        if (certificate != null && request.host.equals(serverHost, ignoreCase = true)) {
-                            request.proceed(certificate.privateKey, certificate.certificateChain)
-                        } else {
-                            request.cancel()
+                        when (clientCertAnswer(auth.serverUrl, request.host, certificate != null)) {
+                            ClientCertAnswer.Proceed ->
+                                request.proceed(certificate!!.privateKey, certificate.certificateChain)
+                            ClientCertAnswer.Cancel -> request.cancel()
+                            // Never cancel the sm host: WebView would remember it (sm#2789).
+                            // ignore() is not remembered, so the next request asks again.
+                            ClientCertAnswer.Reload -> scope.launch {
+                                val reloaded = runCatching { withContext(Dispatchers.IO) { auth.reloadCertificate() } }.getOrNull()
+                                if (reloaded != null) {
+                                    auth.clientCertificate = reloaded
+                                    request.proceed(reloaded.privateKey, reloaded.certificateChain)
+                                } else {
+                                    android.util.Log.w("DocReader", "No device certificate for ${request.host}; the page loads without it")
+                                    request.ignore()
+                                }
+                            }
                         }
                     }
 
