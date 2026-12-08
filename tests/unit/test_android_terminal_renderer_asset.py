@@ -110,3 +110,21 @@ def test_terminal_updates_do_not_steal_composer_focus():
     fit = source.split("function fitAndReport()", 1)[1].split("function terminalViewport", 1)[0]
     assert "term.focus()" not in fit
     assert "window.smFocus();" not in WATCH_SCREEN.read_text()
+
+
+def test_terminal_asset_loads_and_allowlists_unicode_graphemes_addon():
+    source = TERMINAL_ASSET.read_text()
+    watch_source = WATCH_SCREEN.read_text()
+    repo_root = Path(__file__).resolve().parents[2]
+    android_vendor = (
+        TERMINAL_ASSET.parent / "vendor" / "addon-unicode-graphemes.js"
+    )
+    web_vendor = (
+        repo_root / "crates" / "sm-server" / "src" / "web" / "vendor" / "addon-unicode-graphemes.js"
+    )
+
+    assert '<script src="vendor/addon-unicode-graphemes.js"></script>' in source
+    assert "allowProposedApi: true" in source
+    assert 'term.unicode.activeVersion = "15-graphemes"' in source
+    assert '"/vendor/addon-unicode-graphemes.js" -> "sm_terminal/vendor/addon-unicode-graphemes.js"' in watch_source
+    assert android_vendor.read_bytes() == web_vendor.read_bytes()

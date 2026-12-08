@@ -8,6 +8,7 @@ global.self = global;
 const asset = path.resolve(__dirname, '../../android-app/app/src/main/assets/sm_terminal');
 const { Terminal } = require(path.join(asset, 'vendor/xterm.js'));
 const { FitAddon } = require(path.join(asset, 'vendor/addon-fit.js'));
+const { UnicodeGraphemesAddon } = require(path.join(asset, 'vendor/addon-unicode-graphemes.js'));
 const source = fs.readFileSync(path.join(asset, 'terminal.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
 
 function renderer() {
@@ -25,7 +26,7 @@ function renderer() {
     addEventListener(name, handler) { this.listeners[name] = handler; },
   });
   const context = vm.createContext({
-    Terminal, FitAddon: { FitAddon }, Uint8Array, atob,
+    Terminal, FitAddon: { FitAddon }, UnicodeGraphemesAddon: { UnicodeGraphemesAddon }, Uint8Array, atob,
     document: { getElementById: id => elements[id] ||= makeElement() },
     window: { TerminalBridge: { copy: (screen, all) => copies.push({ screen, all }), input: data => inputs.push(data), written: seq => acks.push(Number(seq)), scrollbarVisibility: visible => scrollbarVisibility.push(visible) }, addEventListener() {}, requestAnimationFrame() {}, setTimeout() {}, clearTimeout() {} },
   });
@@ -337,5 +338,31 @@ test('Copy terminal hands over the rows in view wherever the terminal is scrolle
     const { screen, all } = r.copies.at(-1);
     assert.equal(screen, Array.from({length: 8}, (_, i) => `line ${15 + i}`).join('\n'), 'what is on screen, not the bottom');
     assert.ok(all.startsWith('line 0\n') && all.endsWith('line 99'));
+  } finally { r.term.dispose(); }
+});
+
+test('emoji and variation-selector widths stay aligned with tmux across relative cursor moves (#2791)', async () => {
+  const r = renderer();
+  try {
+    r.term.resize(94, 12);
+    assert.equal(r.term.unicode.activeVersion, '15-graphemes');
+    const attachment = '  \u25b8 \u{1f4ce} 1 media attached (file, 4.3 MB, image/png)  (ctrl+o to expand)';
+    const stream =
+      "\x1b[10;1H> Still kind of missing the face, the body is ok. What's the update p" +
+      `\x1b[8;1H\x1b[K${attachment}\x1b[2Br` +
+      `\x1b[8;1H\x1b[K${attachment}\x1b[2Bro` +
+      `\x1b[8;1H\x1b[K${attachment}\x1b[2Brom` +
+      `\x1b[8;1H\x1b[K${attachment}\x1b[10;73Hp` +
+      `\x1b[8;1H\x1b[K${attachment}\x1b[10;73Hpt for it?` +
+      '\x1b[2;1H\x1b[K\u26a0\ufe0f!';
+    r.api.smWriteBase64(1, Buffer.from(stream, 'utf8').toString('base64'));
+    await drain(r.term);
+    assert.equal(
+      r.term.buffer.active.getLine(9).translateToString(true),
+      "> Still kind of missing the face, the body is ok. What's the update prompt for it?",
+    );
+    const warnLine = r.term.buffer.active.getLine(1);
+    assert.equal(warnLine.getCell(0).getWidth(), 2, 'variation-selector emoji occupies 2 columns');
+    assert.equal(warnLine.getCell(2).getChars(), '!', 'character after variation-selector emoji lands in column 2');
   } finally { r.term.dispose(); }
 });

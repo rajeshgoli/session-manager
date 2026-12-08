@@ -13,6 +13,7 @@ import { installPageMouse } from './terminal-mouse.js';
 import { isShell, shellFact, ShellCloseButton, ShellAwayPanel, ShellMenu, ShellName, setShellHidden, hiddenShells, HiddenShells } from './shell.js';
 import './vendor/xterm.js';
 import './vendor/addon-fit.js';
+import './vendor/addon-unicode-graphemes.js';
 
 const keys = [['Esc', 'escape'], ['Tab', 'tab'], ['Shift+Tab', 'shift-tab'], ['↑', 'up'], ['↓', 'down'], ['Ctrl-C', 'ctrl-c']];
 const back = () => history.length > 1 ? history.back() : navigate('/');
@@ -420,6 +421,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
     setAway(false);
     setDirectError('');
     const terminal = new window.Terminal({
+      allowProposedApi: true,
       fontFamily: '"SF Mono", Menlo, monospace', fontSize: parseFloat(getComputedStyle(document.documentElement).fontSize) - 1, cursorBlink: true,
       // tmux keeps the history and the wheel scrolls it. sm's tmux draws on the normal
       // screen, so a scrollback here would hold a second, stale copy that a selection
@@ -436,6 +438,10 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
     });
     const fit = new window.FitAddon.FitAddon();
     terminal.loadAddon(fit);
+    // Match tmux's modern Unicode emoji and variation-selector widths so relative cursor moves stay aligned (#2791).
+    const unicode = new window.UnicodeGraphemesAddon.UnicodeGraphemesAddon();
+    terminal.loadAddon(unicode);
+    terminal.unicode.activeVersion = '15-graphemes';
     // URLs and file paths, including ones Claude Code or Codex split across rows (#2580).
     installFileLinks(terminal, id, {
       url: openLink,

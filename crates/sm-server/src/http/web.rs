@@ -66,6 +66,7 @@ const ASSETS: &[Asset] = &[
     asset!("terminal-theme.js", JS),
     asset!("vendor/xterm.js", JS),
     asset!("vendor/addon-fit.js", JS),
+    asset!("vendor/addon-unicode-graphemes.js", JS),
     asset!("vendor/xterm.css", "text/css; charset=utf-8"),
     asset!("board.js", JS),
     asset!("board-start.js", JS),
