@@ -3496,6 +3496,7 @@ async fn tool_use_hook(
                 .as_ref()
                 .is_some_and(|session| session.provider.trim() == "agy")
         {
+            let emitted_at = hook_emitted_at(&payload);
             state.session_store.apply_agy_post_tool_use_hook(
                 &session_id,
                 payload.get("session_id").and_then(Value::as_str),
@@ -3503,6 +3504,7 @@ async fn tool_use_hook(
                     .get("parent_conversation_id")
                     .and_then(Value::as_str),
                 Some(tool_name),
+                emitted_at,
             )?;
         }
 
@@ -29691,6 +29693,178 @@ esc to cancel                                                 accept-edits · Ge
             agy_live_activity_state(&session, Some(approval_pane)),
             Some("stopped")
         );
+    }
+
+    #[tokio::test]
+    async fn agy_fast_turn_post_tool_use_and_stop_transition_to_idle() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-fast-turn-http-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.to_string_lossy().into_owned();
+        config.sm_send.db_path = dir.join("queue.db").to_string_lossy().into_owned();
+        config.tool_logging.db_path = dir.join("tool_usage.db").to_string_lossy().into_owned();
+        config.rust_core.fixture_writes_enabled = true;
+        config.rust_core.runtime_enabled = false;
+        let store = SessionStore::new(state_file);
+        store
+            .create_core_session(
+                CreateCoreSessionRequest {
+                    id: Some("agyfasthttp1".to_owned()),
+                    name: Some("kirkjufell-http".to_owned()),
+                    working_dir: Some(dir.to_string_lossy().into_owned()),
+                    provider: Some("agy".to_owned()),
+                    parent_session_id: None,
+                    node: None,
+                    initial_message: None,
+                    model: Some("gemini-4-hydrogen-high".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                    wait: None,
+                    max_wait_seconds: None,
+                    spawn_prompt_source: None,
+                    spawn_brief: None,
+                    started_by_sm: true,
+                },
+                None,
+            )
+            .unwrap();
+
+        let app = router(AppState::new(config));
+        let post_json = |uri: &str, body: Value| {
+            let mut req = local_request(
+                Method::POST,
+                uri,
+                Body::from(serde_json::to_vec(&body).unwrap()),
+            );
+            req.headers_mut().insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            req
+        };
+        let stamp = |delta_secs: i64| {
+            (OffsetDateTime::now_utc() + time::Duration::seconds(delta_secs))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfasthttp1",
+                        "hookEventName": "SessionStart",
+                        "conversationId": "conv-http-1",
+                        "sm_hook_emitted_at": stamp(-10)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfasthttp1",
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "conv-http-1",
+                        "lastUserInput": "Run echo done",
+                        "sm_hook_emitted_at": stamp(-5)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/tool-use",
+                    json!({
+                        "session_manager_id": "agyfasthttp1",
+                        "provider": "agy",
+                        "hook_event_name": "PostToolUse",
+                        "session_id": "conv-http-1",
+                        "tool_name": "run_command",
+                        "sm_hook_emitted_at": stamp(-3)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/agy",
+                    json!({
+                        "session_manager_id": "agyfasthttp1",
+                        "hookEventName": "Stop",
+                        "conversationId": "conv-http-1",
+                        "fullyIdle": true,
+                        "sm_last_message": "DONE",
+                        "sm_hook_emitted_at": stamp(-2)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Late PostToolUse from before Stop must not mutate session state.
+        assert_eq!(
+            app.clone()
+                .oneshot(post_json(
+                    "/hooks/tool-use",
+                    json!({
+                        "session_manager_id": "agyfasthttp1",
+                        "provider": "agy",
+                        "hook_event_name": "PostToolUse",
+                        "session_id": "conv-http-1",
+                        "tool_name": "run_command",
+                        "sm_hook_emitted_at": stamp(-4)
+                    }),
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let session = store.get_session("agyfasthttp1").unwrap().unwrap();
+        assert_eq!(session.status, "idle");
+        assert_eq!(session.turns_completed, 1);
+
+        let watch_resp = app
+            .oneshot(local_request(Method::GET, "/watch/state", Body::empty()))
+            .await
+            .unwrap();
+        assert_eq!(watch_resp.status(), StatusCode::OK);
+        let watch_body: Value =
+            serde_json::from_slice(&to_bytes(watch_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let agent = watch_body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "agyfasthttp1")
+            .expect("agyfasthttp1 in /watch/state");
+        assert_eq!(agent["facts"]["agent"]["state"], "idle");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

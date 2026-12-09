@@ -524,6 +524,15 @@ impl SessionStore {
         }
     }
 
+    fn record_pending_agy_launch_turn(&self, session_id: &str, turn: AppliedPendingAgyLaunchTurn) {
+        let at = turn
+            .emitted_at
+            .as_deref()
+            .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+            .unwrap_or_else(OffsetDateTime::now_utc);
+        self.record_turn_message(session_id, "agy", at, turn.reply_timing, &turn.last_message);
+    }
+
     /// The Finished row for one `sm task-complete`.
     fn record_finished(&self, session_id: &str, completed_at: &str) {
         let Some(store) = self.turn_message_store() else {
@@ -1777,14 +1786,24 @@ impl SessionStore {
             );
         }
         session.insert("last_activity".to_owned(), Value::String(now_rfc3339()));
-        let recovered = serde_json::from_value::<SessionRecord>(Value::Object(session.clone()))?;
-        mark_runtime_launch_applied(
-            &mut state,
-            launch_id,
-            recovered_provider_resume_id.as_deref(),
-        )?;
+        let applied_pending_turn =
+            apply_pending_agy_launch_state(&mut state, &launch.session_id, launch_id)?;
+        let recovered = {
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let session = session_object_mut(sessions, &launch.session_id)
+                .ok_or_else(|| anyhow::anyhow!("runtime launch session disappeared"))?;
+            serde_json::from_value::<SessionRecord>(Value::Object(session.clone()))?
+        };
+        let applied_resume_id = recovered
+            .provider_resume_id
+            .as_deref()
+            .or(recovered_provider_resume_id.as_deref());
+        mark_runtime_launch_applied(&mut state, launch_id, applied_resume_id)?;
         self.write_raw_json_value(&state)?;
         drop(_guard);
+        if let Some(turn) = applied_pending_turn {
+            self.record_pending_agy_launch_turn(&launch.session_id, turn);
+        }
         if let Some(provider_resume_id) = recovered_provider_resume_id.as_deref() {
             self.append_seat_session(
                 &launch.session_id,
@@ -2063,6 +2082,7 @@ impl SessionStore {
             updated_at: now.clone(),
             failure_reason: None,
             unsubmitted_teardown_confirmed: false,
+            pending_agy_stop: None,
         });
         rotations[rotation_index].status = "relaunching".to_owned();
         rotations[rotation_index].idle_proof_at = Some(now.clone());
@@ -2147,9 +2167,14 @@ impl SessionStore {
         raw_session.insert("status".to_owned(), Value::String("running".to_owned()));
         raw_session.insert("stopped_at".to_owned(), Value::Null);
         raw_session.insert("last_activity".to_owned(), Value::String(now_rfc3339()));
+        let applied_pending_turn =
+            apply_pending_agy_launch_state(&mut state, session_id, &launch_id)?;
         mark_runtime_launch_applied(&mut state, &launch_id, Some(&rotation.provider_resume_id))?;
         self.write_raw_json_value(&state)?;
         drop(_guard);
+        if let Some(turn) = applied_pending_turn {
+            self.record_pending_agy_launch_turn(session_id, turn);
+        }
         if let Some(artifacts) = codex_fork_artifacts {
             self.start_codex_fork_event_monitor(session.id, artifacts.event_stream_path)?;
         }
@@ -2540,18 +2565,12 @@ impl SessionStore {
         //
         // Emission stamps come from the node that owns the session, so a turn
         // start and its Stop are always compared on a single clock.
-        let superseded_by_emission = match (
+        let superseded = stop_hook_is_superseded(
             emitted_at,
-            json_text(session.get("activity_hook_emitted_at")),
-        ) {
-            (Some(emitted_at), Some(stored)) => timestamp_is_after(&stored, emitted_at),
-            _ => false,
-        };
-        let superseded_by_arrival = received_at.is_some_and(|received_at| {
-            json_text(session.get("activity_hook_at"))
-                .is_some_and(|stored| timestamp_is_after(&stored, received_at))
-        });
-        let superseded = superseded_by_emission || superseded_by_arrival;
+            json_text(session.get("activity_hook_emitted_at")).as_deref(),
+            received_at,
+            json_text(session.get("activity_hook_at")).as_deref(),
+        );
         // When the turn this Stop ends began, for matching it to an owner send.
         // A newer turn already started: this Stop may end an older turn, so it
         // answers nothing. A turn start older than the previous Stop belongs
@@ -2897,7 +2916,7 @@ impl SessionStore {
         }
         let _guard = self.write_guard()?;
         let mut state = self.load_raw_json_value()?;
-        let is_launching = has_active_runtime_launch(&state, session_id)?;
+        let active_launch_id = active_runtime_launch_id(&state, session_id)?;
         let sessions = ensure_sessions_array_mut(&mut state)?;
         let Some(session) = session_object_mut(sessions, session_id) else {
             return Ok(false);
@@ -2916,12 +2935,37 @@ impl SessionStore {
             // During verified initial-brief delivery, the session stays provisionally
             // stopped until launch commits; record the PreInvocation signal so
             // deliver_verified_initial_brief can confirm acceptance without mutating status.
-            if is_launching && !retired {
+            if let Some(launch_id) = active_launch_id.as_deref().filter(|_| !retired) {
+                let now = now_rfc3339();
                 crate::runtime::record_agy_pre_invocation_signal(
                     session_id,
                     conversation_id,
                     last_user_input,
                 );
+                crate::runtime::record_agy_provisional_pre_invocation(
+                    session_id, launch_id, emitted_at, &now,
+                );
+                // If a provisional Stop was already recorded and this
+                // PreInvocation was emitted strictly after it, clear the
+                // superseded pending Stop so launch commits as running.
+                if let Some(emitted_at) = emitted_at {
+                    let mut launches = session_runtime_launch_records(&state)?;
+                    if let Some(launch) = launches
+                        .iter_mut()
+                        .find(|launch| launch.id == launch_id)
+                        .filter(|launch| {
+                            launch
+                                .pending_agy_stop
+                                .as_ref()
+                                .and_then(|stop| stop.emitted_at.as_deref())
+                                .is_some_and(|stop_at| timestamp_is_after(emitted_at, stop_at))
+                        })
+                    {
+                        launch.pending_agy_stop = None;
+                        store_session_runtime_launch_records(&mut state, &launches)?;
+                        self.write_raw_json_value(&state)?;
+                    }
+                }
             }
             return Ok(false);
         }
@@ -2985,6 +3029,7 @@ impl SessionStore {
         conversation_id: Option<&str>,
         parent_conversation_id: Option<&str>,
         tool_name: Option<&str>,
+        emitted_at: Option<&str>,
     ) -> Result<bool> {
         let session_id = session_id.trim();
         if session_id.is_empty()
@@ -3011,9 +3056,30 @@ impl SessionStore {
                 return Ok(false);
             }
         }
+        let superseded = match (
+            emitted_at,
+            json_text(session.get("activity_hook_emitted_at")),
+        ) {
+            (Some(emitted_at), Some(stored)) => timestamp_is_after(&stored, emitted_at),
+            _ => false,
+        };
+        if superseded {
+            return Ok(false);
+        }
+        // PostToolUse is a mid-turn heartbeat; never bump activity_hook_at on an
+        // already-idle session (e.g. a delayed detached curl arriving after Stop).
+        if normalized_status(&json_text(session.get("status")).unwrap_or_default()) != "running" {
+            return Ok(false);
+        }
         let now = now_rfc3339();
         session.insert("last_activity".to_owned(), Value::String(now.clone()));
         session.insert("activity_hook_at".to_owned(), Value::String(now.clone()));
+        if let Some(emitted_at) = emitted_at.map(str::trim).filter(|v| !v.is_empty()) {
+            session.insert(
+                "activity_hook_emitted_at".to_owned(),
+                Value::String(emitted_at.to_owned()),
+            );
+        }
         if let Some(tool_name) = tool_name.map(str::trim).filter(|v| !v.is_empty()) {
             session.insert(
                 "last_tool_name".to_owned(),
@@ -3051,6 +3117,7 @@ impl SessionStore {
         {
             let _guard = self.write_guard()?;
             let mut state = self.load_raw_json_value()?;
+            let active_launch_id = active_runtime_launch_id(&state, session_id)?;
             let sessions = ensure_sessions_array_mut(&mut state)?;
             let Some(session) = session_object_mut(sessions, session_id) else {
                 return Ok(false);
@@ -3058,19 +3125,145 @@ impl SessionStore {
             if let Some(conv) = conv_id {
                 seat_append = Some((conv.to_owned(), transcript_path.map(ToOwned::to_owned)));
             }
-            if raw_session_is_stopped(session) {
-                drop(_guard);
-                if let Some((conv, path)) = seat_append {
-                    self.append_seat_session(session_id, "agy", &conv, path.as_deref());
-                }
-                return Ok(false);
-            }
+            let retired = completion_status_is_retired(
+                json_text(session.get("completion_status")).as_deref(),
+            );
             let stored_root = json_text(session.get("provider_resume_id"));
             let is_subagent = is_explicit_subagent
                 || match (stored_root.as_deref(), conv_id) {
                     (Some(root), Some(conv)) => root != conv,
                     _ => false,
                 };
+            if raw_session_is_stopped(session) {
+                if let Some(launch_id) = active_launch_id.as_deref().filter(|_| !retired) {
+                    if is_subagent {
+                        if let Some(conv) = conv_id {
+                            let now = now_rfc3339();
+                            if let Some(arr) =
+                                session.get_mut("subagents").and_then(Value::as_array_mut)
+                            {
+                                for entry in arr.iter_mut() {
+                                    if entry.get("agent_id").and_then(Value::as_str) == Some(conv)
+                                        && entry.get("status").and_then(Value::as_str)
+                                            == Some("running")
+                                    {
+                                        if let Some(obj) = entry.as_object_mut() {
+                                            obj.insert(
+                                                "status".to_owned(),
+                                                Value::String("completed".to_owned()),
+                                            );
+                                            obj.insert(
+                                                "completed_at".to_owned(),
+                                                Value::String(now.clone()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            self.write_raw_json_value(&state)?;
+                        }
+                    } else {
+                        let mut state_dirty = false;
+                        if stored_root.is_none() {
+                            if let Some(conv) = conv_id {
+                                session.insert(
+                                    "provider_resume_id".to_owned(),
+                                    Value::String(conv.to_owned()),
+                                );
+                                state_dirty = true;
+                            }
+                        }
+                        if let Some(path) = transcript_path.map(str::trim).filter(|v| !v.is_empty())
+                        {
+                            session.insert(
+                                "transcript_path".to_owned(),
+                                Value::String(path.to_owned()),
+                            );
+                            state_dirty = true;
+                        }
+                        if conv_id.is_some() || transcript_path.is_some() {
+                            crate::runtime::record_agy_session_start_signal(
+                                session_id,
+                                conv_id,
+                                transcript_path,
+                            );
+                        }
+                        let provisional_pre_emitted =
+                            crate::runtime::agy_provisional_pre_invocation_emitted_at(
+                                session_id, launch_id,
+                            );
+                        let mut launches = session_runtime_launch_records(&state)?;
+                        if let Some(launch) =
+                            launches.iter_mut().find(|launch| launch.id == launch_id)
+                        {
+                            let superseded_by_pre =
+                                match (emitted_at, provisional_pre_emitted.as_deref()) {
+                                    (Some(stop_at), Some(pre_at)) => {
+                                        timestamp_is_after(pre_at, stop_at)
+                                    }
+                                    _ => false,
+                                };
+                            let superseded_by_prev_stop = match (
+                                emitted_at,
+                                launch
+                                    .pending_agy_stop
+                                    .as_ref()
+                                    .and_then(|stop| stop.emitted_at.as_deref()),
+                            ) {
+                                (Some(stop_at), Some(prev_at)) => {
+                                    timestamp_is_after(prev_at, stop_at)
+                                }
+                                _ => false,
+                            };
+                            if !superseded_by_pre && !superseded_by_prev_stop {
+                                let prev = launch.pending_agy_stop.take();
+                                let turns_completed_delta = prev
+                                    .as_ref()
+                                    .map_or(1, |existing| existing.turns_completed_delta + 1);
+                                let merged_last_message = last_message
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .or_else(|| {
+                                        prev.as_ref()
+                                            .and_then(|existing| existing.last_message.clone())
+                                    });
+                                let merged_transcript_path = transcript_path
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .or_else(|| {
+                                        prev.as_ref()
+                                            .and_then(|existing| existing.transcript_path.clone())
+                                    });
+                                let merged_conv_id = conv_id.map(ToOwned::to_owned).or_else(|| {
+                                    prev.as_ref()
+                                        .and_then(|existing| existing.conversation_id.clone())
+                                });
+                                launch.pending_agy_stop = Some(PendingAgyLaunchStop {
+                                    conversation_id: merged_conv_id,
+                                    fully_idle,
+                                    last_message: merged_last_message,
+                                    transcript_path: merged_transcript_path,
+                                    emitted_at: emitted_at.map(ToOwned::to_owned),
+                                    observed_at: now_rfc3339(),
+                                    turns_completed_delta,
+                                });
+                                store_session_runtime_launch_records(&mut state, &launches)?;
+                                state_dirty = true;
+                            }
+                        }
+                        if state_dirty {
+                            self.write_raw_json_value(&state)?;
+                        }
+                    }
+                }
+                drop(_guard);
+                if let Some((conv, path)) = seat_append {
+                    self.append_seat_session(session_id, "agy", &conv, path.as_deref());
+                }
+                return Ok(false);
+            }
             if is_subagent {
                 if let Some(conv) = conv_id {
                     let now = now_rfc3339();
@@ -3106,18 +3299,12 @@ impl SessionStore {
                 if let Some(path) = transcript_path.map(str::trim).filter(|v| !v.is_empty()) {
                     session.insert("transcript_path".to_owned(), Value::String(path.to_owned()));
                 }
-                let superseded_by_emission = match (
+                let superseded = stop_hook_is_superseded(
                     emitted_at,
-                    json_text(session.get("activity_hook_emitted_at")),
-                ) {
-                    (Some(emitted_at), Some(stored)) => timestamp_is_after(&stored, emitted_at),
-                    _ => false,
-                };
-                let superseded_by_arrival = received_at.is_some_and(|received_at| {
-                    json_text(session.get("activity_hook_at"))
-                        .is_some_and(|stored| timestamp_is_after(&stored, received_at))
-                });
-                let superseded = superseded_by_emission || superseded_by_arrival;
+                    json_text(session.get("activity_hook_emitted_at")).as_deref(),
+                    received_at,
+                    json_text(session.get("activity_hook_at")).as_deref(),
+                );
                 let previous_end = json_text(session.get("activity_hook_at"))
                     .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok());
                 let turn_started = json_text(session.get("activity_turn_start_hook_at"))
@@ -5995,6 +6182,7 @@ impl SessionStore {
             updated_at: launch_time,
             failure_reason: None,
             unsubmitted_teardown_confirmed: false,
+            pending_agy_stop: None,
         });
         record.status = "stopped".to_owned();
         record.stopped_at = Some(now_rfc3339());
@@ -6219,11 +6407,22 @@ impl SessionStore {
         } else {
             *session = updated;
         }
-        record = current_record;
+        let applied_pending_turn =
+            apply_pending_agy_launch_state(&mut state, &current_record.id, &launch_id)?;
+        record = {
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let session = session_object_mut(sessions, &current_record.id)
+                .ok_or_else(|| anyhow::anyhow!("provisional runtime session disappeared"))?;
+            serde_json::from_value::<SessionRecord>(Value::Object(session.clone()))?
+        };
         mark_runtime_launch_applied(&mut state, &launch_id, record.provider_resume_id.as_deref())?;
         if let Err(error) = self.write_raw_json_value(&state) {
             let _ = runtime.kill_session(&record.tmux_session);
             return Err(error);
+        }
+        drop(_guard);
+        if let Some(turn) = applied_pending_turn {
+            self.record_pending_agy_launch_turn(&record.id, turn);
         }
         if matches!(record.provider.as_str(), "codex" | "codex-fork") {
             if let Some(provider_resume_id) = record.provider_resume_id.as_deref() {
@@ -7491,6 +7690,7 @@ impl SessionStore {
             updated_at: launch_time,
             failure_reason: None,
             unsubmitted_teardown_confirmed: false,
+            pending_agy_stop: None,
         });
         {
             let sessions = ensure_sessions_array_mut(&mut state)?;
@@ -7708,9 +7908,25 @@ impl SessionStore {
                 Value::String(transcript_path.to_owned()),
             );
         }
-        let restored = serde_json::from_value::<SessionRecord>(Value::Object(session.clone()))?;
-        mark_runtime_launch_applied(&mut state, &launch_id, provider_resume_id.as_deref())?;
+        let applied_pending_turn =
+            apply_pending_agy_launch_state(&mut state, session_id, &launch_id)?;
+        let restored = {
+            let sessions = ensure_sessions_array_mut(&mut state)?;
+            let Some(session) = session_object_mut(sessions, session_id) else {
+                return Ok(None);
+            };
+            serde_json::from_value::<SessionRecord>(Value::Object(session.clone()))?
+        };
+        let applied_resume_id = restored
+            .provider_resume_id
+            .as_deref()
+            .or(provider_resume_id.as_deref());
+        mark_runtime_launch_applied(&mut state, &launch_id, applied_resume_id)?;
         self.write_raw_json_value(&state)?;
+        drop(_guard);
+        if let Some(turn) = applied_pending_turn {
+            self.record_pending_agy_launch_turn(&restored.id, turn);
+        }
         if let Some(provider_resume_id) = provider_resume_id_for_restore(&restored) {
             self.append_seat_session(
                 &restored.id,
@@ -17110,11 +17326,167 @@ fn validate_json_parent_route(
     Ok(())
 }
 
+fn active_runtime_launch_id(state: &Value, session_id: &str) -> Result<Option<String>> {
+    Ok(session_runtime_launch_records(state)?
+        .into_iter()
+        .rev()
+        .find(|launch| {
+            launch.session_id == session_id
+                && matches!(launch.status.as_str(), "prepared" | "launching")
+        })
+        .map(|launch| launch.id))
+}
+
 fn has_active_runtime_launch(state: &Value, session_id: &str) -> Result<bool> {
-    Ok(session_runtime_launch_records(state)?.iter().any(|launch| {
-        launch.session_id == session_id
-            && matches!(launch.status.as_str(), "prepared" | "launching")
-    }))
+    Ok(active_runtime_launch_id(state, session_id)?.is_some())
+}
+
+struct AppliedPendingAgyLaunchTurn {
+    last_message: String,
+    emitted_at: Option<String>,
+    reply_timing: crate::turn_messages::ReplyTiming,
+}
+
+/// Replay any root-conversation `PreInvocation` / `Stop` hooks observed while an
+/// `agy` runtime launch was still provisional (`status == "stopped"`).
+///
+/// Must be called under `write_guard()` after the launch commit transitions the
+/// session out of `stopped` and before `mark_runtime_launch_applied` clears the
+/// launch record's pending stop.
+fn apply_pending_agy_launch_state(
+    state: &mut Value,
+    session_id: &str,
+    launch_id: &str,
+) -> Result<Option<AppliedPendingAgyLaunchTurn>> {
+    let provisional_pre =
+        crate::runtime::take_agy_provisional_pre_invocation(session_id, launch_id);
+    let pending_stop = session_runtime_launch_records(state)?
+        .into_iter()
+        .find(|record| record.id == launch_id)
+        .and_then(|record| record.pending_agy_stop);
+
+    if provisional_pre.is_none() && pending_stop.is_none() {
+        return Ok(None);
+    }
+
+    let sessions = ensure_sessions_array_mut(state)?;
+    let Some(session) = session_object_mut(sessions, session_id) else {
+        return Ok(None);
+    };
+    if json_text(session.get("provider")).as_deref() != Some("agy") {
+        return Ok(None);
+    }
+
+    let now = now_rfc3339();
+    if let Some(stop) = pending_stop {
+        let pre_supersedes_stop = match (
+            provisional_pre
+                .as_ref()
+                .and_then(|pre| pre.emitted_at.as_deref()),
+            stop.emitted_at.as_deref(),
+        ) {
+            (Some(pre_at), Some(stop_at)) => timestamp_is_after(pre_at, stop_at),
+            _ => false,
+        };
+
+        if json_text(session.get("provider_resume_id")).is_none() {
+            if let Some(conv) = stop.conversation_id.as_deref() {
+                session.insert(
+                    "provider_resume_id".to_owned(),
+                    Value::String(conv.to_owned()),
+                );
+            }
+        }
+        if let Some(path) = stop.transcript_path.as_deref() {
+            session.insert("transcript_path".to_owned(), Value::String(path.to_owned()));
+        }
+
+        let turn_started = provisional_pre
+            .as_ref()
+            .and_then(|pre| OffsetDateTime::parse(&pre.observed_at, &Rfc3339).ok());
+        let reply_timing = if pre_supersedes_stop {
+            crate::turn_messages::ReplyTiming::Unknown
+        } else if let Some(started) = turn_started {
+            crate::turn_messages::ReplyTiming::Started(started)
+        } else {
+            crate::turn_messages::ReplyTiming::AtMessage
+        };
+        let applied_turn = stop.last_message.as_deref().map(|last_message| {
+            let summary = last_message.chars().take(120).collect::<String>();
+            session.insert("last_action_summary".to_owned(), Value::String(summary));
+            AppliedPendingAgyLaunchTurn {
+                last_message: last_message.to_owned(),
+                emitted_at: stop.emitted_at.clone(),
+                reply_timing,
+            }
+        });
+
+        let turns = session
+            .get("turns_completed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        session.insert(
+            "turns_completed".to_owned(),
+            json!(turns + stop.turns_completed_delta.max(1)),
+        );
+
+        if pre_supersedes_stop {
+            if let Some(pre) = provisional_pre {
+                session.insert("status".to_owned(), Value::String("running".to_owned()));
+                session.insert("agy_background_active".to_owned(), Value::Bool(false));
+                session.insert("last_activity".to_owned(), Value::String(now.clone()));
+                session.insert("activity_hook_at".to_owned(), Value::String(now));
+                session.insert(
+                    "activity_turn_start_hook_at".to_owned(),
+                    Value::String(pre.observed_at),
+                );
+                session.insert(
+                    "activity_hook_emitted_at".to_owned(),
+                    pre.emitted_at.map_or(Value::Null, Value::String),
+                );
+            }
+        } else {
+            let turn_start_at = provisional_pre
+                .as_ref()
+                .map(|pre| pre.observed_at.clone())
+                .unwrap_or_else(|| stop.observed_at.clone());
+            session.insert("status".to_owned(), Value::String("idle".to_owned()));
+            session.insert(
+                "agy_background_active".to_owned(),
+                Value::Bool(!stop.fully_idle),
+            );
+            session.insert("last_activity".to_owned(), Value::String(now.clone()));
+            session.insert("activity_hook_at".to_owned(), Value::String(now));
+            if json_text(session.get("activity_turn_start_hook_at")).is_none() {
+                session.insert(
+                    "activity_turn_start_hook_at".to_owned(),
+                    Value::String(turn_start_at),
+                );
+            }
+            session.insert(
+                "activity_hook_emitted_at".to_owned(),
+                stop.emitted_at.map_or(Value::Null, Value::String),
+            );
+            session.insert("agent_status_text".to_owned(), Value::Null);
+            session.insert("agent_status_at".to_owned(), Value::Null);
+        }
+        return Ok(applied_turn);
+    }
+
+    if let Some(pre) = provisional_pre {
+        session.insert("agy_background_active".to_owned(), Value::Bool(false));
+        session.insert("last_activity".to_owned(), Value::String(now.clone()));
+        session.insert("activity_hook_at".to_owned(), Value::String(now));
+        session.insert(
+            "activity_turn_start_hook_at".to_owned(),
+            Value::String(pre.observed_at),
+        );
+        session.insert(
+            "activity_hook_emitted_at".to_owned(),
+            pre.emitted_at.map_or(Value::Null, Value::String),
+        );
+    }
+    Ok(None)
 }
 
 fn session_runtime_launch_records(state: &Value) -> Result<Vec<SessionRuntimeLaunchRecord>> {
@@ -17264,6 +17636,7 @@ fn mark_runtime_launch_applied(
     record.status = "applied".to_owned();
     record.updated_at = now_rfc3339();
     record.failure_reason = None;
+    record.pending_agy_stop = None;
     if let Some(provider_resume_id) = provider_resume_id {
         record.provider_resume_id = Some(provider_resume_id.to_owned());
     }
@@ -17351,6 +17724,8 @@ fn mark_runtime_launch_failed_with_unsubmitted(
     record.updated_at = now_rfc3339();
     record.failure_reason = Some(failure_reason.to_owned());
     record.unsubmitted_teardown_confirmed = unsubmitted_teardown_confirmed;
+    record.pending_agy_stop = None;
+    let _ = crate::runtime::take_agy_provisional_pre_invocation(session_id, launch_id);
     let credential_rotation_id = record.credential_rotation_id.clone();
     store_session_runtime_launch_records(state, &records)?;
     if let Some(credential_rotation_id) = credential_rotation_id {
@@ -18602,6 +18977,31 @@ pub struct SessionRuntimeLaunchRecord {
     /// Legacy records default false (fail closed).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsubmitted_teardown_confirmed: bool,
+    /// Root-conversation `Stop` hook observed while an `agy` launch was still
+    /// provisional (`status == "stopped"`). Replayed atomically when launch
+    /// commits and cleared on commit or failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_agy_stop: Option<PendingAgyLaunchStop>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PendingAgyLaunchStop {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub fully_idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_at: Option<String>,
+    pub observed_at: String,
+    #[serde(default = "default_pending_stop_turns")]
+    pub turns_completed_delta: u64,
+}
+
+fn default_pending_stop_turns() -> u64 {
+    1
 }
 
 impl SessionRuntimeLaunchRecord {
@@ -19439,10 +19839,36 @@ fn timestamp_is_within(value: &str, seconds: i64) -> bool {
 /// by `now_rfc3339()`, but older records may still carry the Python-era naive
 /// format, so both encodings are accepted. Returns false when either side is
 /// unparseable — an unknown ordering must never supersede anything.
-fn timestamp_is_after(value: &str, other: &str) -> bool {
+pub(crate) fn timestamp_is_after(value: &str, other: &str) -> bool {
     match (parse_timestamp_ns(value), parse_timestamp_ns(other)) {
         (Some(value), Some(other)) => value > other,
         _ => false,
+    }
+}
+
+/// Decide whether an incoming `Stop` hook is superseded by a newer lifecycle
+/// hook already recorded on the session.
+///
+/// When both the incoming `Stop` and the stored record carry valid emission
+/// timestamps (from the session host's clock), emission ordering is
+/// authoritative: a pre-lock `received_at` captured before `write_guard()`
+/// must not be compared against a post-lock `activity_hook_at` written by an
+/// earlier `PreInvocation` or `PostToolUse` under lock contention. Fall back
+/// to arrival ordering only when comparable emission timestamps are absent.
+fn stop_hook_is_superseded(
+    emitted_at: Option<&str>,
+    stored_emitted_at: Option<&str>,
+    received_at: Option<&str>,
+    stored_hook_at: Option<&str>,
+) -> bool {
+    match (
+        emitted_at.and_then(parse_timestamp_ns),
+        stored_emitted_at.and_then(parse_timestamp_ns),
+    ) {
+        (Some(emitted_ns), Some(stored_ns)) => stored_ns > emitted_ns,
+        _ => received_at.is_some_and(|received_at| {
+            stored_hook_at.is_some_and(|stored| timestamp_is_after(stored, received_at))
+        }),
     }
 }
 
@@ -20062,6 +20488,552 @@ mod tests {
         assert_eq!(
             after_retire.provider_resume_id.as_deref(),
             Some("conv-provisional")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_stop_not_falsely_superseded_by_pre_invocation_lock_contention() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-stop-lock-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let store = SessionStore::new(state_file.clone());
+        let now = now_rfc3339();
+        let initial_state = json!({
+            "sessions": [{
+                "id": "agyrace1",
+                "name": "kirkjufell",
+                "working_dir": dir.to_string_lossy(),
+                "status": "running",
+                "provider": "agy",
+                "node": "primary",
+                "tmux_session": "sm-rust-agy-agyrace1",
+                "provider_resume_id": "conv-root-1",
+                "created_at": now,
+                "last_activity": now,
+            }]
+        });
+        std::fs::write(
+            &state_file,
+            serde_json::to_vec_pretty(&initial_state).unwrap(),
+        )
+        .unwrap();
+
+        // Simulate lock contention: Stop enters agy_hook and captures pre-lock
+        // received_at BEFORE PreInvocation finishes writing activity_hook_at.
+        let stop_received_at = (OffsetDateTime::now_utc() - TimeDuration::seconds(2))
+            .format(&Rfc3339)
+            .unwrap();
+        let t1 = "2026-12-07T19:12:30.203939Z";
+        let t2 = "2026-12-07T19:12:31.100000Z";
+        let t3 = "2026-12-07T19:12:35.000000Z";
+
+        assert!(store
+            .apply_agy_pre_invocation_hook(
+                "agyrace1",
+                Some("conv-root-1"),
+                None,
+                Some(0),
+                Some("ping"),
+                Some(t1)
+            )
+            .unwrap());
+        assert!(store
+            .apply_agy_stop_hook(
+                "agyrace1",
+                Some("conv-root-1"),
+                None,
+                true,
+                Some("PONG"),
+                None,
+                Some(&stop_received_at),
+                Some(t2),
+            )
+            .unwrap());
+
+        let session = store.get_session("agyrace1").unwrap().unwrap();
+        assert_eq!(session.status, "idle");
+        assert_eq!(session.turns_completed, 1);
+        assert_eq!(claude_hook_gate(&session), ClaudeHookGate::TurnStopped);
+        let raw = store.load_raw_json_value().unwrap();
+        assert_eq!(raw["sessions"][0]["last_action_summary"], "PONG");
+
+        // A genuinely newer Turn 2 PreInvocation (t3 > t2) MUST still supersede
+        // a delayed Turn 1 Stop (t2) even if Stop's arrival timestamp is later.
+        assert!(store
+            .apply_agy_pre_invocation_hook(
+                "agyrace1",
+                Some("conv-root-1"),
+                None,
+                Some(0),
+                Some("next"),
+                Some(t3)
+            )
+            .unwrap());
+        let late_received_at = now_rfc3339();
+        assert!(!store
+            .apply_agy_stop_hook(
+                "agyrace1",
+                Some("conv-root-1"),
+                None,
+                true,
+                Some("STALE"),
+                None,
+                Some(&late_received_at),
+                Some(t2),
+            )
+            .unwrap());
+        let after_stale = store.get_session("agyrace1").unwrap().unwrap();
+        assert_eq!(after_stale.status, "running");
+        assert_eq!(after_stale.turns_completed, 1);
+
+        // When emission stamps are absent, arrival ordering still supersedes a
+        // Stop received before a newer PreInvocation.
+        let legacy_stop_received_at = (OffsetDateTime::now_utc() - TimeDuration::seconds(2))
+            .format(&Rfc3339)
+            .unwrap();
+        assert!(store
+            .apply_agy_pre_invocation_hook(
+                "agyrace1",
+                Some("conv-root-1"),
+                None,
+                Some(0),
+                Some("legacy"),
+                None
+            )
+            .unwrap());
+        assert!(!store
+            .apply_agy_stop_hook(
+                "agyrace1",
+                Some("conv-root-1"),
+                None,
+                true,
+                Some("LEGACY-STALE"),
+                None,
+                Some(&legacy_stop_received_at),
+                None,
+            )
+            .unwrap());
+        assert_eq!(
+            store.get_session("agyrace1").unwrap().unwrap().status,
+            "running"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_stop_not_falsely_superseded_by_post_tool_use_and_late_post_tool_use_ignored() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-post-tool-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let store = SessionStore::new(state_file.clone());
+        let now = now_rfc3339();
+        let initial_state = json!({
+            "sessions": [{
+                "id": "agytool1",
+                "name": "kirkjufell",
+                "working_dir": dir.to_string_lossy(),
+                "status": "running",
+                "provider": "agy",
+                "node": "primary",
+                "tmux_session": "sm-rust-agy-agytool1",
+                "provider_resume_id": "conv-tool-1",
+                "created_at": now,
+                "last_activity": now,
+            }]
+        });
+        std::fs::write(
+            &state_file,
+            serde_json::to_vec_pretty(&initial_state).unwrap(),
+        )
+        .unwrap();
+
+        // Case 1: PostToolUse WITHOUT emitted_at (legacy hook script) stamps
+        // activity_hook_at after Stop's pre-lock received_at. Stored
+        // activity_hook_emitted_at from PreInvocation (t1) stays intact so Stop
+        // (t2 > t1) still wins by emission ordering.
+        let t1 = "2026-12-07T19:13:24.000000Z";
+        let t2 = "2026-12-07T19:13:27.500000Z";
+        assert!(store
+            .apply_agy_pre_invocation_hook(
+                "agytool1",
+                Some("conv-tool-1"),
+                None,
+                Some(0),
+                Some("run cmd"),
+                Some(t1)
+            )
+            .unwrap());
+        let stop_received_at = (OffsetDateTime::now_utc() - TimeDuration::seconds(2))
+            .format(&Rfc3339)
+            .unwrap();
+        assert!(store
+            .apply_agy_post_tool_use_hook(
+                "agytool1",
+                Some("conv-tool-1"),
+                None,
+                Some("run_command"),
+                None
+            )
+            .unwrap());
+        assert!(store
+            .apply_agy_stop_hook(
+                "agytool1",
+                Some("conv-tool-1"),
+                None,
+                true,
+                Some("DONE"),
+                None,
+                Some(&stop_received_at),
+                Some(t2),
+            )
+            .unwrap());
+        let idle_after_turn1 = store.get_session("agytool1").unwrap().unwrap();
+        assert_eq!(idle_after_turn1.status, "idle");
+        assert_eq!(idle_after_turn1.turns_completed, 1);
+
+        // Delayed PostToolUse arriving AFTER Stop (both with older emitted_at
+        // and legacy without emitted_at) must be ignored and must not bump
+        // activity_hook_at.
+        let hook_at_after_stop = idle_after_turn1.activity_hook_at.clone();
+        assert!(!store
+            .apply_agy_post_tool_use_hook(
+                "agytool1",
+                Some("conv-tool-1"),
+                None,
+                Some("run_command"),
+                Some("2026-12-07T19:13:27.100000Z"),
+            )
+            .unwrap());
+        assert!(!store
+            .apply_agy_post_tool_use_hook(
+                "agytool1",
+                Some("conv-tool-1"),
+                None,
+                Some("run_command"),
+                None
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .get_session("agytool1")
+                .unwrap()
+                .unwrap()
+                .activity_hook_at,
+            hook_at_after_stop
+        );
+
+        // Case 2: PostToolUse WITH emitted_at (t3_5) advances
+        // activity_hook_emitted_at and still lets Stop (t4 > t3_5) win even
+        // when Stop's pre-lock received_at predates PostToolUse's write.
+        let t3 = "2026-12-07T19:14:00.000000Z";
+        let t3_5 = "2026-12-07T19:14:03.000000Z";
+        let t4 = "2026-12-07T19:14:03.200000Z";
+        assert!(store
+            .apply_agy_pre_invocation_hook(
+                "agytool1",
+                Some("conv-tool-1"),
+                None,
+                Some(0),
+                Some("run cmd 2"),
+                Some(t3)
+            )
+            .unwrap());
+        let stop2_received_at = (OffsetDateTime::now_utc() - TimeDuration::seconds(2))
+            .format(&Rfc3339)
+            .unwrap();
+        assert!(store
+            .apply_agy_post_tool_use_hook(
+                "agytool1",
+                Some("conv-tool-1"),
+                None,
+                Some("run_command"),
+                Some(t3_5)
+            )
+            .unwrap());
+        assert!(store
+            .apply_agy_stop_hook(
+                "agytool1",
+                Some("conv-tool-1"),
+                None,
+                true,
+                Some("DONE 2"),
+                None,
+                Some(&stop2_received_at),
+                Some(t4),
+            )
+            .unwrap());
+        let idle_after_turn2 = store.get_session("agytool1").unwrap().unwrap();
+        assert_eq!(idle_after_turn2.status, "idle");
+        assert_eq!(idle_after_turn2.turns_completed, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_provisional_launch_stop_is_replayed_on_commit_and_isolated_from_subagents_and_failures()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-agy-prov-stop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let store = SessionStore::new(state_file.clone());
+        let now = now_rfc3339();
+        let make_state = |session_id: &str, launch_id: &str| {
+            json!({
+                "sessions": [{
+                    "id": session_id,
+                    "name": "kirkjufell",
+                    "working_dir": dir.to_string_lossy(),
+                    "status": "stopped",
+                    "provider": "agy",
+                    "node": "primary",
+                    "tmux_session": format!("sm-rust-agy-{session_id}"),
+                    "created_at": now,
+                    "last_activity": now,
+                    "stopped_at": now,
+                }],
+                "session_runtime_launches": [{
+                    "id": launch_id,
+                    "operation_kind": "create",
+                    "session_id": session_id,
+                    "tmux_session": format!("sm-rust-agy-{session_id}"),
+                    "working_dir": dir.to_string_lossy(),
+                    "log_file": dir.join("agy.log").to_string_lossy(),
+                    "provider": "agy",
+                    "credential_sha256": "test-cred-sha256",
+                    "status": "launching",
+                    "created_at": now,
+                    "updated_at": now,
+                }]
+            })
+        };
+
+        // 1. Fast initial brief: PreInvocation + subagent Stop + root Stop all
+        // arrive while provisional launch is still `stopped`.
+        store
+            .write_raw_json_value(&make_state("agyfast1", "launch-fast-1"))
+            .unwrap();
+        store
+            .apply_agy_session_start_hook("agyfast1", Some("root-fast-1"), None, None, false)
+            .unwrap();
+        assert!(!store
+            .apply_agy_pre_invocation_hook(
+                "agyfast1",
+                Some("root-fast-1"),
+                None,
+                Some(0),
+                Some("Say OK"),
+                Some("2026-12-07T19:10:00.000000Z"),
+            )
+            .unwrap());
+        // Subagent Stop during provisional launch must NOT record a root pending stop.
+        assert!(!store
+            .apply_agy_stop_hook(
+                "agyfast1",
+                Some("sub-fast-1"),
+                Some("root-fast-1"),
+                true,
+                Some("subagent done"),
+                None,
+                Some(&now),
+                Some("2026-12-07T19:10:00.500000Z"),
+            )
+            .unwrap());
+        assert!(
+            session_runtime_launch_records(&store.load_raw_json_value().unwrap()).unwrap()[0]
+                .pending_agy_stop
+                .is_none()
+        );
+        // Root Stop during provisional launch keeps session provisionally stopped
+        // while persisting pending_agy_stop on the launch record.
+        assert!(!store
+            .apply_agy_stop_hook(
+                "agyfast1",
+                Some("root-fast-1"),
+                None,
+                true,
+                Some("OK"),
+                Some("/tmp/fast1.jsonl"),
+                Some(&now),
+                Some("2026-12-07T19:10:01.000000Z"),
+            )
+            .unwrap());
+        assert_eq!(
+            store.get_session("agyfast1").unwrap().unwrap().status,
+            "stopped"
+        );
+
+        // Commit launch: pending_agy_stop replays atomically into idle state.
+        let mut state = store.load_raw_json_value().unwrap();
+        {
+            let sessions = ensure_sessions_array_mut(&mut state).unwrap();
+            let s = session_object_mut(sessions, "agyfast1").unwrap();
+            s.insert("status".to_owned(), Value::String("running".to_owned()));
+            s.insert("stopped_at".to_owned(), Value::Null);
+        }
+        let turn = apply_pending_agy_launch_state(&mut state, "agyfast1", "launch-fast-1")
+            .unwrap()
+            .expect("pending stop should produce turn message");
+        assert_eq!(turn.last_message, "OK");
+        mark_runtime_launch_applied(&mut state, "launch-fast-1", Some("root-fast-1")).unwrap();
+        store.write_raw_json_value(&state).unwrap();
+
+        let committed = store.get_session("agyfast1").unwrap().unwrap();
+        assert_eq!(committed.status, "idle");
+        assert_eq!(committed.turns_completed, 1);
+        assert_eq!(
+            committed.transcript_path.as_deref(),
+            Some("/tmp/fast1.jsonl")
+        );
+        assert!(committed.activity_turn_start_hook_at.is_some());
+        assert_eq!(claude_hook_gate(&committed), ClaudeHookGate::TurnStopped);
+        let raw = store.load_raw_json_value().unwrap();
+        assert_eq!(raw["sessions"][0]["last_action_summary"], "OK");
+        assert!(session_runtime_launch_records(&raw).unwrap()[0]
+            .pending_agy_stop
+            .is_none());
+
+        // 2. Out-of-order detached curls during provisional launch: Stop (t2)
+        // arrives before PreInvocation (t1 < t2); PreInvocation must NOT clear
+        // the pending Stop.
+        store
+            .write_raw_json_value(&make_state("agyfast2", "launch-fast-2"))
+            .unwrap();
+        assert!(!store
+            .apply_agy_stop_hook(
+                "agyfast2",
+                Some("root-fast-2"),
+                None,
+                true,
+                Some("FAST"),
+                None,
+                Some(&now),
+                Some("2026-12-07T19:11:02.000000Z"),
+            )
+            .unwrap());
+        assert!(!store
+            .apply_agy_pre_invocation_hook(
+                "agyfast2",
+                Some("root-fast-2"),
+                None,
+                Some(0),
+                Some("Say FAST"),
+                Some("2026-12-07T19:11:01.000000Z"),
+            )
+            .unwrap());
+        let mut state = store.load_raw_json_value().unwrap();
+        {
+            let sessions = ensure_sessions_array_mut(&mut state).unwrap();
+            let s = session_object_mut(sessions, "agyfast2").unwrap();
+            s.insert("status".to_owned(), Value::String("running".to_owned()));
+            s.insert("stopped_at".to_owned(), Value::Null);
+        }
+        apply_pending_agy_launch_state(&mut state, "agyfast2", "launch-fast-2").unwrap();
+        mark_runtime_launch_applied(&mut state, "launch-fast-2", Some("root-fast-2")).unwrap();
+        store.write_raw_json_value(&state).unwrap();
+        let committed2 = store.get_session("agyfast2").unwrap().unwrap();
+        assert_eq!(committed2.status, "idle");
+        assert_eq!(committed2.turns_completed, 1);
+
+        // 3. Provisional launch where PreInvocation arrives before commit and
+        // Stop arrives right after commit: commit must seed
+        // activity_turn_start_hook_at and activity_hook_emitted_at so Stop
+        // transitions directly to TurnStopped.
+        store
+            .write_raw_json_value(&make_state("agyfast3", "launch-fast-3"))
+            .unwrap();
+        assert!(!store
+            .apply_agy_pre_invocation_hook(
+                "agyfast3",
+                Some("root-fast-3"),
+                None,
+                Some(0),
+                Some("Say HI"),
+                Some("2026-12-07T19:12:00.000000Z"),
+            )
+            .unwrap());
+        let mut state = store.load_raw_json_value().unwrap();
+        {
+            let sessions = ensure_sessions_array_mut(&mut state).unwrap();
+            let s = session_object_mut(sessions, "agyfast3").unwrap();
+            s.insert("status".to_owned(), Value::String("running".to_owned()));
+            s.insert("stopped_at".to_owned(), Value::Null);
+        }
+        apply_pending_agy_launch_state(&mut state, "agyfast3", "launch-fast-3").unwrap();
+        mark_runtime_launch_applied(&mut state, "launch-fast-3", Some("root-fast-3")).unwrap();
+        store.write_raw_json_value(&state).unwrap();
+        let running3 = store.get_session("agyfast3").unwrap().unwrap();
+        assert_eq!(running3.status, "running");
+        assert!(running3.activity_turn_start_hook_at.is_some());
+        let pre_lock_received = (OffsetDateTime::now_utc() - TimeDuration::seconds(2))
+            .format(&Rfc3339)
+            .unwrap();
+        assert!(store
+            .apply_agy_stop_hook(
+                "agyfast3",
+                Some("root-fast-3"),
+                None,
+                true,
+                Some("HI"),
+                None,
+                Some(&pre_lock_received),
+                Some("2026-12-07T19:12:00.800000Z"),
+            )
+            .unwrap());
+        let idle3 = store.get_session("agyfast3").unwrap().unwrap();
+        assert_eq!(idle3.status, "idle");
+        assert_eq!(idle3.turns_completed, 1);
+        assert_eq!(claude_hook_gate(&idle3), ClaudeHookGate::TurnStopped);
+
+        // 4. Failed launch never applies pending Stop onto the stopped session.
+        store
+            .write_raw_json_value(&make_state("agyfast4", "launch-fast-4"))
+            .unwrap();
+        assert!(!store
+            .apply_agy_stop_hook(
+                "agyfast4",
+                Some("root-fast-4"),
+                None,
+                true,
+                Some("SHOULD NOT APPLY"),
+                None,
+                Some(&now),
+                Some("2026-12-07T19:13:01.000000Z"),
+            )
+            .unwrap());
+        let mut state = store.load_raw_json_value().unwrap();
+        mark_runtime_launch_failed(&mut state, "launch-fast-4", "agyfast4", false, "boom").unwrap();
+        store.write_raw_json_value(&state).unwrap();
+        let failed4 = store.get_session("agyfast4").unwrap().unwrap();
+        assert_eq!(failed4.status, "stopped");
+        assert_eq!(failed4.turns_completed, 0);
+        assert!(
+            session_runtime_launch_records(&store.load_raw_json_value().unwrap()).unwrap()[0]
+                .pending_agy_stop
+                .is_none()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
