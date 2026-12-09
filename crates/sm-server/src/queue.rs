@@ -5590,17 +5590,25 @@ pub fn queue_job_ended_reason(job: &QueueJobRecord) -> Option<(&'static str, Str
                 .and_then(|detail| detail.get("cause"))
                 .and_then(JsonValue::as_str);
             let text = match cause {
-                Some(MEMORY_GUARD_HOST_PRESSURE) => match (
-                    detail_bytes("host_available_bytes"),
-                    detail_bytes("effective_reserve_bytes"),
-                ) {
-                    (Some(available), Some(reserve)) => format!(
-                        "Stopped: the machine ran low on memory ({} free, {} reserve)",
-                        memory_amount_text(available),
-                        memory_amount_text(reserve)
-                    ),
-                    _ => "Stopped: the machine ran low on memory".to_owned(),
-                },
+                Some(MEMORY_GUARD_HOST_PRESSURE) => {
+                    (match (
+                        detail_bytes("host_available_bytes"),
+                        detail_bytes("effective_reserve_bytes"),
+                    ) {
+                        (Some(available), Some(reserve)) => format!(
+                            "Stopped: the machine ran low on memory ({} free, {} reserve)",
+                            memory_amount_text(available),
+                            memory_amount_text(reserve)
+                        ),
+                        _ => "Stopped: the machine ran low on memory".to_owned(),
+                    }) + &job
+                        .termination_detail
+                        .as_ref()
+                        .and_then(outside_process_text)
+                        .map_or_else(String::new, |outside| {
+                            format!("; largest process outside the queue: {outside}")
+                        })
+                }
                 Some(MEMORY_GUARD_HOST_UNAVAILABLE) => {
                     "Stopped: the machine's free memory could not be read".to_owned()
                 }
@@ -6889,6 +6897,19 @@ struct PerfMemoryGuardTrip {
     host_available_bytes: Option<i64>,
     effective_reserve_bytes: Option<i64>,
     failed_host_samples: u8,
+    /// Host pressure only: memory every running job held at the stop.
+    queue_memory_bytes: Option<i64>,
+    /// Host pressure only: the largest process no job owns (sm#2793).
+    largest_outside: Option<OutsideProcess>,
+}
+
+/// The largest process outside every queue job, named in a host-pressure
+/// receipt so the stopped job's agent can see what holds the memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutsideProcess {
+    pid: i32,
+    command: Option<String>,
+    bytes: i64,
 }
 
 /// The job's own process-group RSS exceeded its declared memory budget.
@@ -6912,6 +6933,8 @@ impl PerfMemoryGuardTrip {
             host_available_bytes: None,
             effective_reserve_bytes: None,
             failed_host_samples: 0,
+            queue_memory_bytes: None,
+            largest_outside: None,
         }
     }
 
@@ -6924,6 +6947,10 @@ impl PerfMemoryGuardTrip {
             "host_available_bytes": self.host_available_bytes,
             "effective_reserve_bytes": self.effective_reserve_bytes,
             "failed_host_samples": self.failed_host_samples,
+            "queue_memory_bytes": self.queue_memory_bytes,
+            "largest_outside_pid": self.largest_outside.as_ref().map(|p| p.pid),
+            "largest_outside_command": self.largest_outside.as_ref().and_then(|p| p.command.clone()),
+            "largest_outside_bytes": self.largest_outside.as_ref().map(|p| p.bytes),
         })
     }
 }
@@ -6961,6 +6988,8 @@ fn perf_memory_sample_trip(
         host_available_bytes: available,
         effective_reserve_bytes: Some(reserve),
         failed_host_samples: *failed_host_samples,
+        queue_memory_bytes: None,
+        largest_outside: None,
     })
 }
 
@@ -7004,20 +7033,40 @@ const HOST_MEMORY_GUARD_STOP_SPACING: StdDuration = StdDuration::from_secs(10);
 /// stopping them frees nothing that matters.
 const HOST_MEMORY_GUARD_MIN_VICTIM_RSS: i64 = 512 * 1024 * 1024;
 
+/// A job whose memory rose by at least this much within
+/// [`HOST_MEMORY_GUARD_GROWTH_WINDOW`] counts as growing (sm#2793).
+const HOST_MEMORY_GUARD_GROWTH_BYTES: i64 = 1024 * 1024 * 1024;
+/// How far back the host memory guard looks for a job's growth.
+const HOST_MEMORY_GUARD_GROWTH_WINDOW: StdDuration = StdDuration::from_secs(60);
+
 /// The running job the host memory guard stops next, with its process group
 /// and resident bytes: among jobs not already being stopped, cancelled, or
-/// displaced, and at least [`HOST_MEMORY_GUARD_MIN_VICTIM_RSS`], a shell job
-/// over its reservation first (sm#2412), then an owner-forced run, then the
-/// largest. Service jobs go only after every other job, and pinned jobs
-/// (sm#2475) only at critical pressure, after every unpinned job.
+/// displaced, and at least [`HOST_MEMORY_GUARD_MIN_VICTIM_RSS`], a growing job
+/// first (sm#2793), then a shell job over its reservation (sm#2412), then an
+/// owner-forced run, then the largest. Service jobs go only after every other
+/// steady job, and pinned jobs (sm#2475) only at critical pressure, after
+/// every unpinned job.
+///
+/// A steady job is stopped only when the jobs the guard may stop hold at
+/// least `shortfall` together, or the kernel reports critical pressure. Below
+/// that, most of the memory is held outside the queue, and stopping steady
+/// jobs cannot restore the reserve (sm#2793).
 fn host_pressure_victim<'a>(
     jobs: &'a [QueueJobRuntimeRecord],
     rss_by_pgid: &HashMap<i64, i64>,
+    growth_by_pgid: &HashMap<i64, i64>,
     pinned: &HashMap<String, String>,
     critical: bool,
+    shortfall: i64,
 ) -> Option<(&'a QueueJobRuntimeRecord, i64, i64)> {
     let unpinned = |job: &QueueJobRuntimeRecord| !pinned.contains_key(&job.id);
-    jobs.iter()
+    let growing = |pgid: i64| {
+        growth_by_pgid
+            .get(&pgid)
+            .is_some_and(|growth| *growth >= HOST_MEMORY_GUARD_GROWTH_BYTES)
+    };
+    let candidates: Vec<_> = jobs
+        .iter()
         .filter(|job| job.state == "running" && job.holding_reason.is_none())
         .filter(|job| critical || unpinned(job))
         .filter_map(|job| {
@@ -7025,17 +7074,30 @@ fn host_pressure_victim<'a>(
             let rss = *rss_by_pgid.get(&pgid)?;
             (rss >= HOST_MEMORY_GUARD_MIN_VICTIM_RSS).then_some((job, pgid, rss))
         })
-        .max_by(|(a, _, a_rss), (b, _, b_rss)| {
+        .collect();
+    let stoppable = candidates
+        .iter()
+        .map(|(_, _, rss)| *rss)
+        .fold(0i64, i64::saturating_add);
+    let queue_is_the_cause = critical || stoppable >= shortfall;
+    candidates
+        .into_iter()
+        .filter(|(_, pgid, _)| queue_is_the_cause || growing(*pgid))
+        .max_by(|(a, a_pgid, a_rss), (b, b_pgid, b_rss)| {
             // Shell jobs over their reservation go first (sm#2412), then
             // owner-forced runs (sm#1627), then the largest.
             let over = |job: &QueueJobRuntimeRecord, rss: i64| {
                 job.job_type == shell::SHELL_JOB_TYPE
                     && job.memory_bytes.is_some_and(|reserved| rss > reserved)
             };
-            let not_service = |job: &QueueJobRuntimeRecord| job.job_type != "service";
+            // A growing service job is a cause, so it goes with other
+            // growing jobs; a steady one waits for every steady batch job.
+            let not_service =
+                |job: &QueueJobRuntimeRecord, pgid: i64| job.job_type != "service" || growing(pgid);
             unpinned(a)
                 .cmp(&unpinned(b))
-                .then_with(|| not_service(a).cmp(&not_service(b)))
+                .then_with(|| growing(*a_pgid).cmp(&growing(*b_pgid)))
+                .then_with(|| not_service(a, *a_pgid).cmp(&not_service(b, *b_pgid)))
                 .then_with(|| over(a, *a_rss).cmp(&over(b, *b_rss)))
                 .then_with(|| {
                     a.owner_forced_at
@@ -7045,6 +7107,74 @@ fn host_pressure_victim<'a>(
                 .then_with(|| a_rss.cmp(b_rss))
                 .then_with(|| b.id.cmp(&a.id))
         })
+}
+
+/// Each job's recent memory samples, keyed by process group, so the host
+/// memory guard can tell a growing job from a steady one.
+#[derive(Default)]
+struct JobMemoryHistory {
+    samples: HashMap<i64, Vec<(Instant, i64)>>,
+}
+
+impl JobMemoryHistory {
+    /// Records this pass's sample and returns each job's growth: its memory
+    /// now less the lowest sample within [`HOST_MEMORY_GUARD_GROWTH_WINDOW`].
+    /// Jobs missing from `rss_by_pgid` are forgotten.
+    fn record(&mut self, now: Instant, rss_by_pgid: &HashMap<i64, i64>) -> HashMap<i64, i64> {
+        self.samples
+            .retain(|pgid, _| rss_by_pgid.contains_key(pgid));
+        rss_by_pgid
+            .iter()
+            .map(|(&pgid, &rss)| {
+                let samples = self.samples.entry(pgid).or_default();
+                samples.retain(|(at, _)| {
+                    now.saturating_duration_since(*at) <= HOST_MEMORY_GUARD_GROWTH_WINDOW
+                });
+                samples.push((now, rss));
+                let lowest = samples.iter().map(|(_, rss)| *rss).min().unwrap_or(rss);
+                (pgid, rss.saturating_sub(lowest))
+            })
+            .collect()
+    }
+}
+
+/// The largest process outside every job in `job_pgids`, by `footprint`
+/// or resident bytes when that is unavailable.
+fn largest_process_outside_jobs(
+    listing: &str,
+    job_pgids: &[i64],
+    footprint: impl Fn(i32) -> Option<i64>,
+) -> Option<(i32, i64)> {
+    let rows = parse_process_listing(listing);
+    let inside: BTreeSet<i32> = job_pgids
+        .iter()
+        .flat_map(|&pgid| job_process_tree(&rows, pgid))
+        .map(|(pid, ..)| pid)
+        .collect();
+    rows.iter()
+        .filter(|(pid, ..)| *pid > 0 && !inside.contains(pid))
+        .map(|(pid, _, _, rss_kib)| {
+            let bytes = footprint(*pid).unwrap_or_else(|| rss_kib.saturating_mul(1024));
+            (*pid, bytes)
+        })
+        .max_by_key(|(pid, bytes)| (*bytes, std::cmp::Reverse(*pid)))
+}
+
+/// [`largest_process_outside_jobs`] with its command line, clipped for a receipt.
+fn outside_process(listing: &str, job_pgids: &[i64]) -> Option<OutsideProcess> {
+    let (pid, bytes) = largest_process_outside_jobs(listing, job_pgids, job_process_footprint)?;
+    let command = process_argv(i64::from(pid)).map(|argv| {
+        let text = argv.join(" ");
+        match text.char_indices().nth(160) {
+            Some((cut, _)) => format!("{}…", &text[..cut]),
+            None => text,
+        }
+    });
+    Some(OutsideProcess {
+        pid,
+        command,
+        bytes,
+    })
 }
 
 fn running_job_process_groups(conn: &Connection) -> Result<Vec<i64>> {
@@ -7058,15 +7188,38 @@ fn running_job_process_groups(conn: &Connection) -> Result<Vec<i64>> {
     .collect())
 }
 
-/// One host memory guard check. When available memory is below the reserve,
-/// records the chosen job as `memory_terminating` with cause
-/// `host_memory_pressure` and returns it with its process group to stop.
-/// The job's own watcher then finishes it as `memory_exceeded`.
+/// One host memory guard check with no growth history and no outside process
+/// named; see [`host_memory_guard_pass_sampled`].
+#[cfg(test)]
 pub(crate) fn host_memory_guard_pass(
     conn: &Connection,
     host: Option<(i64, i64)>,
     configured_reserve: i64,
     rss_by_pgid: &HashMap<i64, i64>,
+) -> Result<Option<(String, i64)>> {
+    host_memory_guard_pass_sampled(
+        conn,
+        host,
+        configured_reserve,
+        rss_by_pgid,
+        &HashMap::new(),
+        || None,
+    )
+}
+
+/// One host memory guard check. When available memory is below the reserve,
+/// records the chosen job as `memory_terminating` with cause
+/// `host_memory_pressure` and returns it with its process group to stop.
+/// The job's own watcher then finishes it as `memory_exceeded`.
+/// `growth_by_pgid` is each job's recent growth; `outside` names the largest
+/// process outside the queue, read only when a job is stopped.
+fn host_memory_guard_pass_sampled(
+    conn: &Connection,
+    host: Option<(i64, i64)>,
+    configured_reserve: i64,
+    rss_by_pgid: &HashMap<i64, i64>,
+    growth_by_pgid: &HashMap<i64, i64>,
+    outside: impl FnOnce() -> Option<OutsideProcess>,
 ) -> Result<Option<(String, i64)>> {
     let reserve = effective_memory_reserve_bytes(configured_reserve);
     if let Some(dir) = conn.path().and_then(|p| Path::new(p).parent()) {
@@ -7085,9 +7238,14 @@ pub(crate) fn host_memory_guard_pass(
         &runtime_finished_since(QueueAdmissionPolicy::default()),
     )?;
     let pinned = pinned_queue_jobs_conn(conn)?;
-    let Some((job, pgid, rss)) =
-        host_pressure_victim(&jobs, rss_by_pgid, &pinned, host_pressure_critical())
-    else {
+    let Some((job, pgid, rss)) = host_pressure_victim(
+        &jobs,
+        rss_by_pgid,
+        growth_by_pgid,
+        &pinned,
+        host_pressure_critical(),
+        reserve - available,
+    ) else {
         return Ok(None);
     };
     let trip = PerfMemoryGuardTrip {
@@ -7098,6 +7256,13 @@ pub(crate) fn host_memory_guard_pass(
         host_available_bytes: Some(available),
         effective_reserve_bytes: Some(reserve),
         failed_host_samples: 0,
+        queue_memory_bytes: Some(
+            rss_by_pgid
+                .values()
+                .copied()
+                .fold(0i64, i64::saturating_add),
+        ),
+        largest_outside: outside(),
     };
     mark_queue_job_memory_terminating_conn(conn, &job.id, &trip)?;
     // A cancel or displacement that won the race keeps the job.
@@ -7116,6 +7281,7 @@ pub fn spawn_host_memory_guard(
     let shutdown = queue_shutdown();
     thread::spawn(move || {
         let mut last_stop: Option<Instant> = None;
+        let mut history = JobMemoryHistory::default();
         loop {
             thread::sleep(HOST_MEMORY_GUARD_INTERVAL);
             if shutdown.is_stopped() {
@@ -7145,16 +7311,17 @@ pub fn spawn_host_memory_guard(
             };
             let outcome =
                 open_queue_jobs_connection(&state_dir.join("queue_runner.db")).and_then(|conn| {
-                    let rss_by_pgid = job_memory_by_process_group(
-                        &listing,
-                        &running_job_process_groups(&conn)?,
-                        job_process_footprint,
-                    );
-                    host_memory_guard_pass(
+                    let job_pgids = running_job_process_groups(&conn)?;
+                    let rss_by_pgid =
+                        job_memory_by_process_group(&listing, &job_pgids, job_process_footprint);
+                    let growth_by_pgid = history.record(Instant::now(), &rss_by_pgid);
+                    host_memory_guard_pass_sampled(
                         &conn,
                         host,
                         admission_policy.memory_min_free_bytes,
                         &rss_by_pgid,
+                        &growth_by_pgid,
+                        || outside_process(&listing, &job_pgids),
                     )
                 });
             match outcome {
@@ -7201,7 +7368,7 @@ fn memory_guard_detail_text(detail: &JsonValue) -> String {
             |value| format!("{value}B({})", memory_amount_text(value).replace(' ', "")),
         )
     };
-    format!(
+    let mut text = format!(
         " memory_guard: rss={} limit={} host_available={} reserve={} failed_host_samples={} sampled_at={}",
         bytes("process_group_rss_bytes"),
         bytes("memory_limit_bytes"),
@@ -7215,7 +7382,37 @@ fn memory_guard_detail_text(detail: &JsonValue) -> String {
             .get("sampled_at")
             .and_then(JsonValue::as_str)
             .unwrap_or("unknown"),
-    )
+    );
+    // Host-pressure stops name what else held the memory (sm#2793).
+    if let Some(queue) = detail.get("queue_memory_bytes").and_then(JsonValue::as_i64) {
+        text.push_str(&format!(
+            " queue_total={}",
+            memory_amount_text(queue).replace(' ', "")
+        ));
+    }
+    if let Some(outside) = outside_process_text(detail) {
+        text.push_str(&format!(" largest_outside_queue={outside}"));
+    }
+    text
+}
+
+/// "pid 4974 (python main.py, 37.0 GiB)" from a host-pressure receipt's
+/// largest process outside the queue, or `None` when it was not recorded.
+fn outside_process_text(detail: &JsonValue) -> Option<String> {
+    let pid = detail
+        .get("largest_outside_pid")
+        .and_then(JsonValue::as_i64)?;
+    let bytes = detail
+        .get("largest_outside_bytes")
+        .and_then(JsonValue::as_i64)?;
+    let command = detail
+        .get("largest_outside_command")
+        .and_then(JsonValue::as_str)
+        .map_or_else(String::new, |command| format!("{command}, "));
+    Some(format!(
+        "pid {pid} ({command}{})",
+        memory_amount_text(bytes)
+    ))
 }
 
 /// A `failed` row with no exit code and no exit receipt whose wrapper is still
@@ -11328,6 +11525,15 @@ mod tests {
             queue_job_ended_reason(&memory).unwrap().1,
             "Stopped: the machine ran low on memory (6.0 GiB free, 8.0 GiB reserve)"
         );
+        // It names what else held the memory when the receipt recorded it.
+        let detail = memory.termination_detail.as_mut().unwrap();
+        detail["largest_outside_pid"] = 4974.into();
+        detail["largest_outside_bytes"] = (37 * GIB).into();
+        assert_eq!(
+            queue_job_ended_reason(&memory).unwrap().1,
+            "Stopped: the machine ran low on memory (6.0 GiB free, 8.0 GiB reserve); \
+             largest process outside the queue: pid 4974 (37.0 GiB)"
+        );
         memory.termination_detail = Some(serde_json::json!({
             "cause": "host_memory_unavailable",
             "process_group_rss_bytes": 20 * GIB,
@@ -11643,6 +11849,8 @@ mod tests {
             host_available_bytes: Some(5 * GIB),
             effective_reserve_bytes: Some(8 * GIB),
             failed_host_samples: 0,
+            queue_memory_bytes: None,
+            largest_outside: None,
         };
         mark_queue_job_memory_terminating_conn(&conn, &job.id, &trip).unwrap();
 
@@ -12468,7 +12676,9 @@ mod tests {
                 job_process_footprint,
             );
             if let Some(victim) =
-                host_memory_guard_pass(&conn, Some((256 * GIB, 0)), 8 * GIB, &rss).unwrap()
+                // Just under the reserve: the job alone can restore it.
+                host_memory_guard_pass(&conn, Some((256 * GIB, 8 * GIB - 1)), 8 * GIB, &rss)
+                        .unwrap()
             {
                 break victim;
             }
@@ -12995,6 +13205,150 @@ mod tests {
     }
 
     #[test]
+    fn host_memory_guard_spares_steady_jobs_when_the_memory_is_held_outside_the_queue() {
+        // 2026-12-08 21:40 PT: an app outside the queue took about 37 GiB and
+        // left 44.7 GiB free against the 64 GiB warn reserve. The queue held
+        // a 0.5 GiB background job and a 5.8 GiB service job, both steady;
+        // stopping both could not restore the reserve (sm#2793).
+        const GIB: i64 = 1024 * 1024 * 1024;
+        const MIB: i64 = 1024 * 1024;
+        let state_dir = unique_temp_path("host-memory-guard-outside");
+        let background = running_job_with_pgid(&state_dir, "background", "fr-server", 101);
+        let service = running_job_with_pgid(&state_dir, "service", "run-t1e", 102);
+        let conn = open_queue_jobs_connection(&state_dir.join("queue_runner.db")).unwrap();
+        let rss: HashMap<i64, i64> = [(101, 520 * MIB), (102, 5_939 * MIB)].into_iter().collect();
+        TEST_HOST_PRESSURE.with(|pressure| pressure.set(Some((2, 256 * GIB))));
+        let outside = || {
+            Some(OutsideProcess {
+                pid: 4974,
+                command: Some("python main.py --listen".into()),
+                bytes: 37 * GIB,
+            })
+        };
+        let pass = |available: i64, growth: &HashMap<i64, i64>| {
+            host_memory_guard_pass_sampled(
+                &conn,
+                Some((256 * GIB, available)),
+                8 * GIB,
+                &rss,
+                growth,
+                outside,
+            )
+            .unwrap()
+        };
+        let steady = HashMap::from([(101, 0), (102, 20 * MIB)]);
+        assert_eq!(pass(44 * GIB + 700 * MIB, &steady), None);
+        assert_eq!(pass(22 * GIB + 300 * MIB, &steady), None);
+
+        // A job that grows is a cause even when the rest is outside: the
+        // growing service job goes before the steady background job.
+        let service_grows = HashMap::from([(101, 0), (102, 2 * GIB)]);
+        assert_eq!(
+            pass(22 * GIB, &service_grows),
+            Some((service.id.clone(), 102))
+        );
+        let detail = get_queue_job_conn(&conn, &service.id)
+            .unwrap()
+            .unwrap()
+            .termination_detail
+            .unwrap();
+        assert_eq!(detail["queue_memory_bytes"], 6_459 * MIB);
+        assert_eq!(detail["largest_outside_pid"], 4974);
+        assert_eq!(detail["largest_outside_command"], "python main.py --listen");
+        assert_eq!(detail["largest_outside_bytes"], 37 * GIB);
+        let text = memory_guard_detail_text(&detail);
+        assert!(
+            text.contains(
+                " queue_total=6.3GiB largest_outside_queue=pid 4974 (python main.py --listen, 37.0 GiB)"
+            ),
+            "{text}"
+        );
+        // The steady background job still stays.
+        assert_eq!(pass(22 * GIB, &steady), None);
+        assert_eq!(
+            get_queue_job_conn(&conn, &background.id)
+                .unwrap()
+                .unwrap()
+                .holding_reason,
+            None
+        );
+
+        // At critical pressure every job may go, steady or not.
+        TEST_HOST_PRESSURE.with(|pressure| pressure.set(Some((4, 256 * GIB))));
+        let critical = pass(22 * GIB, &steady);
+        TEST_HOST_PRESSURE.with(|pressure| pressure.set(None));
+        assert_eq!(critical, Some((background.id.clone(), 101)));
+        drop(conn);
+        fs::remove_dir_all(state_dir).unwrap();
+    }
+
+    #[test]
+    fn host_memory_guard_spares_a_steady_service_while_batch_jobs_can_cover_the_shortfall() {
+        // The queue holds the memory, so steady jobs are causes, but a
+        // steady service still waits for the batch jobs (sm#2793).
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let state_dir = unique_temp_path("host-memory-guard-steady-service");
+        let service = running_job_with_pgid(&state_dir, "service", "coordinator", 101);
+        let batch = running_job_with_pgid(&state_dir, "background", "batch", 102);
+        let conn = open_queue_jobs_connection(&state_dir.join("queue_runner.db")).unwrap();
+        let rss: HashMap<i64, i64> = [(101, 40 * GIB), (102, 20 * GIB)].into_iter().collect();
+        let host = Some((256 * GIB, 4 * GIB));
+        assert_eq!(
+            host_memory_guard_pass(&conn, host, 8 * GIB, &rss).unwrap(),
+            Some((batch.id.clone(), 102))
+        );
+        // With the batch job gone, the service alone covers the shortfall.
+        assert_eq!(
+            host_memory_guard_pass(&conn, host, 8 * GIB, &rss).unwrap(),
+            Some((service.id.clone(), 101))
+        );
+        drop(conn);
+        fs::remove_dir_all(state_dir).unwrap();
+    }
+
+    #[test]
+    fn job_memory_history_reports_growth_within_the_window_only() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let mut history = JobMemoryHistory::default();
+        let start = Instant::now();
+        let at = |seconds: u64| start + StdDuration::from_secs(seconds);
+        assert_eq!(
+            history.record(at(0), &HashMap::from([(1, 5 * GIB), (2, GIB)])),
+            HashMap::from([(1, 0), (2, 0)])
+        );
+        assert_eq!(
+            history.record(at(30), &HashMap::from([(1, 7 * GIB), (2, GIB)])),
+            HashMap::from([(1, 2 * GIB), (2, 0)])
+        );
+        // The 5 GiB sample has aged out; the 7 GiB one is the lowest left.
+        assert_eq!(
+            history.record(at(61), &HashMap::from([(1, 7 * GIB)])),
+            HashMap::from([(1, 0)])
+        );
+        // A job that ended is forgotten, so a reused group starts fresh.
+        assert_eq!(
+            history.record(at(62), &HashMap::from([(2, 9 * GIB)])),
+            HashMap::from([(2, 0)])
+        );
+    }
+
+    #[test]
+    fn largest_process_outside_jobs_skips_every_job_tree() {
+        // pid, ppid, pgid, resident KiB. 30 escaped job 10 with setsid.
+        let listing = "1 0 1 100\n10 1 10 9000000\n11 10 10 100\n30 11 30 8000000\n40 1 40 5000000\n41 1 41 6000000\n";
+        assert_eq!(
+            largest_process_outside_jobs(listing, &[10], |_| None),
+            Some((41, 6_000_000 * 1024))
+        );
+        // Footprint wins over resident size where the kernel reports it.
+        assert_eq!(
+            largest_process_outside_jobs(listing, &[10], |pid| (pid == 40)
+                .then_some(37 * 1024 * 1024 * 1024)),
+            Some((40, 37 * 1024 * 1024 * 1024))
+        );
+    }
+
+    #[test]
     fn an_owner_forced_run_stopped_for_host_pressure_rejoins_the_queue_once() {
         const GIB: i64 = 1024 * 1024 * 1024;
         let state_dir = unique_temp_path("forced-requeue");
@@ -13011,7 +13365,8 @@ mod tests {
         fs::create_dir_all(exit_path.parent().unwrap()).unwrap();
         fs::write(&exit_path, "143").unwrap();
         let rss: HashMap<i64, i64> = [(501, 4 * GIB)].into_iter().collect();
-        let host = Some((256 * GIB, GIB));
+        // 6 GiB free: stopping the 4 GiB job restores the 8 GiB reserve.
+        let host = Some((256 * GIB, 6 * GIB));
         host_memory_guard_pass(&conn, host, 8 * GIB, &rss)
             .unwrap()
             .unwrap();
@@ -13131,6 +13486,8 @@ mod tests {
             host_available_bytes: None,
             effective_reserve_bytes: None,
             failed_host_samples: 0,
+            queue_memory_bytes: None,
+            largest_outside: None,
         };
         mark_queue_job_memory_terminating_conn(&conn, &job.id, &trip).unwrap();
         finish_queue_job_in_state_dir_if_running(
@@ -13758,7 +14115,10 @@ mod tests {
         let rss = HashMap::from([(4242, HOST_MEMORY_GUARD_MIN_VICTIM_RSS * 2)]);
         let victim = host_memory_guard_pass(
             &conn,
-            Some((32 * 1024 * 1024 * 1024, 0)),
+            Some((
+                32 * 1024 * 1024 * 1024,
+                effective_memory_reserve_bytes(1024 * 1024 * 1024) - 1,
+            )),
             1024 * 1024 * 1024,
             &rss,
         )
