@@ -7038,6 +7038,9 @@ const HOST_MEMORY_GUARD_MIN_VICTIM_RSS: i64 = 512 * 1024 * 1024;
 const HOST_MEMORY_GUARD_GROWTH_BYTES: i64 = 1024 * 1024 * 1024;
 /// How far back the host memory guard looks for a job's growth.
 const HOST_MEMORY_GUARD_GROWTH_WINDOW: StdDuration = StdDuration::from_secs(60);
+/// While the host is above its reserve, the guard samples job memory this
+/// often, so growth that brings on pressure is already on record.
+const HOST_MEMORY_GUARD_HEALTHY_SAMPLE: StdDuration = StdDuration::from_secs(5);
 
 /// The running job the host memory guard stops next, with its process group
 /// and resident bytes: among jobs not already being stopped, cancelled, or
@@ -7136,6 +7139,23 @@ impl JobMemoryHistory {
             })
             .collect()
     }
+}
+
+/// Records running jobs' memory into `history`, listing processes only when
+/// a job is running.
+fn sample_job_memory_history(state_dir: &Path, history: &mut JobMemoryHistory) -> Result<()> {
+    let conn = open_queue_jobs_connection(&state_dir.join("queue_runner.db"))?;
+    let job_pgids = running_job_process_groups(&conn)?;
+    let rss_by_pgid = if job_pgids.is_empty() {
+        HashMap::new()
+    } else {
+        let Some(listing) = process_listing() else {
+            return Ok(());
+        };
+        job_memory_by_process_group(&listing, &job_pgids, job_process_footprint)
+    };
+    history.record(Instant::now(), &rss_by_pgid);
+    Ok(())
 }
 
 /// The largest process outside every job in `job_pgids`, by `footprint`
@@ -7282,6 +7302,7 @@ pub fn spawn_host_memory_guard(
     thread::spawn(move || {
         let mut last_stop: Option<Instant> = None;
         let mut history = JobMemoryHistory::default();
+        let mut last_healthy_sample: Option<Instant> = None;
         loop {
             thread::sleep(HOST_MEMORY_GUARD_INTERVAL);
             if shutdown.is_stopped() {
@@ -7304,6 +7325,17 @@ pub fn spawn_host_memory_guard(
                 }
             }
             if host.is_none_or(|(_, available)| available >= reserve) {
+                // Keep a baseline while healthy, so the job whose growth
+                // brings on the pressure reads as growing on the first
+                // low-memory pass.
+                if last_healthy_sample
+                    .is_none_or(|sampled| sampled.elapsed() >= HOST_MEMORY_GUARD_HEALTHY_SAMPLE)
+                {
+                    last_healthy_sample = Some(Instant::now());
+                    if let Err(error) = sample_job_memory_history(&state_dir, &mut history) {
+                        eprintln!("queue host memory guard sample failed: {error:#}");
+                    }
+                }
                 continue;
             }
             let Some(listing) = process_listing() else {
