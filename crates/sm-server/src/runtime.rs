@@ -4347,16 +4347,102 @@ fn agy_line_is_composer_rule(line: &str) -> bool {
     count >= 10
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ProvisionalAgyPreInvocation {
+    pub launch_id: String,
+    pub emitted_at: Option<String>,
+    pub observed_at: String,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AgyHookSignal {
     conversation_id: Option<String>,
     transcript_path: Option<PathBuf>,
     last_pre_invocation: Option<(Instant, String)>,
+    provisional_pre_invocation: Option<ProvisionalAgyPreInvocation>,
 }
 
 fn agy_hook_signals() -> &'static Mutex<HashMap<String, AgyHookSignal>> {
     static SIGNALS: OnceLock<Mutex<HashMap<String, AgyHookSignal>>> = OnceLock::new();
     SIGNALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record the emission and observation timestamps of a root `PreInvocation`
+/// seen while an `agy` runtime launch is still provisional (`status == "stopped"`).
+/// Scoped to `launch_id` so signals never leak across retries or restores.
+pub(crate) fn record_agy_provisional_pre_invocation(
+    session_id: &str,
+    launch_id: &str,
+    emitted_at: Option<&str>,
+    observed_at: &str,
+) {
+    let session_id = session_id.trim();
+    let launch_id = launch_id.trim();
+    if session_id.is_empty() || launch_id.is_empty() {
+        return;
+    }
+    let Ok(mut map) = agy_hook_signals().lock() else {
+        return;
+    };
+    if map.len() > 1024 && !map.contains_key(session_id) {
+        map.clear();
+    }
+    let entry = map.entry(session_id.to_owned()).or_default();
+    let incoming_emitted = emitted_at
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+    let keep_existing = entry
+        .provisional_pre_invocation
+        .as_ref()
+        .is_some_and(|existing| {
+            existing.launch_id == launch_id
+                && match (existing.emitted_at.as_deref(), incoming_emitted.as_deref()) {
+                    (Some(existing_at), Some(new_at)) => {
+                        crate::sessions::timestamp_is_after(existing_at, new_at)
+                    }
+                    _ => false,
+                }
+        });
+    if !keep_existing {
+        entry.provisional_pre_invocation = Some(ProvisionalAgyPreInvocation {
+            launch_id: launch_id.to_owned(),
+            emitted_at: incoming_emitted,
+            observed_at: observed_at.to_owned(),
+        });
+    }
+}
+
+/// Peek the provisional `PreInvocation` emission timestamp recorded for a given
+/// active launch, if any.
+pub(crate) fn agy_provisional_pre_invocation_emitted_at(
+    session_id: &str,
+    launch_id: &str,
+) -> Option<String> {
+    let map = agy_hook_signals().lock().ok()?;
+    map.get(session_id.trim())
+        .and_then(|entry| entry.provisional_pre_invocation.as_ref())
+        .filter(|pre| pre.launch_id == launch_id)
+        .and_then(|pre| pre.emitted_at.clone())
+}
+
+/// Consume the provisional `PreInvocation` metadata for `launch_id` when that
+/// launch commits.
+pub(crate) fn take_agy_provisional_pre_invocation(
+    session_id: &str,
+    launch_id: &str,
+) -> Option<ProvisionalAgyPreInvocation> {
+    let mut map = agy_hook_signals().lock().ok()?;
+    let entry = map.get_mut(session_id.trim())?;
+    if entry
+        .provisional_pre_invocation
+        .as_ref()
+        .is_some_and(|pre| pre.launch_id == launch_id)
+    {
+        entry.provisional_pre_invocation.take()
+    } else {
+        None
+    }
 }
 
 /// Record a root-conversation `SessionStart` hook so verified initial-brief

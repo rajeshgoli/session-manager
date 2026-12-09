@@ -1060,6 +1060,7 @@ fn opencode_launch_record(
         updated_at: now,
         failure_reason: None,
         unsubmitted_teardown_confirmed: false,
+        pending_agy_stop: None,
     }
 }
 
