@@ -61,21 +61,56 @@
     (window.crypto || { getRandomValues: function (b) { for (var i = 0; i < b.length; i++) b[i] = Math.random() * 256; return b; } }).getRandomValues(bytes);
     return Array.prototype.map.call(bytes, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
   }
-  function api(method, suffix, body, background) {
+  // The Android reader's bridge (sm#2796): the app sends the call with the device certificate,
+  // which WebView's own connections can lack, so Cloudflare refused them before sm saw them.
+  var BRIDGE = window.SmDocApi && typeof window.SmDocApi.request === 'function' ? window.SmDocApi : null;
+  var bridgeCalls = {};
+  var bridgeSeq = 0;
+  // The bridge outlives the page, so a reply to the previous page must not settle this one's call.
+  var bridgePage = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  window.__smDocApiDone = function (id, status, text) {
+    var done = bridgeCalls[id];
+    if (!done) return;
+    delete bridgeCalls[id];
+    done(status, text);
+  };
+  function send(method, url, body, background) {
+    var payload = body === undefined ? undefined : JSON.stringify(body);
+    if (BRIDGE && url.indexOf('/docs/') === 0) {
+      return new Promise(function (resolve, reject) {
+        var id = bridgePage + '.' + (++bridgeSeq);
+        bridgeCalls[id] = function (status, text) {
+          if (!status) reject(new Error('The request did not reach the sm server'));
+          else resolve({ status: status, text: text || '' });
+        };
+        BRIDGE.request(id, method, url, CONFIG.token || null, !!background, payload === undefined ? null : payload);
+      });
+    }
     var headers = { Accept: 'application/json' };
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (payload !== undefined) headers['Content-Type'] = 'application/json';
     if (CONFIG.token) headers['X-SM-Doc-Token'] = CONFIG.token;
     if (background) headers['x-sm-bg'] = '1';
-    return fetch((CONFIG.apiBase || '/docs/' + CONFIG.docId) + suffix, {
-      method: method, headers: headers, credentials: 'same-origin',
-      body: body === undefined ? undefined : JSON.stringify(body)
-    }).then(function (r) {
-      return r.text().then(function (t) {
-        var j = null;
-        try { j = t ? JSON.parse(t) : null; } catch (e) { j = null; }
-        if (!r.ok) { var err = new Error((j && j.detail) || ('HTTP ' + r.status)); err.status = r.status; err.body = j; throw err; }
-        return j;
-      });
+    return fetch(url, { method: method, headers: headers, credentials: 'same-origin', body: payload })
+      .then(function (r) { return r.text().then(function (t) { return { status: r.status, text: t }; }); });
+  }
+  // A refusal that is not sm's JSON: name Cloudflare and its certificate status when its page says so.
+  function refusal(status, text) {
+    var msg = 'HTTP ' + status;
+    if (/Ray ID/i.test(text || '')) {
+      var mtls = /MTLS Status:\s*([A-Z_]+)/i.exec(text);
+      msg += ' from Cloudflare' + (mtls ? ' (device certificate: ' + mtls[1] + ')' : '');
+    }
+    return msg;
+  }
+  function api(method, suffix, body, background) {
+    return send(method, (CONFIG.apiBase || '/docs/' + CONFIG.docId) + suffix, body, background).then(function (r) {
+      var j = null;
+      try { j = r.text ? JSON.parse(r.text) : null; } catch (e) { j = null; }
+      if (r.status < 200 || r.status >= 300) {
+        var err = new Error((j && j.detail) || refusal(r.status, r.text));
+        err.status = r.status; err.body = j; throw err;
+      }
+      return j;
     });
   }
   function revision(sha) {
