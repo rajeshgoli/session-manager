@@ -378,6 +378,7 @@ mod follows;
 mod github;
 mod guestbook_page;
 mod handoff;
+mod headless_runs;
 mod history;
 mod host_restart;
 mod inbox;
@@ -2416,6 +2417,11 @@ pub fn router(state: AppState) -> Router {
             post(quota_pacer::post_paused),
         )
         .route("/pacer/tick", post(quota_pacer::post_tick))
+        .route("/pacer/burn-by", post(quota_pacer::post_burn_by))
+        .route(
+            "/usage/headless-runs",
+            post(headless_runs::post_headless_run),
+        )
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/reparent-requests", get(list_reparent_requests))
         .route(

@@ -27,6 +27,7 @@ mod claims;
 mod device;
 mod doc;
 mod git_repo;
+mod headless;
 mod history;
 mod merge_holds;
 mod model;
@@ -65,6 +66,8 @@ enum Command {
     Usage(UsageArgs),
     /// Spend quota forecast to go unused by the weekly reset on a registered command
     Pacer(pacer::PacerArgs),
+    /// Run a headless claude -p or codex exec and record its quota use
+    Run(headless::RunArgs),
     Remind(RemindArgs),
     Wait(WaitArgs),
     /// Record that you wait on another agent or ticket for a deliverable
@@ -1189,6 +1192,7 @@ fn run() -> Result<()> {
         Command::What(args) => run_what(&client, args)?,
         Command::Usage(args) => run_usage(&client, args)?,
         Command::Pacer(args) => pacer::run_pacer(&client, args)?,
+        Command::Run(args) => headless::run_headless(&client, args)?,
         Command::Remind(args) => run_remind(&client, args)?,
         Command::Output(args) => print_output(&client, &args.session_id, args.lines)?,
         Command::Tail(args) => print_tail(&client, &args.session_id, args.lines, args.raw)?,

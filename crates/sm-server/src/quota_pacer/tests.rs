@@ -122,6 +122,7 @@ fn target(name: &str, rotation: &[&str], seats: u32) -> Target {
         env: BTreeMap::new(),
         seats,
         serial: false,
+        lanes: None,
         timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
         rotations: BTreeMap::from([(
             "claude".to_owned(),
@@ -371,18 +372,242 @@ fn a_stale_meter_allows_one_launch_to_refresh_it() {
     let mut stale = weekly(&[("claude-opus-5-5", 0.24)]);
     stale.stale = true;
     stale.sample_age_seconds = Some(3 * 3600);
-    let plan = plan(
+    let probe = plan(
         &report(vec![stale], &[]),
         &[target("rounds", &["claude-opus-5-5"], 1)],
         &[],
         at(NOW),
     );
-    let account = &plan.accounts[0];
+    let account = &probe.accounts[0];
     assert_eq!(account.launches.len(), 1);
     assert!(account
         .notes
         .iter()
         .any(|n| n.contains("weekly_all 180m old") && n.contains("at most one launch")));
+
+    // While that launch runs, the next refill waits for it instead of
+    // adding one launch a minute on a meter nobody refreshed.
+    let mut stale = weekly(&[("claude-opus-5-5", 0.24)]);
+    stale.stale = true;
+    stale.sample_age_seconds = Some(3 * 3600);
+    let waiting = plan(
+        &report(vec![stale], &[]),
+        &[target("rounds", &["claude-opus-5-5"], 1)],
+        &[flight("rounds")],
+        at(NOW),
+    );
+    assert!(waiting.accounts[0].launches.is_empty());
+    assert!(waiting.accounts[0]
+        .notes
+        .iter()
+        .any(|n| n.contains("waiting for a running launch to refresh it")));
+}
+
+fn flight(target: &str) -> InFlight {
+    InFlight {
+        target: target.to_owned(),
+        account_key: ACCOUNT.to_owned(),
+        model: "claude-opus-5-5".to_owned(),
+        seats: 1,
+    }
+}
+
+fn lanes(name: &str, lanes: u32) -> Target {
+    Target {
+        lanes: Some(lanes),
+        ..target(name, &["claude-haiku-5-5"], 1)
+    }
+}
+
+/// Set at 2026-11-30T12:00Z from 20%, due 2026-12-01T12:00Z: at NOW, half
+/// way, the line calls for 60%.
+fn burn_by() -> BurnBy {
+    BurnBy {
+        provider: "claude".to_owned(),
+        account_key: ACCOUNT.to_owned(),
+        burn_by: "2026-12-01T12:00:00Z".to_owned(),
+        set_at: "2026-11-30T12:00:00Z".to_owned(),
+        start_percent: 20.0,
+        resets_at: "2026-12-06T00:00:00Z".to_owned(),
+        session_hold_percent: SESSION_HOLD_PERCENT,
+    }
+}
+
+#[test]
+fn lanes_cap_running_launches_and_refill_as_they_end() {
+    // Cheap enough that the pace would buy 7 launches.
+    let report = report(vec![weekly(&[("claude-haiku-5-5", 0.24)])], &[]);
+    let three = [lanes("judge", 3)];
+    let haiku_flight = || InFlight {
+        model: "claude-haiku-5-5".to_owned(),
+        ..flight("judge")
+    };
+    assert_eq!(
+        plan(&report, &three, &[], at(NOW)).accounts[0]
+            .launches
+            .len(),
+        3
+    );
+    let one_free = plan(&report, &three, &[haiku_flight(), haiku_flight()], at(NOW));
+    assert_eq!(one_free.accounts[0].launches.len(), 1);
+    let full = plan(
+        &report,
+        &three,
+        &[haiku_flight(), haiku_flight(), haiku_flight()],
+        at(NOW),
+    );
+    assert!(full.accounts[0].launches.is_empty());
+    assert!(full.accounts[0]
+        .notes
+        .iter()
+        .any(|n| n == "judge: all 3 lane(s) busy"));
+}
+
+#[test]
+fn burn_by_behind_the_line_fills_every_lane_without_a_forecast_or_prices() {
+    // No forecast and no seat rate: the forecast pace would hold.
+    let report = report(vec![window("weekly_all", None, 20.0, None)], &[]);
+    let plan = plan_with_burn_bys(&report, &[lanes("judge", 4)], &[], &[burn_by()], at(NOW));
+    let account = &plan.accounts[0];
+    assert_eq!(account.status, "spending");
+    assert_eq!(account.launches.len(), 4);
+    assert!(account.launches.iter().all(|l| l.points_per_hour == 0.0));
+    let status = account.burn_by.as_ref().unwrap();
+    assert!((status.schedule_percent - 60.0).abs() < 1e-9);
+    assert!((status.hours_left - 12.0).abs() < 1e-9);
+    assert!(!status.ahead);
+
+    // A target with no lanes set runs up to MAX_LAUNCHES_PER_TICK.
+    let unlimited = plan_with_burn_bys(
+        &report,
+        &[target("judge", &["claude-haiku-5-5"], 1)],
+        &[],
+        &[burn_by()],
+        at(NOW),
+    );
+    assert_eq!(unlimited.accounts[0].launches.len(), MAX_LAUNCHES_PER_TICK);
+}
+
+#[test]
+fn burn_by_at_or_above_the_line_starts_nothing() {
+    let report = report(vec![window("weekly_all", None, 61.0, None)], &[]);
+    let plan = plan_with_burn_bys(&report, &[lanes("judge", 4)], &[], &[burn_by()], at(NOW));
+    let account = &plan.accounts[0];
+    assert!(account.launches.is_empty());
+    assert_eq!(account.status, "idle");
+    assert!(account.burn_by.as_ref().unwrap().ahead);
+    assert!(account.notes.iter().any(|n| n.contains("starting nothing")));
+}
+
+#[test]
+fn burn_by_holds_at_its_own_session_ceiling() {
+    let windows = || {
+        vec![
+            window("weekly_all", None, 20.0, None),
+            window("session_5h", None, 85.0, None),
+        ]
+    };
+    let held = plan_with_burn_bys(
+        &report(windows(), &[]),
+        &[lanes("judge", 2)],
+        &[],
+        &[burn_by()],
+        at(NOW),
+    );
+    assert_eq!(held.accounts[0].status, "holding");
+    assert!(held.accounts[0].reasons[0].contains("holds at 80%"));
+    let raised = BurnBy {
+        session_hold_percent: 95.0,
+        ..burn_by()
+    };
+    let spending = plan_with_burn_bys(
+        &report(windows(), &[]),
+        &[lanes("judge", 2)],
+        &[],
+        &[raised],
+        at(NOW),
+    );
+    assert_eq!(spending.accounts[0].launches.len(), 2);
+}
+
+#[test]
+fn burn_by_probes_a_stale_meter_once_then_fans_out_when_it_refreshes() {
+    let mut stale = window("weekly_all", None, 20.0, None);
+    stale.stale = true;
+    stale.sample_age_seconds = Some(3600);
+    let targets = [lanes("judge", 6)];
+    let probe = plan_with_burn_bys(
+        &report(vec![stale.clone()], &[]),
+        &targets,
+        &[],
+        &[burn_by()],
+        at(NOW),
+    );
+    assert_eq!(probe.accounts[0].launches.len(), 1);
+    let waiting = plan_with_burn_bys(
+        &report(vec![stale], &[]),
+        &targets,
+        &[flight("judge")],
+        &[burn_by()],
+        at(NOW),
+    );
+    assert!(waiting.accounts[0].launches.is_empty());
+    // The probe's run refreshed the meter: the next minute fills the rest.
+    let refreshed = plan_with_burn_bys(
+        &report(vec![window("weekly_all", None, 21.0, None)], &[]),
+        &targets,
+        &[flight("judge")],
+        &[burn_by()],
+        at(NOW),
+    );
+    assert_eq!(refreshed.accounts[0].launches.len(), 5);
+}
+
+#[test]
+fn burn_by_expires_at_its_deadline_or_a_reset() {
+    let live = report(vec![window("weekly_all", None, 40.0, None)], &[]);
+    assert_eq!(burn_by_expiry(&burn_by(), &live, at(NOW)), None);
+    assert!(
+        burn_by_expiry(&burn_by(), &live, at("2026-12-01T12:00:00Z"))
+            .unwrap()
+            .contains("passed")
+    );
+    let mut rolled = window("weekly_all", None, 2.0, None);
+    rolled.resets_at = "2026-12-08T12:00:00Z".to_owned();
+    assert!(
+        burn_by_expiry(&burn_by(), &report(vec![rolled], &[]), at(NOW))
+            .unwrap()
+            .contains("reset")
+    );
+    let fell = report(vec![window("weekly_all", None, 3.0, None)], &[]);
+    assert!(burn_by_expiry(&burn_by(), &fell, at(NOW))
+        .unwrap()
+        .contains("fell from 20% to 3%"));
+    let mut other = burn_by();
+    other.account_key = "claude:b".to_owned();
+    assert!(burn_by_expiry(&other, &live, at(NOW))
+        .unwrap()
+        .contains("gone"));
+}
+
+#[test]
+fn the_last_day_before_reset_ramps_to_all_of_the_forecast() {
+    let mut late = weekly(&[("claude-opus-5-5", 0.24)]);
+    late.resets_at = "2026-12-01T12:00:00Z".to_owned();
+    let plan = plan(
+        &report(vec![late], &[]),
+        &[target("rounds", &["claude-opus-5-5"], 1)],
+        &[],
+        at(NOW),
+    );
+    let budget = &plan.accounts[0].windows[0];
+    // 12 h left: half way through the ramp, above the 2/7 observed.
+    assert!((budget.week_fraction_observed - 0.5).abs() < 1e-9);
+    assert!((budget.cautious_free_points - 15.0).abs() < 1e-9);
+    assert!(plan.accounts[0]
+        .notes
+        .iter()
+        .any(|n| n.contains("final 24 h before reset; counting 50%")));
 }
 
 #[test]
@@ -551,6 +776,16 @@ fn store_keeps_targets_cursors_launches_and_ticks() {
     );
     assert!(store.remove_target("rounds").unwrap());
     assert!(store.targets().unwrap().is_empty());
+
+    store.put_burn_by(&burn_by()).unwrap();
+    let later = BurnBy {
+        burn_by: "2026-12-01T14:00:00Z".to_owned(),
+        ..burn_by()
+    };
+    store.put_burn_by(&later).unwrap();
+    assert_eq!(store.burn_bys().unwrap(), vec![later]);
+    assert!(store.remove_burn_by("claude").unwrap());
+    assert!(!store.remove_burn_by("claude").unwrap());
 }
 
 #[test]
@@ -584,6 +819,15 @@ fn targets_validate_and_substitute_the_model() {
         },
         Target {
             rotations: BTreeMap::from([("claude".to_owned(), Vec::new())]),
+            ..rounds.clone()
+        },
+        Target {
+            lanes: Some(0),
+            ..rounds.clone()
+        },
+        Target {
+            serial: true,
+            lanes: Some(2),
             ..rounds.clone()
         },
     ] {

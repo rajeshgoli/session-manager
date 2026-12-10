@@ -182,6 +182,21 @@ impl UsageBurnStore {
         self.record_for_provider(Provider::Claude, &windows, "statusline", observed_at)
     }
 
+    /// Records the 5-hour and weekly meters from the `rate_limit_info` of a
+    /// headless `claude -p --output-format stream-json` run's
+    /// `rate_limit_event` (sm#2799), which never renders a status line.
+    pub fn record_claude_rate_limit_info(
+        &self,
+        info: &Value,
+        observed_at: OffsetDateTime,
+    ) -> Result<usize> {
+        let windows = claude_rate_limit_windows(info);
+        if windows.is_empty() {
+            return Ok(0);
+        }
+        self.record_for_provider(Provider::Claude, &windows, "claude_headless", observed_at)
+    }
+
     pub fn record_claude_json_file(&self, path: &Path) -> Result<usize> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read Claude usage cache {}", path.display()))?;
@@ -690,6 +705,38 @@ fn paired_claude_window(
     }))
 }
 
+/// The meters in a Claude `rate_limit_info`: `unifiedWindows.five_hour` and
+/// `.seven_day`, each a utilization fraction and a reset in epoch seconds.
+/// Windows whose reset has passed or that do not parse are left out.
+pub fn claude_rate_limit_windows(info: &Value) -> Vec<BurnWindowSample> {
+    let Some(windows) = info.get("unifiedWindows").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    [
+        ("five_hour", "session_5h", SESSION_WINDOW_MINUTES),
+        ("seven_day", "weekly_all", WEEKLY_WINDOW_MINUTES),
+    ]
+    .into_iter()
+    .filter_map(|(key, kind, duration_minutes)| {
+        let window = windows.get(key)?;
+        let utilization = window.get("utilization").and_then(Value::as_f64)?;
+        let resets_at = window.get("resetsAt").and_then(Value::as_i64)?;
+        if !utilization.is_finite() {
+            return None;
+        }
+        Some(BurnWindowSample {
+            window_kind: kind.to_owned(),
+            window_scope: None,
+            duration_minutes,
+            percent: (utilization * 100.0).clamp(0.0, 100.0),
+            resets_at: OffsetDateTime::from_unix_timestamp(resets_at).ok()?,
+            severity: None,
+            is_active: None,
+        })
+    })
+    .collect()
+}
+
 fn validate_window(window: &BurnWindowSample) -> Result<()> {
     if window.window_kind.trim().is_empty() || window.duration_minutes <= 0 {
         bail!("burn sample window kind and duration must be valid");
@@ -1089,6 +1136,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn headless_claude_rate_limit_event_records_the_session_and_weekly_meters() {
+        let db_path = temp_db("claude-headless");
+        seed_account(
+            &db_path,
+            Provider::Claude,
+            "claude-account",
+            "2026-08-10T12:00:00Z",
+        );
+        let store = UsageBurnStore::new(&db_path).unwrap();
+        // As `claude -p --output-format stream-json --verbose` prints it.
+        let info = json!({
+            "status": "allowed",
+            "resetsAt": 1786896000,
+            "rateLimitType": "seven_day",
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.42, "resetsAt": 1786381200, "status": "allowed"},
+                "seven_day": {"utilization": 0.17, "resetsAt": 1786896000, "status": "allowed"},
+                "seven_day_overage_included": {"utilization": 0.0, "resetsAt": 1786896000},
+            }
+        });
+        assert_eq!(
+            store
+                .record_claude_rate_limit_info(&info, at("2026-08-10T12:01:00Z"))
+                .unwrap(),
+            2
+        );
+        let rows = Connection::open(db_path)
+            .unwrap()
+            .prepare(
+                "SELECT window_kind, percent, resets_at FROM burn_samples
+                 WHERE account_key = 'claude:claude-account' AND source = 'claude_headless'
+                 ORDER BY window_kind",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "session_5h");
+        assert!((rows[0].1 - 42.0).abs() < 1e-9);
+        assert!(rows[0].2.starts_with("2026-08-10T17:00:00"));
+        assert_eq!(rows[1].0, "weekly_all");
+        assert!((rows[1].1 - 17.0).abs() < 1e-9);
+        // Only the weekly window present (the 5-hour one already reset).
+        assert_eq!(
+            claude_rate_limit_windows(&json!({
+                "unifiedWindows": {"seven_day": {"utilization": 0.5, "resetsAt": 1786896000}}
+            }))
+            .len(),
+            1
+        );
+        assert!(claude_rate_limit_windows(&json!({"status": "allowed"})).is_empty());
     }
 
     #[test]

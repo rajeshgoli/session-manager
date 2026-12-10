@@ -1,9 +1,10 @@
-//! The quota pacer over HTTP (sm#2694): its hourly tick, launches through
-//! the queue as `pacer` jobs, and the routes `sm pacer` calls.
+//! The quota pacer over HTTP (sm#2694): its hourly tick and the refills
+//! between ticks (sm#2799), launches through the queue as `pacer` jobs, and
+//! the routes `sm pacer` calls.
 
 use super::*;
 use crate::queue::{is_terminal_queue_state, PACER_JOB_TYPE};
-use crate::quota_pacer::{self, InFlight, Launch, PacerStore, Plan, Target};
+use crate::quota_pacer::{self, BurnBy, InFlight, Launch, PacerStore, Plan, Target};
 use crate::usage_report::UsageReportOptions;
 
 fn store(state: &AppState) -> PacerStore {
@@ -64,7 +65,7 @@ pub(super) fn tick(state: &AppState, dry_run: bool) -> anyhow::Result<Plan> {
     let _tick = lock_tick();
     let store = store(state);
     let snapshot = queue_snapshot(state, &store)?;
-    run_tick(state, &store, snapshot, dry_run, false)
+    run_tick(state, &store, snapshot, dry_run)
 }
 
 fn lock_tick() -> std::sync::MutexGuard<'static, ()> {
@@ -78,7 +79,6 @@ fn run_tick(
     store: &PacerStore,
     snapshot: QueueSnapshot,
     dry_run: bool,
-    follow_up: bool,
 ) -> anyhow::Result<Plan> {
     let report = state
         .session_store
@@ -95,11 +95,20 @@ fn run_tick(
         }
         pause_failing(store)?;
     }
-    let mut targets = store.targets()?;
-    if follow_up {
-        targets.retain(|target| needs_follow_up(target, &snapshot));
+    let targets = store.targets()?;
+    let mut burn_bys = Vec::new();
+    for burn in store.burn_bys()? {
+        match quota_pacer::burn_by_expiry(&burn, &report, now) {
+            None => burn_bys.push(burn),
+            Some(why) if !dry_run => {
+                eprintln!("quota pacer: {} burn-by cleared: {why}", burn.provider);
+                store.remove_burn_by(&burn.provider)?;
+            }
+            Some(_) => {}
+        }
     }
-    let mut plan = quota_pacer::plan(&report, &targets, &snapshot.running, now);
+    let mut plan =
+        quota_pacer::plan_with_burn_bys(&report, &targets, &snapshot.running, &burn_bys, now);
     if dry_run {
         return Ok(plan);
     }
@@ -145,14 +154,14 @@ fn run_tick(
             eprintln!("quota pacer: admission deferred: {error:#}");
         }
     }
-    if !follow_up {
-        store.record_tick(&plan, false)?;
-    }
+    // A refill plans every target with running launches charged first, so
+    // it is a full tick and restarts the hour.
+    store.record_tick(&plan, false)?;
     Ok(plan)
 }
 
 /// Queues one launch as an app-owned `pacer` job. Never retried here: a
-/// failure is recorded and the next hourly tick plans afresh.
+/// failure is recorded and the next tick or refill plans afresh.
 fn launch(
     state: &AppState,
     target: &Target,
@@ -213,13 +222,23 @@ fn launch(
     }
 }
 
-fn needs_follow_up(target: &Target, snapshot: &QueueSnapshot) -> bool {
-    target.serial
-        && target.paused_reason.is_none()
-        && snapshot
+/// Whether the minute check plans between hourly ticks: a launch of an
+/// active target ended and freed its lane, or a burn-by holds, which follows
+/// the meter rather than the hour.
+fn needs_refill(targets: &[Target], burn_bys: &[BurnBy], snapshot: &QueueSnapshot) -> bool {
+    let active = |name: &str| {
+        targets
+            .iter()
+            .any(|target| target.name == name && target.paused_reason.is_none())
+    };
+    if !targets.iter().any(|target| target.paused_reason.is_none()) {
+        return false;
+    }
+    !burn_bys.is_empty()
+        || snapshot
             .ended
             .iter()
-            .any(|(launch, state)| launch.target == target.name && state == "succeeded")
+            .any(|(launch, _)| active(&launch.target))
 }
 
 fn scheduled_tick(state: &AppState) -> anyhow::Result<()> {
@@ -230,25 +249,14 @@ fn scheduled_tick(state: &AppState) -> anyhow::Result<()> {
         return Ok(());
     }
     let hourly = quota_pacer::tick_due(store.last_tick()?.as_ref(), OffsetDateTime::now_utc());
-    if !hourly
-        && !targets
-            .iter()
-            .any(|target| target.serial && target.paused_reason.is_none())
-    {
-        return Ok(());
-    }
     let snapshot = queue_snapshot(state, &store)?;
-    if hourly
-        || targets
-            .iter()
-            .any(|target| needs_follow_up(target, &snapshot))
-    {
-        run_tick(state, &store, snapshot, false, !hourly)?;
+    if hourly || needs_refill(&targets, &store.burn_bys()?, &snapshot) {
+        run_tick(state, &store, snapshot, false)?;
     }
     Ok(())
 }
 
-/// Check for hourly ticks and completed serial work every minute.
+/// Check for hourly ticks and refills every minute.
 pub(super) fn spawn(state: Arc<AppState>) {
     if !state.config.usage.enabled || !state.config.rust_core.runtime_enabled {
         return;
@@ -296,6 +304,7 @@ pub(super) async fn get_pacer(
         Ok(json!({
             "tick_seconds": quota_pacer::TICK_SECONDS,
             "targets": targets,
+            "burn_bys": store.burn_bys()?,
             "last_tick": store.last_tick()?,
             "recent_launches": launches,
         }))
@@ -412,4 +421,125 @@ pub(super) async fn post_tick(
         .map_err(blocking_error)?
         .map_err(ApiError::Internal)?;
     Ok(Json(serde_json::to_value(plan)?))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BurnByRequest {
+    provider: String,
+    /// RFC 3339 deadline; absent with `clear`.
+    #[serde(default)]
+    burn_by: Option<String>,
+    #[serde(default)]
+    session_hold_percent: Option<f64>,
+    #[serde(default)]
+    clear: bool,
+}
+
+/// `POST /pacer/burn-by`: set (or with `clear`, drop) the deadline by which
+/// the pacer spends all of the provider's active account's weekly quota.
+pub(super) async fn post_burn_by(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<BurnByRequest>,
+) -> Result<Json<Value>, ApiError> {
+    ensure_session_allowed_from_parts(&state.config, &headers, Some(peer_addr), "/pacer/burn-by")?;
+    ensure_core_writes_enabled(&state)?;
+    if !matches!(payload.provider.as_str(), "claude" | "codex") {
+        return Err(bad_request(anyhow::anyhow!(
+            "unknown provider {:?}; use claude or codex",
+            payload.provider
+        )));
+    }
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let _tick = lock_tick();
+        let store = store(&state);
+        if payload.clear {
+            let removed = store.remove_burn_by(&payload.provider)?;
+            return Ok(json!({ "cleared": removed }));
+        }
+        let deadline_text = payload
+            .burn_by
+            .context("give a deadline, for example 2026-12-10T14:00:00-08:00")?;
+        let deadline = OffsetDateTime::parse(&deadline_text, &Rfc3339).with_context(|| {
+            format!(
+                "{deadline_text:?} is not an RFC 3339 time; for example 2026-12-10T14:00:00-08:00"
+            )
+        })?;
+        let hold = payload
+            .session_hold_percent
+            .unwrap_or(quota_pacer::SESSION_HOLD_PERCENT);
+        if !(hold > 0.0 && hold <= 100.0) {
+            anyhow::bail!("session hold must be above 0 and at most 100 percent");
+        }
+        let report = state
+            .session_store
+            .usage_report_for_accounts(UsageReportOptions {
+                since_reset: true,
+                by_model: false,
+                stale_projection: true,
+            })?
+            .context("usage reporting is unavailable")?;
+        let now = OffsetDateTime::now_utc();
+        let burn = new_burn_by(&report, &payload.provider, deadline, hold, now)?;
+        store.put_burn_by(&burn)?;
+        Ok(json!({ "burn_by": burn }))
+    })
+    .await
+    .map_err(blocking_error)?
+    .map_err(bad_request)?;
+    Ok(Json(result))
+}
+
+/// The burn-by for the provider's active account: its line starts at the
+/// weekly meter now.
+fn new_burn_by(
+    report: &crate::usage_report::UsageReport,
+    provider: &str,
+    deadline: OffsetDateTime,
+    session_hold_percent: f64,
+    now: OffsetDateTime,
+) -> anyhow::Result<BurnBy> {
+    if deadline <= now {
+        anyhow::bail!("the deadline has passed");
+    }
+    let weekly_kind = if provider == "claude" {
+        "weekly_all"
+    } else {
+        "codex_10080"
+    };
+    let account = report
+        .accounts
+        .iter()
+        .find(|account| account.active && account.provider == provider)
+        .with_context(|| format!("no active {provider} account"))?;
+    let weekly = account
+        .windows
+        .iter()
+        .find(|window| {
+            window.current && window.window_kind == weekly_kind && window.window_scope.is_none()
+        })
+        .with_context(|| {
+            format!(
+                "{} has no current {weekly_kind} meter yet",
+                account.account_key
+            )
+        })?;
+    let resets_at = OffsetDateTime::parse(&weekly.resets_at, &Rfc3339)
+        .with_context(|| format!("bad {weekly_kind} reset time {:?}", weekly.resets_at))?;
+    if deadline > resets_at {
+        anyhow::bail!(
+            "the deadline is after the weekly reset at {}; the normal pace already spends toward that",
+            weekly.resets_at
+        );
+    }
+    Ok(BurnBy {
+        provider: provider.to_owned(),
+        account_key: account.account_key.clone(),
+        burn_by: deadline.format(&Rfc3339)?,
+        set_at: now.format(&Rfc3339)?,
+        start_percent: weekly.last_known_percent,
+        resets_at: weekly.resets_at.clone(),
+        session_hold_percent,
+    })
 }

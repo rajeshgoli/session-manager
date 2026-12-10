@@ -4,7 +4,8 @@
 //!
 //! Once an hour, per account:
 //! - **cautious free** = projected free points at reset × the fraction of
-//!   the week observed (a forecast from 10% of the week counts 10%);
+//!   the week observed (a forecast from 10% of the week counts 10%), ramping
+//!   to all of it over the last [`FINAL_RAMP_HOURS`] before the reset;
 //! - **pace** = cautious free ÷ hours to reset, in points per hour;
 //! - a launch costs `seats` × the model's per-seat burn (points per hour,
 //!   from the same week's usage);
@@ -14,16 +15,19 @@
 //!
 //! The pacer holds (starts nothing, says why) without a current weekly
 //! meter, without a forecast, or while a published 5-hour meter is at
-//! [`SESSION_HOLD_PERCENT`] or above. A stale meter allows one launch: its
-//! seat refreshes the meter for the next tick.
+//! [`SESSION_HOLD_PERCENT`] or above. A stale meter allows one launch when
+//! none is running: its run refreshes the meter for the next plan.
 //!
-//! [`plan`] is pure; [`PacerStore`] keeps targets, launches and ticks.
+//! Between hourly ticks the pacer refills: when a launch ends, or every
+//! minute while a burn-by holds, it plans again with running launches
+//! charged first, up to each target's lanes (sm#2799). A burn-by replaces
+//! the forecast for one account with a straight line to 100% at an owner
+//! deadline; see [`BurnBy`].
+//!
+//! [`plan`] is pure; [`PacerStore`] keeps targets, launches, burn-bys and
+//! ticks.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -40,6 +44,12 @@ pub const SESSION_HOLD_PERCENT: f64 = 80.0;
 pub const MAX_LAUNCHES_PER_TICK: usize = 8;
 /// Consecutive failed launches that pause a target.
 pub const FAILURES_TO_PAUSE: usize = 3;
+/// Hours before a weekly reset over which the pacer ramps from the observed
+/// fraction of the forecast to all of it.
+pub const FINAL_RAMP_HOURS: f64 = 24.0;
+/// A weekly meter this many points under a burn-by's start means the
+/// account reset early, which spends the burn-by.
+pub const BURN_BY_RESET_DROP_POINTS: f64 = 5.0;
 /// Default run limit of one launch.
 pub const DEFAULT_TIMEOUT_SECONDS: i64 = 6 * 3600;
 
@@ -59,6 +69,11 @@ pub struct Target {
     /// Allow only one queued or running launch across all accounts.
     #[serde(default)]
     pub serial: bool,
+    /// Most launches of this target queued or running at once, across all
+    /// accounts (sm#2799). `serial` is one lane; unset means no lane limit
+    /// beyond the pace, and [`MAX_LAUNCHES_PER_TICK`] under a burn-by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<u32>,
     pub timeout_seconds: i64,
     /// Model rotation per provider (`claude`, `codex`); repeats set the mix.
     pub rotations: BTreeMap<String, Vec<String>>,
@@ -97,6 +112,13 @@ impl Target {
         if self.timeout_seconds <= 0 {
             bail!("timeout must be positive");
         }
+        match self.lanes {
+            Some(0) => bail!("lanes must be at least 1"),
+            Some(lanes) if self.serial && lanes > 1 => {
+                bail!("a serial target runs one lane; drop --serial to run {lanes}")
+            }
+            _ => {}
+        }
         if self.rotations.is_empty() || self.rotations.values().any(Vec::is_empty) {
             bail!("give at least one model rotation, each with at least one model");
         }
@@ -108,6 +130,16 @@ impl Target {
             bail!("unknown provider {provider:?} in rotation; use claude or codex");
         }
         Ok(())
+    }
+
+    /// Launches of this target that may be queued or running at once.
+    pub fn lane_cap(&self, burning: bool) -> Option<usize> {
+        if self.serial {
+            return Some(1);
+        }
+        self.lanes
+            .map(|lanes| lanes as usize)
+            .or(burning.then_some(MAX_LAUNCHES_PER_TICK))
     }
 
     /// The argv with `{model}` replaced.
@@ -126,6 +158,99 @@ pub struct InFlight {
     pub account_key: String,
     pub model: String,
     pub seats: u32,
+}
+
+/// An owner-set deadline by which the pacer spends all of one account's
+/// remaining weekly quota (sm#2799), for an early reset the owner will
+/// trigger before the natural one.
+///
+/// While it holds, the pacer ignores seat prices and the forecast: it
+/// follows a straight line from the weekly meter's reading when the deadline
+/// was set to 100% at the deadline, filling every free lane while the meter
+/// is below the line and starting nothing while it is at or above it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BurnBy {
+    pub provider: String,
+    pub account_key: String,
+    pub burn_by: String,
+    pub set_at: String,
+    /// The weekly meter when the deadline was set: the line's start.
+    pub start_percent: f64,
+    /// The weekly window's reset when the deadline was set; a different
+    /// reset means the window rolled over and the deadline is spent.
+    pub resets_at: String,
+    /// The 5-hour meter reading that holds the account under this deadline.
+    pub session_hold_percent: f64,
+}
+
+/// Where a burn-by stands at one plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BurnByStatus {
+    pub burn_by: String,
+    pub hours_left: f64,
+    pub start_percent: f64,
+    /// Where the line says the weekly meter should be now.
+    pub schedule_percent: f64,
+    pub meter_percent: f64,
+    /// Meter at or above the line: start nothing this plan.
+    pub ahead: bool,
+}
+
+/// Why a stored burn-by no longer applies, or `None` while it does.
+pub fn burn_by_expiry(burn: &BurnBy, report: &UsageReport, now: OffsetDateTime) -> Option<String> {
+    let Ok(deadline) = OffsetDateTime::parse(&burn.burn_by, &Rfc3339) else {
+        return Some(format!("deadline {:?} does not parse", burn.burn_by));
+    };
+    if now >= deadline {
+        return Some(format!("deadline {} passed", burn.burn_by));
+    }
+    let Some(account) = report
+        .accounts
+        .iter()
+        .find(|account| account.account_key == burn.account_key)
+    else {
+        return Some(format!("account {} is gone", burn.account_key));
+    };
+    if !account.active {
+        return Some(format!("account {} is no longer active", burn.account_key));
+    }
+    let kind = weekly_kind(&burn.provider).unwrap_or_default();
+    // No current weekly meter: keep the deadline; the plan holds and says why.
+    let weekly = account.windows.iter().find(|window| {
+        window.current && window.window_kind == kind && window.window_scope.is_none()
+    })?;
+    if weekly.resets_at != burn.resets_at {
+        return Some(format!(
+            "{kind} reset (was due {}, now due {})",
+            burn.resets_at, weekly.resets_at
+        ));
+    }
+    // A reset the meter shows before the window's due time moves.
+    if weekly.last_known_percent + BURN_BY_RESET_DROP_POINTS < burn.start_percent {
+        return Some(format!(
+            "{kind} fell from {:.0}% to {:.0}%: the account reset",
+            burn.start_percent, weekly.last_known_percent
+        ));
+    }
+    None
+}
+
+fn burn_by_status(burn: &BurnBy, weekly: &UsageWindowReport, now: OffsetDateTime) -> BurnByStatus {
+    let parse = |value: &str| OffsetDateTime::parse(value, &Rfc3339).ok();
+    let set_at = parse(&burn.set_at).unwrap_or(now);
+    let deadline = parse(&burn.burn_by).unwrap_or(now);
+    let span = (deadline - set_at).whole_seconds().max(1);
+    let elapsed = (now - set_at).whole_seconds().clamp(0, span);
+    let schedule_percent =
+        burn.start_percent + (100.0 - burn.start_percent).max(0.0) * elapsed as f64 / span as f64;
+    BurnByStatus {
+        burn_by: burn.burn_by.clone(),
+        hours_left: (deadline - now).whole_seconds().max(0) as f64 / 3600.0,
+        start_percent: burn.start_percent,
+        schedule_percent,
+        meter_percent: weekly.last_known_percent,
+        ahead: weekly.last_known_percent >= schedule_percent,
+    }
 }
 
 /// One weekly window's budget for this tick.
@@ -171,6 +296,9 @@ pub struct AccountPlan {
     pub windows: Vec<WindowBudget>,
     pub in_flight: usize,
     pub launches: Vec<PlannedLaunch>,
+    /// Set while an owner deadline paces this account instead of the forecast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_by: Option<BurnByStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,6 +346,10 @@ fn window_budget(window: &UsageWindowReport, now: OffsetDateTime) -> Result<Wind
     } else {
         0.0
     };
+    // In the last day before the reset, count up to all of the forecast:
+    // what is still free then is spent or lost.
+    let week_fraction_observed =
+        week_fraction_observed.max((1.0 - hours_to_reset / FINAL_RAMP_HOURS).clamp(0.0, 1.0));
     let projected_free_points = (100.0 - projection.projected_account_percent_at_reset).max(0.0);
     let cautious_free_points = projected_free_points * week_fraction_observed;
     let seat_points_per_hour = projection
@@ -318,26 +450,42 @@ pub fn plan(
     in_flight: &[InFlight],
     now: OffsetDateTime,
 ) -> Plan {
+    plan_with_burn_bys(report, targets, in_flight, &[], now)
+}
+
+/// [`plan`] with the owner's burn-by deadlines that still apply (see
+/// [`burn_by_expiry`]).
+pub fn plan_with_burn_bys(
+    report: &UsageReport,
+    targets: &[Target],
+    in_flight: &[InFlight],
+    burn_bys: &[BurnBy],
+    now: OffsetDateTime,
+) -> Plan {
     let mut cursors = targets
         .iter()
         .map(|target| (target.name.clone(), target.cursors.clone()))
         .collect::<BTreeMap<_, _>>();
-    let mut occupied = in_flight
-        .iter()
-        .map(|flight| flight.target.clone())
-        .collect();
+    let mut lanes_used = BTreeMap::<String, usize>::new();
+    for flight in in_flight {
+        *lanes_used.entry(flight.target.clone()).or_default() += 1;
+    }
     let accounts = report
         .accounts
         .iter()
         .filter(|account| account.active && weekly_kind(&account.provider).is_some())
         .map(|account| {
+            let burn_by = burn_bys.iter().find(|burn| {
+                burn.account_key == account.account_key && burn.provider == account.provider
+            });
             plan_account(
                 account,
                 report,
                 targets,
                 in_flight,
+                burn_by,
                 &mut cursors,
-                &mut occupied,
+                &mut lanes_used,
                 now,
             )
         })
@@ -349,13 +497,15 @@ pub fn plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_account(
     account: &UsageAccountReport,
     report: &UsageReport,
     targets: &[Target],
     in_flight: &[InFlight],
+    burn_by: Option<&BurnBy>,
     cursors: &mut BTreeMap<String, BTreeMap<String, usize>>,
-    occupied: &mut BTreeSet<String>,
+    lanes_used: &mut BTreeMap<String, usize>,
     now: OffsetDateTime,
 ) -> AccountPlan {
     let provider = account.provider.as_str();
@@ -369,6 +519,7 @@ fn plan_account(
         windows: Vec::new(),
         in_flight: 0,
         launches: Vec::new(),
+        burn_by: None,
     };
     for missing in &report.decision.missing_current_windows {
         if let Some(kind) = missing
@@ -411,13 +562,14 @@ fn plan_account(
         ));
         return result;
     };
+    let session_hold = burn_by.map_or(SESSION_HOLD_PERCENT, |burn| burn.session_hold_percent);
     let mut stale: Vec<&UsageWindowReport> = Vec::new();
     if let Some(session) = session_kind(provider)
         .and_then(|kind| current.iter().find(|window| window.window_kind == kind))
     {
-        if session.last_known_percent >= SESSION_HOLD_PERCENT {
+        if session.last_known_percent >= session_hold {
             result.reasons.push(format!(
-                "{} at {:.0}% (holds at {SESSION_HOLD_PERCENT:.0}%); your own seats keep the room",
+                "{} at {:.0}% (holds at {session_hold:.0}%); your own seats keep the room",
                 session.window_kind, session.last_known_percent
             ));
         }
@@ -425,41 +577,74 @@ fn plan_account(
             stale.push(*session);
         }
     }
-    let scoped = current
-        .iter()
-        .filter(|window| window.window_kind == "weekly_scoped" && window.window_scope.is_some())
-        .copied()
-        .collect::<Vec<_>>();
-    for window in std::iter::once(*weekly).chain(scoped) {
-        if window.stale {
-            stale.push(window);
-        }
-        match window_budget(window, now) {
-            Ok(budget) => result.windows.push(budget),
-            Err(reason) => result.reasons.push(reason),
-        }
+    if weekly.stale {
+        stale.push(weekly);
     }
-    if !result.reasons.is_empty() {
-        return result;
-    }
-
-    // Charge launches still running.
-    for flight in &flights {
-        match launch_costs(&mut result.windows, provider, &flight.model, flight.seats) {
-            Some(costs) => {
-                for (index, cost) in costs {
-                    result.windows[index].in_flight_points_per_hour += cost;
-                }
+    if let Some(burn) = burn_by {
+        // The deadline replaces the forecast: no budget, no prices.
+        let status = burn_by_status(burn, weekly, now);
+        if status.ahead {
+            result.notes.push(format!(
+                "burn-by: {weekly_kind} at {:.1}%, at or above the {:.1}% the line to 100% by {} calls for; starting nothing",
+                status.meter_percent, status.schedule_percent, burn.burn_by
+            ));
+        }
+        let ahead = status.ahead;
+        result.burn_by = Some(status);
+        if ahead || !result.reasons.is_empty() {
+            result.status = if result.reasons.is_empty() {
+                "idle"
+            } else {
+                "holding"
             }
-            None => result.notes.push(format!(
-                "running {} launch on {} has no price; not charged",
-                flight.target, flight.model
-            )),
+            .to_owned();
+            return result;
+        }
+    } else {
+        let scoped = current
+            .iter()
+            .filter(|window| window.window_kind == "weekly_scoped" && window.window_scope.is_some())
+            .copied()
+            .collect::<Vec<_>>();
+        for window in std::iter::once(*weekly).chain(scoped) {
+            if window.stale && window.window_kind != weekly_kind {
+                stale.push(window);
+            }
+            match window_budget(window, now) {
+                Ok(budget) => {
+                    if budget.hours_to_reset < FINAL_RAMP_HOURS {
+                        result.notes.push(format!(
+                            "{}: final {FINAL_RAMP_HOURS:.0} h before reset; counting {:.0}% of the forecast free",
+                            window_name(window),
+                            budget.week_fraction_observed * 100.0
+                        ));
+                    }
+                    result.windows.push(budget);
+                }
+                Err(reason) => result.reasons.push(reason),
+            }
+        }
+        if !result.reasons.is_empty() {
+            return result;
+        }
+
+        // Charge launches still running.
+        for flight in &flights {
+            match launch_costs(&mut result.windows, provider, &flight.model, flight.seats) {
+                Some(costs) => {
+                    for (index, cost) in costs {
+                        result.windows[index].in_flight_points_per_hour += cost;
+                    }
+                }
+                None => result.notes.push(format!(
+                    "running {} launch on {} has no price; not charged",
+                    flight.target, flight.model
+                )),
+            }
         }
     }
     let mut cap = MAX_LAUNCHES_PER_TICK;
     if !stale.is_empty() {
-        cap = 1;
         let ages = stale
             .iter()
             .map(|window| {
@@ -471,9 +656,18 @@ fn plan_account(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        result.notes.push(format!(
-            "stale meter ({ages}): at most one launch this tick, which refreshes it"
-        ));
+        // One launch refreshes the meter; while one runs, wait for it.
+        if flights.is_empty() {
+            cap = 1;
+            result.notes.push(format!(
+                "stale meter ({ages}): at most one launch, which refreshes it"
+            ));
+        } else {
+            cap = 0;
+            result.notes.push(format!(
+                "stale meter ({ages}): waiting for a running launch to refresh it"
+            ));
+        }
     }
     if mine.is_empty() {
         result.status = "idle".to_owned();
@@ -483,6 +677,7 @@ fn plan_account(
         return result;
     }
 
+    let burning = burn_by.is_some();
     let mut active = mine
         .iter()
         .map(|target| target.name.clone())
@@ -495,12 +690,19 @@ fn plan_account(
                 next_active.push(target.name.clone());
                 continue;
             }
-            if target.serial && occupied.contains(&target.name) {
-                result.notes.push(format!(
-                    "{}: serial launch already queued, running or planned",
-                    target.name
-                ));
-                continue;
+            let used = lanes_used.get(&target.name).copied().unwrap_or(0);
+            if let Some(lanes) = target.lane_cap(burning) {
+                if used >= lanes {
+                    result.notes.push(if target.serial {
+                        format!(
+                            "{}: serial launch already queued, running or planned",
+                            target.name
+                        )
+                    } else {
+                        format!("{}: all {lanes} lane(s) busy", target.name)
+                    });
+                    continue;
+                }
             }
             let rotation = &target.rotations[provider];
             let cursor = cursors
@@ -509,36 +711,40 @@ fn plan_account(
                 .entry(provider.to_owned())
                 .or_insert(0);
             let model = rotation[*cursor % rotation.len()].clone();
-            let Some(costs) = launch_costs(&mut result.windows, provider, &model, target.seats)
-            else {
-                result.notes.push(format!(
-                    "{}: no seat rate for {model} this week and no fitted price to scale; skipped",
-                    target.name
-                ));
-                *cursor = (*cursor + 1) % rotation.len();
-                let skips = unpriced.entry(target.name.clone()).or_default();
-                *skips += 1;
-                if *skips < rotation.len() {
-                    next_active.push(target.name.clone());
+            let mut points_per_hour = 0.0;
+            if !burning {
+                let Some(costs) = launch_costs(&mut result.windows, provider, &model, target.seats)
+                else {
+                    result.notes.push(format!(
+                        "{}: no seat rate for {model} this week and no fitted price to scale; skipped",
+                        target.name
+                    ));
+                    *cursor = (*cursor + 1) % rotation.len();
+                    let skips = unpriced.entry(target.name.clone()).or_default();
+                    *skips += 1;
+                    if *skips < rotation.len() {
+                        next_active.push(target.name.clone());
+                    }
+                    continue;
+                };
+                let fits = costs.iter().all(|(index, cost)| {
+                    let window = &result.windows[*index];
+                    window.in_flight_points_per_hour + cost <= window.pace_points_per_hour + 1e-9
+                });
+                if !fits {
+                    let (index, cost) = costs[0];
+                    let window = &result.windows[index];
+                    result.notes.push(format!(
+                        "{}: next launch ({model}, {cost:.3} pts/h) does not fit the {:.3} pts/h left of the pace",
+                        target.name,
+                        (window.pace_points_per_hour - window.in_flight_points_per_hour).max(0.0)
+                    ));
+                    continue;
                 }
-                continue;
-            };
-            let fits = costs.iter().all(|(index, cost)| {
-                let window = &result.windows[*index];
-                window.in_flight_points_per_hour + cost <= window.pace_points_per_hour + 1e-9
-            });
-            if !fits {
-                let (index, cost) = costs[0];
-                let window = &result.windows[index];
-                result.notes.push(format!(
-                    "{}: next launch ({model}, {cost:.3} pts/h) does not fit the {:.3} pts/h left of the pace",
-                    target.name,
-                    (window.pace_points_per_hour - window.in_flight_points_per_hour).max(0.0)
-                ));
-                continue;
-            }
-            for (index, cost) in &costs {
-                result.windows[*index].in_flight_points_per_hour += cost;
+                for (index, cost) in &costs {
+                    result.windows[*index].in_flight_points_per_hour += cost;
+                }
+                points_per_hour = costs[0].1;
             }
             result.launches.push(PlannedLaunch {
                 target: target.name.clone(),
@@ -546,12 +752,14 @@ fn plan_account(
                 provider: provider.to_owned(),
                 model,
                 seats: target.seats,
-                points_per_hour: costs[0].1,
+                points_per_hour,
             });
             *cursor = (*cursor + 1) % rotation.len();
-            if target.serial {
-                occupied.insert(target.name.clone());
-            } else {
+            *lanes_used.entry(target.name.clone()).or_default() += 1;
+            if target
+                .lane_cap(burning)
+                .is_none_or(|lanes| used + 1 < lanes)
+            {
                 next_active.push(target.name.clone());
             }
         }
@@ -629,6 +837,9 @@ impl PacerStore {
                 ended_state TEXT);
              CREATE INDEX IF NOT EXISTS pacer_launches_open
                 ON pacer_launches(ended_state, launched_at);
+             CREATE TABLE IF NOT EXISTS pacer_burn_by(
+                provider TEXT PRIMARY KEY,
+                burn_json TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS pacer_ticks(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ticked_at TEXT NOT NULL,
@@ -706,6 +917,36 @@ impl PacerStore {
         target.paused_reason = reason;
         self.save_target(&target)?;
         Ok(target)
+    }
+
+    /// The owner's burn-by deadlines, one per provider.
+    pub fn burn_bys(&self) -> Result<Vec<BurnBy>> {
+        let conn = self.open()?;
+        let mut statement =
+            conn.prepare("SELECT burn_json FROM pacer_burn_by ORDER BY provider")?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.iter()
+            .map(|json| serde_json::from_str(json).context("bad pacer burn-by row"))
+            .collect()
+    }
+
+    /// Sets the provider's burn-by, replacing any earlier one.
+    pub fn put_burn_by(&self, burn: &BurnBy) -> Result<()> {
+        self.open()?.execute(
+            "INSERT INTO pacer_burn_by(provider, burn_json) VALUES(?1, ?2)
+             ON CONFLICT(provider) DO UPDATE SET burn_json=excluded.burn_json",
+            params![burn.provider, serde_json::to_string(burn)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_burn_by(&self, provider: &str) -> Result<bool> {
+        Ok(self
+            .open()?
+            .execute("DELETE FROM pacer_burn_by WHERE provider=?1", [provider])?
+            > 0)
     }
 
     pub fn record_launch(&self, launch: &Launch) -> Result<()> {
