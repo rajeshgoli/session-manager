@@ -40,7 +40,7 @@ test('usageRows omits Agy row when no agy meters are present', () => {
   assert.deepEqual(rows.map((r) => r.provider), ['claude', 'codex']);
 });
 
-test('usageRows renders Agy below Claude and Codex with Gemini Week, conditional 5h, and suppresses untouched 0% 3P', () => {
+test('usageRows renders Agy below Claude and Codex with Gemini Week and untouched 0% Claude (3P) week', () => {
   const rows = usageRows({
     meters: [
       {
@@ -87,8 +87,12 @@ test('usageRows renders Agy below Claude and Codex with Gemini Week, conditional
   const agy = rows[2];
   assert.deepEqual(
     agy.windows.map((w) => [w.short, w.text]),
-    [['Week', '13%']],
+    [
+      ['Week', '13%'],
+      ['Claude', '0%'],
+    ],
   );
+  assert.match(agy.windows[1].title, /resets 7d after first use/);
 });
 
 test('usageRows shows Agy 5 hours when >= 60% and scoped 3P once used', () => {
@@ -147,8 +151,8 @@ test('usageRows shows Agy 5 hours when >= 60% and scoped 3P once used', () => {
     [
       ['5 hours', '64%'],
       ['Week', '22%'],
-      ['3P 5 hours', '62%'],
-      ['3P', '15%'],
+      ['Claude 5h', '62%'],
+      ['Claude', '15%'],
     ],
   );
 });

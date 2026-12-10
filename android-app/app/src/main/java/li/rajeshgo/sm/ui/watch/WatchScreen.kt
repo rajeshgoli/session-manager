@@ -1433,6 +1433,7 @@ private fun SessionRow(
     val attachSupported = session.mobileTerminal?.supported == true || session.termuxAttach?.supported == true
     val context = LocalContext.current
     val remoteControlUrl = remoteControlUrl(session)
+    val remoteControlLabel = remoteControlLabel(session)
     val openAgent: () -> Unit = {
         val opened = remoteControlUrl != null && openRemoteControl(context, remoteControlUrl)
         if (!opened) onOpenAttach()
@@ -1535,7 +1536,7 @@ private fun SessionRow(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (remoteControlUrl != null) {
                         IconButton(onClick = openAgent) {
-                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open in Claude", tint = Emerald)
+                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = remoteControlLabel, tint = Emerald)
                         }
                     } else if (attachSupported) {
                         IconButton(onClick = onOpenAttach) {
@@ -1581,7 +1582,7 @@ private fun SessionRow(
                     var actionsExpanded by remember { mutableStateOf(false) }
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (remoteControlUrl != null) {
-                            ActionPill(label = "Open in Claude", icon = Icons.AutoMirrored.Rounded.OpenInNew, onClick = openAgent, tint = Emerald)
+                            ActionPill(label = remoteControlLabel, icon = Icons.AutoMirrored.Rounded.OpenInNew, onClick = openAgent, tint = Emerald)
                         }
                         if (attachSupported) {
                             ActionPill(label = "Open terminal", icon = Icons.Rounded.Terminal, onClick = onOpenAttach, tint = Emerald)
@@ -2169,11 +2170,20 @@ private fun relativeSummaryAge(timestamp: String?): String {
     return summaryAgeLabel(timestamp, now)
 }
 
-/** Claude Remote Control link for a live session, or null when the terminal is the only way in. */
+/** Remote Control link for a live session (Claude or Antigravity), or null when the terminal is the only way in. */
 internal fun remoteControlUrl(session: ClientSession): String? =
-    session.remoteControl?.url?.takeIf { it.startsWith("https://claude.ai/code/") }
+    session.remoteControl?.url?.takeIf {
+        it.startsWith("https://claude.ai/code/") || it.startsWith("https://antigravity.google.com/r/")
+    }
 
-/** Opens the link (Android hands claude.ai links to the Claude app); false if nothing could open it. */
+internal fun remoteControlLabel(session: ClientSession): String =
+    if (session.remoteControl?.provider == "agy" || session.remoteControl?.url?.startsWith("https://antigravity.google.com/r/") == true) {
+        "Open in Antigravity"
+    } else {
+        "Open in Claude"
+    }
+
+/** Opens the link (Android hands claude.ai and antigravity.google.com links to their apps/PWA); false if nothing could open it. */
 private fun openRemoteControl(context: android.content.Context, url: String): Boolean =
     runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {

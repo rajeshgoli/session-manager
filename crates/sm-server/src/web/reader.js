@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, openPanel, navigate, readHref, readerPath, openReader, Icon, useShared } from './ui.js';
 import { markBadgeSeen, readingReview } from './waiting.js';
-import { openInClaude, SECTION_TONE } from './agents.js';
+import { openRemoteControl, remoteControlInfo, SECTION_TONE } from './agents.js';
 import { BugButton } from './bug.js';
 import { followReaderTheme } from './reader-theme.js';
 
@@ -167,7 +167,7 @@ export function Reader({ id, watch, moon = null }) {
   const hold = review?.mergeHold;
   const revision = revisionNumber(info?.revisions, info?.sha);
   const author = authorOf(doc, sessions);
-  const linked = author?.session?.remote_control?.url?.startsWith('https://claude.ai/code/');
+  const linked = remoteControlInfo(author?.session);
   const pr = () => {
     const match = info.prUrl?.match(/github.com\/([^/]+\/[^/]+)\/pull\/(\d+)/);
     if (match) openPanel(`ticket:${match[1]}#${match[2]}`);
@@ -194,8 +194,8 @@ export function Reader({ id, watch, moon = null }) {
       ${author ? html`<button type="button" class="plain-btn doc-author" title=${author.live ? `Open ${author.name}'s terminal` : `${author.name} in History`}
           onClick=${() => navigate(author.live ? `/terminal/${encodeURIComponent(author.id)}` : `/history?open=agent:${encodeURIComponent(author.id)}`)}>
           <i class=${`sw-dot ${author.live ? SECTION_TONE[author.session.attention?.section] || 'muted' : 'muted'}`}></i>${author.name}</button>` : null}
-      ${linked ? html`<button type="button" class="icon-btn" title="Open in Claude" aria-label="Open in Claude"
-          onClick=${() => openInClaude(author.session)}><${Icon} name="external" /></button>` : null}
+      ${linked ? html`<button type="button" class="icon-btn" title=${linked.label} aria-label=${linked.label}
+          onClick=${() => openRemoteControl(author.session)}><${Icon} name="external" /></button>` : null}
       ${doc ? html`<button type="button" class="btn sm" onClick=${() => printDoc(false)}>⎙ Print</button>` : null}
       <span class="anchor doc-menu">
         <button type="button" class="icon-btn" title="More" aria-label="More" aria-haspopup="menu" aria-expanded=${menu === 'more'}

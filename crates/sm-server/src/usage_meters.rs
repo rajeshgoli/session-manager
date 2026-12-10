@@ -118,8 +118,13 @@ pub fn meters(
                     if resets_at <= now {
                         continue;
                     }
-                    // Suppress untouched 0% third-party Agy buckets until 3P models are used.
-                    if provider == "agy" && scope.as_deref() == Some("3P") && percent <= 0.0 {
+                    // Keep untouched 0% weekly 3P visible so the separate Claude/GPT pool shows
+                    // on the sidebar; still suppress untouched 0% 5-hour 3P buckets.
+                    if provider == "agy"
+                        && scope.as_deref() == Some("3P")
+                        && *window == Window::FiveHour
+                        && percent <= 0.0
+                    {
                         continue;
                     }
                     meters.push(UsageMeter {
@@ -342,6 +347,13 @@ mod tests {
                         0.0,
                         datetime!(2026-12-13 19:18 UTC),
                     ),
+                    window(
+                        "agy_3p_5h",
+                        Some("3P"),
+                        300,
+                        0.0,
+                        datetime!(2026-12-07 00:18 UTC),
+                    ),
                 ],
                 "agy_usage",
                 observed,
@@ -359,6 +371,7 @@ mod tests {
             vec![
                 ("agy", Window::FiveHour, None, 65.0),
                 ("agy", Window::Week, None, 12.5),
+                ("agy", Window::Week, Some("3P"), 0.0),
             ]
         );
 

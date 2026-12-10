@@ -391,7 +391,10 @@ impl TmuxRuntime {
             codex_fork_event_schema_version: 2,
             codex_fork_control_tmux_fallback_enabled: true,
             agy_command: "agy".to_owned(),
-            agy_args: vec!["--dangerously-skip-permissions".to_owned()],
+            agy_args: vec![
+                "--dangerously-skip-permissions".to_owned(),
+                "--remote-control".to_owned(),
+            ],
             agy_default_model: None,
             agy_default_effort: None,
             agy_app_data_dir,
@@ -945,7 +948,14 @@ impl TmuxRuntime {
             .with_context(|| format!("failed to prepare log file {}", spec.log_file.display()))
             .map_err(pre_submit_never_started)?;
 
-        let prompt_mode = if spec.force_initial_prompt_stdin {
+        let agy_remote_control_stdin_prompt = spec.provider == "agy"
+            && !spec.force_initial_prompt_stdin
+            && agy_args_enable_remote_control(&self.agy_args)
+            && spec
+                .initial_message
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+        let prompt_mode = if spec.force_initial_prompt_stdin || agy_remote_control_stdin_prompt {
             "stdin".to_owned()
         } else {
             self.prompt_mode.to_ascii_lowercase()
@@ -2135,8 +2145,10 @@ impl TmuxRuntime {
                 .filter(|value| !value.is_empty())
             {
                 if spec.provider == "agy" {
-                    parts.push("--prompt-interactive".to_owned());
-                    parts.push(shell_quote(initial_message));
+                    if !agy_args_enable_remote_control(&self.agy_args) {
+                        parts.push("--prompt-interactive".to_owned());
+                        parts.push(shell_quote(initial_message));
+                    }
                 } else {
                     parts.push("--".to_owned());
                     parts.push(shell_quote(initial_message));
@@ -2169,6 +2181,13 @@ impl TmuxRuntime {
         let (filtered_args, merged_settings) =
             prepare_agy_settings_args(&self.agy_args, &spec.working_dir, &self.agy_hooks_dir)?;
         let mut parts = executable_command_parts(&executable_str, &filtered_args);
+        if !agy_args_specify_log_file(&filtered_args) {
+            if let Some(cli_log_path) = agy_cli_log_path(&spec.log_file, &spec.session_id) {
+                prepare_agy_cli_log_artifact(&cli_log_path)?;
+                parts.push("--log-file".to_owned());
+                parts.push(shell_quote_path(&cli_log_path));
+            }
+        }
         if let Some(settings_json) = merged_settings {
             parts.push("--settings".to_owned());
             parts.push(shell_quote(&settings_json));
@@ -2307,7 +2326,12 @@ impl TmuxRuntime {
             if spec.force_initial_prompt_stdin {
                 self.deliver_verified_initial_brief(spec, initial_message)?;
             } else {
-                thread::sleep(Duration::from_millis(self.start_settle_ms));
+                if spec.provider == "agy" {
+                    self.wait_for_initial_brief_readiness(&spec.tmux_session, "agy")
+                        .map_err(|error| (error, true))?;
+                } else {
+                    thread::sleep(Duration::from_millis(self.start_settle_ms));
+                }
                 match self.send_input_for_provider(
                     &spec.tmux_session,
                     &spec.provider,
@@ -3667,6 +3691,49 @@ fn codex_fork_artifact_paths(spec: &TmuxSessionSpec) -> Result<(PathBuf, PathBuf
         artifact_dir.join(format!("{artifact_basename}.codex-fork.events.jsonl")),
         artifact_dir.join(format!("{artifact_basename}.codex-fork.control.sock")),
     ))
+}
+
+pub(crate) fn agy_cli_log_path(log_file: &Path, session_id: &str) -> Option<PathBuf> {
+    let artifact_dir = log_file.parent()?;
+    if artifact_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let artifact_basename = safe_session_artifact_basename(session_id);
+    Some(artifact_dir.join(format!("{artifact_basename}.agy-cli.log")))
+}
+
+fn prepare_agy_cli_log_artifact(cli_log_path: &Path) -> Result<()> {
+    let parent = cli_log_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("agy cli log path missing parent"))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create agy cli log dir {}", parent.display()))?;
+    remove_file_if_exists(cli_log_path)?;
+    Ok(())
+}
+
+fn agy_args_specify_log_file(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--log-file" || arg.starts_with("--log-file=") {
+            return true;
+        }
+    }
+    false
+}
+
+fn agy_args_enable_remote_control(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--remote-control" || arg == "--remote-control=true" {
+            return true;
+        }
+    }
+    false
 }
 
 fn prepare_codex_fork_runtime_artifacts(event_path: &Path, control_path: &Path) -> Result<()> {
@@ -7724,6 +7791,62 @@ if [ "$1" = 'list-panes' ]; then cat '{}'; else exit 0; fi
         assert!(cmd.contains("--model 'gemini-4-neon-high'"));
         assert!(cmd.contains("--effort 'high'"));
         assert!(cmd.contains("--prompt-interactive 'Publish the doc'"));
+        let expected_cli_log = agy_cli_log_path(&spec.log_file, &spec.session_id).unwrap();
+        assert!(cmd.contains("--log-file"));
+        assert!(cmd.contains(expected_cli_log.to_string_lossy().as_ref()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn agy_default_launch_enables_remote_control_and_prepares_cli_log() {
+        let dir = tempfile_path("agy-rc-default");
+        fs::create_dir_all(&dir).unwrap();
+        let fake_agy = dir.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let log_file = dir.join("agy00002.log");
+        let stale_cli_log = agy_cli_log_path(&log_file, "agy00002").unwrap();
+        fs::write(&stale_cli_log, "stale connection line\n").unwrap();
+
+        let mut runtime = TmuxRuntime::from_app_config(&crate::config::AppConfig::default());
+        runtime.agy_command = fake_agy.to_string_lossy().into_owned();
+
+        let spec = TmuxSessionSpec {
+            session_id: "agy00002".to_owned(),
+            session_credential: None,
+            tmux_session: "sm-rust-agy-agy00002".to_owned(),
+            working_dir: dir.to_string_lossy().into_owned(),
+            log_file,
+            provider: "agy".to_owned(),
+            initial_message: Some("Deliver via stdin".to_owned()),
+            force_initial_prompt_stdin: false,
+            claude_session_id: None,
+            model: None,
+            reasoning_effort: None,
+        };
+        let cmd = runtime.launch_command(&spec, "argv").unwrap();
+        assert!(cmd.contains("--dangerously-skip-permissions"));
+        assert!(cmd.contains("--remote-control"));
+        assert!(cmd.contains("--log-file"));
+        assert!(cmd.contains(stale_cli_log.to_string_lossy().as_ref()));
+        assert!(
+            !cmd.contains("--prompt-interactive"),
+            "agy --remote-control drops --prompt-interactive; initial prompt must use stdin: {cmd}"
+        );
+        assert!(
+            !stale_cli_log.exists(),
+            "stale cli log must be removed before launch/restore"
+        );
+
+        // Explicit --log-file in agy_args is preserved without duplicating the flag.
+        runtime.agy_args.push("--log-file".to_owned());
+        runtime
+            .agy_args
+            .push(dir.join("custom.log").to_string_lossy().into_owned());
+        let custom_cmd = runtime.launch_command(&spec, "argv").unwrap();
+        assert_eq!(custom_cmd.matches("--log-file").count(), 1);
+        assert!(custom_cmd.contains("custom.log"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

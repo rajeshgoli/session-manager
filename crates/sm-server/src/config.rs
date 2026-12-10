@@ -1417,7 +1417,10 @@ impl Default for AgyLaunchConfig {
     fn default() -> Self {
         Self {
             command: "agy".to_owned(),
-            args: vec!["--dangerously-skip-permissions".to_owned()],
+            args: vec![
+                "--dangerously-skip-permissions".to_owned(),
+                "--remote-control".to_owned(),
+            ],
             default_model: None,
             default_effort: None,
             app_data_dir: "~/.gemini/antigravity-cli".to_owned(),

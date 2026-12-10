@@ -155,20 +155,29 @@ export function ticketTitle(agent) {
 /** Settings › Appearance › Ticket titles; on unless turned off in this browser. */
 export const TITLES_KEY = 'sm-agent-titles';
 
-const claudeLink = (agent) => {
-  const url = agent.remote_control && agent.remote_control.url;
-  return url && url.startsWith('https://claude.ai/code/') ? url : null;
-};
+const REMOTE_CONTROL_PROVIDERS = [
+  { prefix: 'https://claude.ai/code/', provider: 'claude', label: 'Open in Claude', windowPrefix: 'sm-claude' },
+  { prefix: 'https://antigravity.google.com/r/', provider: 'agy', label: 'Open in Antigravity', windowPrefix: 'sm-agy' },
+];
 
-/** The docked Claude window (D6.2): right half of the screen, reused per agent. */
-export function openInClaude(agent) {
-  const url = claudeLink(agent);
-  if (!url) return;
+export function remoteControlInfo(agent) {
+  const url = agent?.remote_control?.url;
+  if (!url || typeof url !== 'string') return null;
+  const match = REMOTE_CONTROL_PROVIDERS.find((entry) => url.startsWith(entry.prefix));
+  return match ? { ...match, url } : null;
+}
+
+/** The docked Remote Control window (D6.2): right half of the screen, reused per agent. */
+export function openRemoteControl(agent) {
+  const info = remoteControlInfo(agent);
+  if (!info) return;
   const s = window.screen;
   const left = (s.availLeft || 0) + s.availWidth / 2;
-  window.open(url, `sm-claude-${agent.id}`,
+  window.open(info.url, `${info.windowPrefix}-${agent.id}`,
     `popup,left=${left},top=${s.availTop || 0},width=${s.availWidth / 2},height=${s.availHeight}`);
 }
+
+export const openInClaude = openRemoteControl;
 
 const openTerminal = (agent) => navigate(`/terminal/${encodeURIComponent(agent.id)}`);
 
@@ -371,7 +380,7 @@ export function AgentCard({ agent, now, onAnswered, onRetired, onOpen = () => op
   const codex = (agent.provider || '').startsWith('codex');
   const section = sectionOf(agent);
   const faded = ['idle', 'stopped'].includes(section) && !hasTicket(agent);
-  const linked = claudeLink(agent);
+  const linked = remoteControlInfo(agent);
   const live = agent.state !== 'stopped';
   const tall = !!youFact(agent, now);
   const title = stored(TITLES_KEY, true) !== false ? ticketTitle(agent) : '';
@@ -384,7 +393,7 @@ export function AgentCard({ agent, now, onAnswered, onRetired, onOpen = () => op
     <span class="nm" title=${agent.name}>${agent.name}</span>
     <span class="icons">
       ${live ? iconButton('Terminal', 'terminal', onOpen) : null}
-      ${linked ? iconButton('Open in Claude', 'external', () => openInClaude(agent)) : null}
+      ${linked ? iconButton(linked.label, 'external', () => openRemoteControl(agent)) : null}
     </span>
     ${title ? html`<span class="ttl" title=${title}>${title}</span>` : null}
     <span class="ln"><span class=${`prov ${isShell(agent) ? 'muted' : agent.provider === 'opencode' ? 'local' : agent.provider === 'agy' ? 'agy' : codex ? 'codex' : 'claude'}`}>${isShell(agent) ? 'TERMINAL' : providerLabel(agent.provider).toUpperCase()}</span>
@@ -456,10 +465,10 @@ export function AgentPanel({ id, controls, beside }) {
 }
 
 function AgentActions({ agent, onSaved, onRetired }) {
-  const linked = claudeLink(agent);
+  const linked = remoteControlInfo(agent);
   const live = agent.state !== 'stopped';
   return html`<div class="acts">
-    ${linked ? html`<button type="button" class="btn pri" onClick=${() => openInClaude(agent)}>Open in Claude ↗</button>` : null}
+    ${linked ? html`<button type="button" class="btn pri" onClick=${() => openRemoteControl(agent)}>${linked.label} ↗</button>` : null}
     ${live
       ? html`<button type="button" class=${linked ? 'btn' : 'btn pri'}
           onClick=${() => navigate(`/terminal/${encodeURIComponent(agent.id)}`)}>⌨ Terminal</button>`

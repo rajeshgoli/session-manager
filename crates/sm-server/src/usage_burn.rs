@@ -334,7 +334,16 @@ impl UsageBurnStore {
         let windows = buckets
             .into_iter()
             .filter_map(|bucket| {
-                let resets_at = bucket.reset_at?;
+                let resets_at = match bucket.reset_at {
+                    Some(resets_at) => resets_at,
+                    // Untouched 0% weekly 3P (Claude/GPT) buckets omit reset_time until first use;
+                    // record a 7-day rolling horizon from observed_at so the sidebar displays the
+                    // separate Claude/Opus quota pool alongside Gemini.
+                    None if bucket.window_kind == "agy_3p_weekly" && bucket.used_percent <= 0.0 => {
+                        observed_at + time::Duration::minutes(bucket.duration_minutes)
+                    }
+                    None => return None,
+                };
                 Some(BurnWindowSample {
                     window_kind: bucket.window_kind,
                     window_scope: bucket.window_scope,
@@ -1711,8 +1720,9 @@ mod tests {
         let inserted = store
             .record_agy_usage_json(&envelope, at("2026-12-06T19:20:00Z"))
             .unwrap();
-        // Only the two Gemini buckets with real future resets are stored; epoch-sentinel 3P buckets are skipped.
-        assert_eq!(inserted, 2);
+        // Both Gemini buckets plus the untouched 0% weekly 3P bucket are stored;
+        // the epoch-sentinel 3P 5-hour bucket is skipped until used.
+        assert_eq!(inserted, 3);
 
         let connection = Connection::open(&db_path).unwrap();
         let rows = connection
@@ -1731,13 +1741,18 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].0, "agy:62400aa5-ee14-4219-94b4-4e6b32317133");
-        assert_eq!(rows[0].1, "agy_gemini_5h");
-        assert_eq!(rows[0].2, None);
+        assert_eq!(rows[0].1, "agy_3p_weekly");
+        assert_eq!(rows[0].2.as_deref(), Some("3P"));
+        assert_eq!(rows[0].3, 0.0);
+        assert_eq!(rows[0].4, "2026-12-13T19:20:00.000000000Z");
         assert_eq!(rows[0].5, "agy_usage");
-        assert_eq!(rows[1].1, "agy_gemini_weekly");
-        assert_eq!(rows[1].4, "2026-12-13T19:18:12.000000000Z");
+        assert_eq!(rows[1].1, "agy_gemini_5h");
+        assert_eq!(rows[1].2, None);
+        assert_eq!(rows[1].5, "agy_usage");
+        assert_eq!(rows[2].1, "agy_gemini_weekly");
+        assert_eq!(rows[2].4, "2026-12-13T19:18:12.000000000Z");
 
         // Error envelope is rejected.
         assert!(parse_agy_usage_json(&json!({"status": "ERROR"})).is_err());
