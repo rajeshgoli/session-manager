@@ -28,9 +28,8 @@ function day(iso, now) {
   return date.toLocaleDateString([], { day: 'numeric', month: 'short' });
 }
 
-/** A five-hour window shows only when it runs out before reset or is at 60% or more; untouched 0% Agy 3P buckets stay hidden. */
-const shown = (m) => !(m.provider === 'agy' && m.scope === '3P' && !(m.percent > 0))
-  && (m.window !== 'five_hour' || m.pace?.kind === 'runs_out' || m.percent >= 60);
+/** A five-hour window shows only when it runs out before reset or is at 60% or more; weekly Agy 3P (Claude/Opus) always shows. */
+const shown = (m) => (m.window !== 'five_hour' || m.pace?.kind === 'runs_out' || m.percent >= 60);
 
 /**
  * Each provider's compact row: `windows` ({ key, short, percent, text, band, title }) and
@@ -53,7 +52,13 @@ export function usageRows(usage, now = Date.now()) {
     const named = (m) => {
       const [long, short] = WINDOW[m.window] || [m.window, m.window];
       const account = several ? (m.label || m.account_key).split('@')[0] : '';
-      const base = m.scope ? { long: `${m.scope} ${m.window === 'five_hour' ? '5-hour' : 'week'}`, short: m.window === 'five_hour' ? `${m.scope} 5 hours` : m.scope } : { long, short };
+      const scopeLabel = m.provider === 'agy' && m.scope === '3P' ? 'Claude' : m.scope;
+      const base = scopeLabel
+        ? {
+          long: `${scopeLabel} ${m.window === 'five_hour' ? '5-hour' : 'week'}`,
+          short: m.window === 'five_hour' ? (m.provider === 'agy' && m.scope === '3P' ? 'Claude 5h' : `${scopeLabel} 5 hours`) : scopeLabel,
+        }
+        : { long, short };
       return account ? { long: `${base.long} · ${account}`, short: `${base.short} · ${account}` } : base;
     };
     const windows = meters.filter(shown).map((m) => {
@@ -61,10 +66,13 @@ export function usageRows(usage, now = Date.now()) {
       const pct = Math.round(m.percent);
       const pace = m.pace?.kind === 'runs_out' ? ` · runs out ${when(m.pace.at, now)}`
         : m.pace?.kind === 'on_pace' ? ` · on pace for ${Math.round(m.pace.percent)}% at reset` : '';
+      const resetText = m.provider === 'agy' && m.scope === '3P' && m.window === 'week' && !(m.percent > 0)
+        ? 'resets 7d after first use'
+        : `resets ${when(m.resets_at, now)}`;
       return {
         key: `${m.account_key}:${m.window}:${m.scope || ''}`, short: name.short, percent: m.percent, text: `${pct}%`,
         band: meterBand(m.percent / 100),
-        title: `${name.long}${m.label ? ` (${m.label})` : ''}: ${pct}% used · resets ${when(m.resets_at, now)}${pace} · read ${when(m.observed_at, now)}`,
+        title: `${name.long}${m.label ? ` (${m.label})` : ''}: ${pct}% used · ${resetText}${pace} · read ${when(m.observed_at, now)}`,
       };
     });
     if (!meters.some((m) => m.window === 'week' && !m.scope)) {

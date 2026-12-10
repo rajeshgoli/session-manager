@@ -57,6 +57,37 @@ class WatchModelsTest {
         assertTrue(hasCustomAgyAgentType(withAgy))
     }
 
+    @Test
+    fun remoteControlSupportsClaudeAndAntigravityLinksOnly() {
+        val claude = session(status = "running", activityState = "working").copy(
+            provider = "claude",
+            remoteControl = li.rajeshgo.sm.data.model.RemoteControlLink(
+                provider = "claude",
+                url = "https://claude.ai/code/session_01Abc",
+            ),
+        )
+        assertEquals("https://claude.ai/code/session_01Abc", remoteControlUrl(claude))
+        assertEquals("Open in Claude", remoteControlLabel(claude))
+
+        val agy = session(status = "running", activityState = "working").copy(
+            provider = "agy",
+            remoteControl = li.rajeshgo.sm.data.model.RemoteControlLink(
+                provider = "agy",
+                url = "https://antigravity.google.com/r/inst-1-v2?p=c%2Fconv-1",
+            ),
+        )
+        assertEquals("https://antigravity.google.com/r/inst-1-v2?p=c%2Fconv-1", remoteControlUrl(agy))
+        assertEquals("Open in Antigravity", remoteControlLabel(agy))
+
+        val untrusted = agy.copy(
+            remoteControl = li.rajeshgo.sm.data.model.RemoteControlLink(
+                provider = "agy",
+                url = "https://evil.example/r/inst-1-v2",
+            ),
+        )
+        assertEquals(null, remoteControlUrl(untrusted))
+    }
+
     @Test fun summaryAgeSeparatesMinutesHoursAndDays() {
         val now = java.time.OffsetDateTime.parse("2026-09-12T12:00:00Z")
         assertEquals("Just now", summaryAgeLabel(now.minusSeconds(15).toString(), now))

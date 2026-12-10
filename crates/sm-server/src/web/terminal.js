@@ -2,7 +2,7 @@
 // It renders inside the app frame; the app's sidebar lists the sessions and its side panel holds Details.
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { html, api, bus, openPanel, closePanel, navigate, Icon, Ring, stored, toast, age, basename, readerPath, openReader, Popover } from './ui.js';
-import { AgentMenus, RetireButton, openInClaude, sectionAgents, SECTION_LABEL, SECTION_TONE, youFact, jobsFact, agentFact, pairedText, markAnswered } from './agents.js';
+import { AgentMenus, RetireButton, openRemoteControl, remoteControlInfo, sectionAgents, SECTION_LABEL, SECTION_TONE, youFact, jobsFact, agentFact, pairedText, markAnswered } from './agents.js';
 import { BugButton } from './bug.js';
 import { chooseRoute, shellBrowserAllowed, relayRoute, rememberRoute, routeText, findDirect, markDirect, recentlyDirect, DIRECT_RETRY_MS } from './terminal-route.js';
 import { NotesView } from './notes.js';
@@ -750,7 +750,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
     };
   }, [id, attempt, targetKind]);
 
-  const linked = agent?.remote_control?.url?.startsWith('https://claude.ai/code/');
+  const linked = remoteControlInfo(agent);
   const live = connection === 'Live';
   const shellAway = away && targetKind === 'shell';
   const retire = !agent || agent.state === 'stopped' ? null
@@ -808,7 +808,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
     const extra = [];
     if (!bar.showNotes) extra.push({ label: 'Notes (⌘J)', onClick: () => openPanel('notes:view') });
     if (!bar.showDetails) extra.push({ label: 'Details', onClick: () => openPanel(`agent:${id}`) });
-    if (linked && !bar.showLinked) extra.push({ label: 'Open in Claude', onClick: () => openInClaude(agent) });
+    if (linked && !bar.showLinked) extra.push({ label: linked.label, onClick: () => openRemoteControl(agent) });
     if (!bar.showRedraw) extra.push({ label: 'Redraw screen', disabled: !live, onClick: () => control.current?.redraw() });
     const foldedDocs = !bar.showDocs && docsList.length ? { items: docsList, onOpen: openDoc } : null;
     return html`<div class=${`term-bar wide${bar.tight ? ' tight' : ''}`} ref=${barRef} onClick=${refocus}>
@@ -824,8 +824,8 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
       ${bar.showDocs ? docs : null}${bar.showNotes ? notes : null}${bar.showDetails ? details : null}${bar.showHide ? hide : null}${menus(!bar.showHandoff, extra, foldedDocs)}
       <span class="term-icons">
         <${HiddenShells} shells=${hidden} currentId=${id} onChanged=${reload} />
-        ${linked && bar.showLinked ? html`<button type="button" class="icon-btn" title="Open in Claude" aria-label="Open in Claude"
-          onClick=${() => openInClaude(agent)}><${Icon} name="external" /></button>` : null}
+        ${linked && bar.showLinked ? html`<button type="button" class="icon-btn" title=${linked.label} aria-label=${linked.label}
+          onClick=${() => openRemoteControl(agent)}><${Icon} name="external" /></button>` : null}
         ${bar.showRedraw ? html`<button type="button" class="icon-btn" disabled=${!live} title=${shell ? 'Redraw the screen' : "Redraw the agent's screen"} aria-label="Redraw"
           onClick=${() => control.current?.redraw()}><${Icon} name="redraw" /></button>` : null}
         ${moon}
@@ -850,7 +850,7 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
         onClick=${() => control.current?.key(key)}>${label}</button>`)}
         <button type="button" class="btn sm" disabled=${connection !== 'Live'} onClick=${() => control.current?.model()}>/model</button></span>` : null}
       <span class="sp"></span>
-      ${linked ? html`<button type="button" class="btn sm" onClick=${() => openInClaude(agent)}>Open in Claude</button>` : null}
+      ${linked ? html`<button type="button" class="btn sm" onClick=${() => openRemoteControl(agent)}>${linked.label}</button>` : null}
       ${hide}
       ${docs}
       ${retire}

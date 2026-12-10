@@ -14546,6 +14546,12 @@ fn remote_control_payload(session: &SessionRecord) -> Value {
     if session.is_stopped() {
         return Value::Null;
     }
+    if session.provider == "agy" {
+        return match crate::agy_remote_control::remote_control_url(session) {
+            Some(url) => json!({ "provider": "agy", "url": url }),
+            None => Value::Null,
+        };
+    }
     match crate::claude_remote_control::remote_control_url(&session.tmux_session) {
         Some(url) => json!({ "provider": "claude", "url": url }),
         None => Value::Null,
@@ -24404,6 +24410,103 @@ mod tests {
         );
         assert_eq!(links["rcnone01"], &Value::Null);
         assert_eq!(links["rcstop01"], &Value::Null);
+    }
+
+    #[tokio::test]
+    async fn watch_state_carries_agy_remote_control_link() {
+        let state_file = write_session_state("agyrc001", "running");
+        let log_dir = std::path::Path::new(&state_file)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut fixture: Value = serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+        let template = fixture["sessions"][0].clone();
+        let mut sessions = Vec::new();
+        for (id, status, resume_id) in [
+            (
+                "agyrc001",
+                "running",
+                Some("5a5ad5b6-fc7f-424e-81e1-22f9f789d3f9"),
+            ),
+            ("agyrc002", "running", None),
+            ("agyrcoff", "running", None),
+            ("agyrcstp", "stopped", None),
+        ] {
+            let mut session = template.clone();
+            session["id"] = json!(id);
+            session["name"] = json!(format!("agy-{id}"));
+            session["tmux_session"] = json!(format!("sm-agy-{id}"));
+            session["provider"] = json!("agy");
+            session["status"] = json!(status);
+            session["log_file"] = json!(log_dir.join(format!("{id}.log")).display().to_string());
+            session["provider_resume_id"] = json!(resume_id);
+            sessions.push(session);
+        }
+        fixture["sessions"] = json!(sessions);
+        fs::write(&state_file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+
+        for (id, line) in [
+            (
+                "agyrc001",
+                "I1209 21:54:21 618 remote_control_v2.go:2292] [remote-control-inst-one-v2] Connection status: Connected\n",
+            ),
+            (
+                "agyrc002",
+                "I1209 21:54:21 618 remote_control_v2.go:2292] [remote-control-inst-two-v2] Connection status: Connected\n",
+            ),
+            (
+                "agyrcoff",
+                concat!(
+                    "I1209 21:54:21 618 remote_control_v2.go:2292] [remote-control-inst-off-v2] Connection status: Connected\n",
+                    "I1209 21:55:18 1085 server.go:7630] [RemoteControl] Session toggle set to false\n",
+                ),
+            ),
+            (
+                "agyrcstp",
+                "I1209 21:54:21 618 remote_control_v2.go:2292] [remote-control-inst-stp-v2] Connection status: Connected\n",
+            ),
+        ] {
+            let cli_log =
+                crate::runtime::agy_cli_log_path(&log_dir.join(format!("{id}.log")), id).unwrap();
+            fs::write(&cli_log, line).unwrap();
+        }
+        crate::agy_remote_control::clear_cache_for_test();
+
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file;
+        let app = router(AppState::new(config));
+        let response = app
+            .oneshot(local_request(
+                Method::GET,
+                "/watch/state?stopped=1",
+                Body::empty(),
+            ))
+            .await
+            .unwrap();
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let links: BTreeMap<&str, &Value> = body["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| (session["id"].as_str().unwrap(), &session["remote_control"]))
+            .collect();
+        assert_eq!(
+            links["agyrc001"],
+            &json!({
+                "provider": "agy",
+                "url": "https://antigravity.google.com/r/inst-one-v2?p=c%2F5a5ad5b6-fc7f-424e-81e1-22f9f789d3f9"
+            })
+        );
+        assert_eq!(
+            links["agyrc002"],
+            &json!({
+                "provider": "agy",
+                "url": "https://antigravity.google.com/r/inst-two-v2"
+            })
+        );
+        assert_eq!(links["agyrcoff"], &Value::Null);
+        assert_eq!(links["agyrcstp"], &Value::Null);
     }
 
     #[tokio::test]

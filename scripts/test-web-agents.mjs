@@ -495,3 +495,30 @@ test('Settings › Context handoff (#2294): defaults grid, review switches, Set 
     }
   } finally { await browser.close(); }
 });
+
+test('agy remote control link opens in Antigravity from card and Details panel', async () => {
+  const browser = await chromium.launch();
+  try {
+    const agyUrl = 'https://antigravity.google.com/r/inst-everest-v2?p=c%2Fconv-123';
+    const sessions = [
+      agent('everest', 'agy', SM, 'moving', '2026-09-30T19:45:00Z', {
+        agent: { state: 'working', since: '2026-09-30T19:44:00Z' },
+      }, { remote_control: { provider: 'agy', url: agyUrl } }),
+    ];
+    const { context, page, state, errors } = await open(browser, { viewport: { width: 1440, height: 900 }, sessions });
+    try {
+      await page.goto('http://localhost/board');
+      await page.locator('.sb-line', { hasText: 'everest' }).hover();
+      const card = page.locator('.sb-card .acard');
+      await card.waitFor();
+      await card.getByRole('button', { name: 'Open in Antigravity' }).click();
+      assert.deepEqual(state.opened, [agyUrl]);
+      await page.goto('http://localhost/board?open=agent:everest');
+      const panelBtn = page.locator('.panel .acts').getByRole('button', { name: 'Open in Antigravity ↗' });
+      await panelBtn.waitFor();
+      await panelBtn.click();
+      assert.deepEqual(state.opened, [agyUrl, agyUrl]);
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  } finally { await browser.close(); }
+});
