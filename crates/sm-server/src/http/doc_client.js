@@ -66,6 +66,8 @@
   var BRIDGE = window.SmDocApi && typeof window.SmDocApi.request === 'function' ? window.SmDocApi : null;
   var bridgeCalls = {};
   var bridgeSeq = 0;
+  // The bridge outlives the page, so a reply to the previous page must not settle this one's call.
+  var bridgePage = Math.random().toString(36).slice(2) + Date.now().toString(36);
   window.__smDocApiDone = function (id, status, text) {
     var done = bridgeCalls[id];
     if (!done) return;
@@ -76,7 +78,7 @@
     var payload = body === undefined ? undefined : JSON.stringify(body);
     if (BRIDGE && url.indexOf('/docs/') === 0) {
       return new Promise(function (resolve, reject) {
-        var id = 'c' + (++bridgeSeq);
+        var id = bridgePage + '.' + (++bridgeSeq);
         bridgeCalls[id] = function (status, text) {
           if (!status) reject(new Error('The request did not reach the sm server'));
           else resolve({ status: status, text: text || '' });

@@ -87,10 +87,14 @@ class DocApiBridge(
 }
 
 private val DOC_API_PATH = Regex("^/docs/[0-9a-fA-F]{8}(/[A-Za-z0-9_\\-/]*)?$")
+
+/** A query the doc client sends, such as `sha=<commit>` on `/head`: plain name=value pairs. */
+private val DOC_API_QUERY = Regex("^[A-Za-z0-9_\\-.=&%]*$")
 private val DOC_API_METHODS = setOf("GET", "POST", "PATCH", "DELETE")
 /**
  * The absolute URL a bridged doc API call goes to, or null when the bridge must refuse it: a page not
- * on the sm host, a method the doc client does not use, or a path outside `/docs/<doc id>/`.
+ * on the sm host, a method the doc client does not use, or a path outside `/docs/<doc id>/`. A plain
+ * query (`/head?sha=...`) is kept.
  */
 fun docApiUrl(serverUrl: String, pageUrl: String?, method: String, path: String): String? {
     val server = runCatching { URI(serverUrl.trim()) }.getOrNull() ?: return null
@@ -99,7 +103,9 @@ fun docApiUrl(serverUrl: String, pageUrl: String?, method: String, path: String)
     val page = pageUrl?.let { runCatching { URI(it) }.getOrNull() } ?: return null
     if (!scheme.equals(page.scheme, ignoreCase = true) || !authority.equals(page.rawAuthority, ignoreCase = true)) return null
     if (method.uppercase() !in DOC_API_METHODS) return null
-    if (!DOC_API_PATH.matches(path) || path.contains("//")) return null
+    val route = path.substringBefore('?')
+    val query = path.substringAfter('?', "")
+    if (!DOC_API_PATH.matches(route) || route.contains("//") || !DOC_API_QUERY.matches(query)) return null
     return "$scheme://$authority$path"
 }
 

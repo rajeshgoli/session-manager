@@ -282,7 +282,7 @@ test('in the Android reader the doc client sends its API calls through the app b
   const source = readFileSync('crates/sm-server/src/http/doc_client.js', 'utf8');
   const code = slice(source, '  var BRIDGE = window.SmDocApi', '  function revision(sha) {');
   const run = (window, fetch) => {
-    const context = {window, fetch, Promise, JSON, Error, CONFIG: {docId: 'abcd1234', token: 'smdt_t'}};
+    const context = {window, fetch, Promise, JSON, Error, Math, Date, CONFIG: {docId: 'abcd1234', token: 'smdt_t'}};
     vm.runInNewContext(`${code}\nthis.api = api;`, context);
     return context;
   };
@@ -306,6 +306,11 @@ test('in the Android reader the doc client sends its API calls through the app b
   const lost = bridged.api('DELETE', '/drafts/d1');
   window.__smDocApiDone(calls[4][0], 0, '');
   await assert.rejects(lost, /did not reach the sm server/);
+  // A new page load gets its own ids, so a late reply to the old page settles nothing here.
+  const before = calls.length;
+  run(window, () => { throw new Error('fetch used'); }).api('GET', '/head?sha=c3', undefined, true);
+  assert.notEqual(calls[before][0], calls[0][0]);
+  assert.equal(calls[before][2], '/docs/abcd1234/head?sha=c3');
   // Without the bridge (browser, web app): fetch with the same headers as before.
   const fetched = [];
   const plain = run({}, (url, init) => { fetched.push([url, init]); return Promise.resolve({status: 204, text: () => Promise.resolve('')}); });

@@ -13,6 +13,8 @@ class DocApiBridgeTest {
         assertEquals("https://sm-app.example.com/docs/7d70c8aa/drafts", docApiUrl(server, page, "POST", "/docs/7d70c8aa/drafts"))
         assertEquals("https://sm-app.example.com/docs/7d70c8aa/drafts/d-1_x", docApiUrl(" $server ", page, "patch", "/docs/7d70c8aa/drafts/d-1_x"))
         assertEquals("https://sm-app.example.com/docs/7d70c8aa", docApiUrl(server, page, "GET", "/docs/7d70c8aa"))
+        // The reader's revision poll keeps its query (`pollHead`).
+        assertEquals("https://sm-app.example.com/docs/7d70c8aa/head?sha=0123abcd", docApiUrl(server, page, "GET", "/docs/7d70c8aa/head?sha=0123abcd"))
     }
 
     @Test
@@ -27,7 +29,9 @@ class DocApiBridgeTest {
         assertNull(docApiUrl(server, page, "POST", "/docs/repo/a.html"))
         assertNull(docApiUrl(server, page, "POST", "/docs/7d70c8aa/../../sessions"))
         assertNull(docApiUrl(server, page, "POST", "/docs/7d70c8aa//x"))
-        assertNull(docApiUrl(server, page, "GET", "/docs/7d70c8aa/drafts?x=1"))
+        assertNull(docApiUrl(server, page, "GET", "/docs/7d70c8aa/head?sha=a#frag"))
+        assertNull(docApiUrl(server, page, "GET", "/docs/7d70c8aa/head?sha=a b"))
+        assertNull(docApiUrl(server, page, "GET", "/docs/7d70c8aa/../x?sha=a"))
         assertNull(docApiUrl(server, page, "GET", "//evil.example.com/docs/7d70c8aa"))
         assertNull(docApiUrl(server, page, "GET", "https://evil.example.com/docs/7d70c8aa"))
     }
