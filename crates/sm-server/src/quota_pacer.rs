@@ -4,8 +4,9 @@
 //!
 //! Once an hour, per account:
 //! - **cautious free** = projected free points at reset × the fraction of
-//!   the week observed (a forecast from 10% of the week counts 10%), ramping
-//!   to all of it over the last [`FINAL_RAMP_HOURS`] before the reset;
+//!   the week observed (a forecast from 10% of the week counts 10%), closing
+//!   the rest of the gap to all of it linearly over the last
+//!   [`FINAL_RAMP_HOURS`] before the reset;
 //! - **pace** = cautious free ÷ hours to reset, in points per hour;
 //! - a launch costs `seats` × the model's per-seat burn (points per hour,
 //!   from the same week's usage);
@@ -346,10 +347,10 @@ fn window_budget(window: &UsageWindowReport, now: OffsetDateTime) -> Result<Wind
     } else {
         0.0
     };
-    // In the last day before the reset, count up to all of the forecast:
-    // what is still free then is spent or lost.
-    let week_fraction_observed =
-        week_fraction_observed.max((1.0 - hours_to_reset / FINAL_RAMP_HOURS).clamp(0.0, 1.0));
+    // In the last day before the reset, close the gap to all of the
+    // forecast: what is still free then is spent or lost.
+    let ramp = (1.0 - hours_to_reset / FINAL_RAMP_HOURS).clamp(0.0, 1.0);
+    let week_fraction_observed = week_fraction_observed + (1.0 - week_fraction_observed) * ramp;
     let projected_free_points = (100.0 - projection.projected_account_percent_at_reset).max(0.0);
     let cautious_free_points = projected_free_points * week_fraction_observed;
     let seat_points_per_hour = projection

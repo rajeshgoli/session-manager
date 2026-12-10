@@ -138,7 +138,12 @@ fn stream_tool(
     Ok(status.code().unwrap_or(1))
 }
 
+/// Bounds each usage report: a stalled sm server must not stall the run
+/// whose stdout `sm run` drains, or hold back its exit code.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn report(client: &ApiClient, body: Value) {
+    let client = client.with_timeout(REPORT_TIMEOUT);
     if let Err(error) = client.post_json("/usage/headless-runs", body) {
         eprintln!("sm run: could not record usage with sm: {error:#}");
     }

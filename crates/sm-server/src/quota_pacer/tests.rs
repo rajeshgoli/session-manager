@@ -592,8 +592,12 @@ fn burn_by_expires_at_its_deadline_or_a_reset() {
 
 #[test]
 fn the_last_day_before_reset_ramps_to_all_of_the_forecast() {
+    // A fresh week 6.5 days in, 12 h before its reset: 13/14 observed.
     let mut late = weekly(&[("claude-opus-5-5", 0.24)]);
     late.resets_at = "2026-12-01T12:00:00Z".to_owned();
+    let projection = late.projection.as_mut().unwrap();
+    projection.elapsed_seconds = 13 * DAY / 2;
+    projection.horizon_seconds = DAY / 2;
     let plan = plan(
         &report(vec![late], &[]),
         &[target("rounds", &["claude-opus-5-5"], 1)],
@@ -601,13 +605,14 @@ fn the_last_day_before_reset_ramps_to_all_of_the_forecast() {
         at(NOW),
     );
     let budget = &plan.accounts[0].windows[0];
-    // 12 h left: half way through the ramp, above the 2/7 observed.
-    assert!((budget.week_fraction_observed - 0.5).abs() < 1e-9);
-    assert!((budget.cautious_free_points - 15.0).abs() < 1e-9);
+    // Half way through the ramp: half of the 1/14 gap is closed.
+    let expected = 13.0 / 14.0 + (1.0 / 14.0) * 0.5;
+    assert!((budget.week_fraction_observed - expected).abs() < 1e-9);
+    assert!((budget.cautious_free_points - 30.0 * expected).abs() < 1e-9);
     assert!(plan.accounts[0]
         .notes
         .iter()
-        .any(|n| n.contains("final 24 h before reset; counting 50%")));
+        .any(|n| n.contains("final 24 h before reset; counting 96%")));
 }
 
 #[test]
