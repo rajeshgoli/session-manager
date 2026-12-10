@@ -277,3 +277,39 @@ test('drafts on an older revision move to this one only while their passage is u
   context.carryDrafts();
   assert.equal(calls.length, 2);
 });
+
+test('in the Android reader the doc client sends its API calls through the app bridge (sm#2796)', async () => {
+  const source = readFileSync('crates/sm-server/src/http/doc_client.js', 'utf8');
+  const code = slice(source, '  var BRIDGE = window.SmDocApi', '  function revision(sha) {');
+  const run = (window, fetch) => {
+    const context = {window, fetch, Promise, JSON, Error, CONFIG: {docId: 'abcd1234', token: 'smdt_t'}};
+    vm.runInNewContext(`${code}\nthis.api = api;`, context);
+    return context;
+  };
+  // With the bridge: the token and background flag go as arguments; fetch is never used.
+  const calls = [];
+  const window = {SmDocApi: {request: (...args) => calls.push(args)}};
+  const bridged = run(window, () => { throw new Error('fetch used'); });
+  const created = bridged.api('POST', '/drafts', {line: 3, body: 'x'});
+  assert.deepEqual(calls[0].slice(1), ['POST', '/docs/abcd1234/drafts', 'smdt_t', false, '{"line":3,"body":"x"}']);
+  window.__smDocApiDone(calls[0][0], 200, '{"id":"d1"}');
+  assert.equal((await created).id, 'd1');
+  bridged.api('GET', '/drafts', undefined, true);
+  assert.deepEqual(calls[1].slice(1), ['GET', '/docs/abcd1234/drafts', 'smdt_t', true, null]);
+  // sm's JSON detail wins; Cloudflare's page is named with its certificate status.
+  const denied = bridged.api('POST', '/review', {});
+  window.__smDocApiDone(calls[2][0], 403, '<html>Ray ID: a1 MTLS Status: NONE</html>');
+  await assert.rejects(denied, {message: 'HTTP 403 from Cloudflare (device certificate: NONE)', status: 403});
+  const conflict = bridged.api('POST', '/review', {});
+  window.__smDocApiDone(calls[3][0], 409, '{"detail":"Reload"}');
+  await assert.rejects(conflict, {message: 'Reload', status: 409});
+  const lost = bridged.api('DELETE', '/drafts/d1');
+  window.__smDocApiDone(calls[4][0], 0, '');
+  await assert.rejects(lost, /did not reach the sm server/);
+  // Without the bridge (browser, web app): fetch with the same headers as before.
+  const fetched = [];
+  const plain = run({}, (url, init) => { fetched.push([url, init]); return Promise.resolve({status: 204, text: () => Promise.resolve('')}); });
+  assert.equal(await plain.api('POST', '/dismiss-review', undefined, true), null);
+  assert.equal(fetched[0][0], '/docs/abcd1234/dismiss-review');
+  assert.deepEqual({...fetched[0][1].headers}, {Accept: 'application/json', 'X-SM-Doc-Token': 'smdt_t', 'x-sm-bg': '1'});
+});

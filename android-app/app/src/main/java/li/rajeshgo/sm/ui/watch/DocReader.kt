@@ -77,6 +77,8 @@ class DocReaderAuth(
     clientCertificate: DeviceClientCertificate?,
     /** Loads the certificate again when it was missing at open (a transient keystore failure). */
     val reloadCertificate: suspend () -> DeviceClientCertificate? = { null },
+    /** The app's HTTP client, device certificate included, for the doc page's API calls (sm#2796). Null: the page uses `fetch`. */
+    val apiClient: (suspend () -> okhttp3.OkHttpClient)? = null,
 ) {
     @Volatile
     var clientCertificate: DeviceClientCertificate? = clientCertificate
@@ -95,6 +97,7 @@ suspend fun loadDocReaderAuth(settingsRepository: SettingsRepository): DocReader
         accessToken = accessToken,
         clientCertificate = factory.deviceClientCertificate(),
         reloadCertificate = { factory.deviceClientCertificate() },
+        apiClient = { factory.create(includeLogging = false) },
     )
 }
 
@@ -537,9 +540,12 @@ private fun DocReaderWebView(
     onServerDown: (url: String) -> Unit,
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var apiBridge by remember { mutableStateOf<DocApiBridge?>(null) }
     val scope = rememberCoroutineScope()
     DisposableEffect(Unit) {
         onDispose {
+            apiBridge?.close()
+            apiBridge = null
             webViewRef?.destroy()
             webViewRef = null
             onWebView(null)
@@ -557,6 +563,15 @@ private fun DocReaderWebView(
                 settings.loadWithOverviewMode = true
                 settings.builtInZoomControls = true
                 settings.displayZoomControls = false
+                // The doc page's API calls go through the app's client, which always presents the
+                // device certificate (sm#2796); doc_client.js uses it when present.
+                val bridge = auth.apiClient?.let { client ->
+                    DocApiBridge(this, auth.serverUrl, client).also {
+                        it.pageUrl = initialUrl
+                        addJavascriptInterface(it, DocApiBridge.NAME)
+                    }
+                }
+                apiBridge = bridge
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         if (!request.isForMainFrame) return false
@@ -618,7 +633,10 @@ private fun DocReaderWebView(
                         }
                     }
 
-                    override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = onLoading(true)
+                    override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                        bridge?.pageUrl = url
+                        onLoading(true)
+                    }
 
                     override fun onPageFinished(view: WebView, url: String?) {
                         view.evaluateJavascript("document.documentElement.dataset.theme='dark'", null)
