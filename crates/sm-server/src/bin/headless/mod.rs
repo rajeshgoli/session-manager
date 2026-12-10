@@ -17,7 +17,8 @@ use std::process::{Command as Process, Stdio};
 /// Output matches the plain tool: text by default, or what
 /// `--output-format` (claude) or `--json` (codex) asks for. The exit code is
 /// the tool's. Reporting to sm is best effort: a failure prints a warning to
-/// stderr and never fails the run.
+/// stderr and never fails the run. The run never counts as the calling
+/// agent's seat: it is booked to the active account's `unassigned` seat.
 #[derive(Args)]
 pub(crate) struct RunArgs {
     #[command(subcommand)]
@@ -108,11 +109,31 @@ fn codex_argv(mut args: Vec<String>) -> (Vec<String>, Output) {
     (argv, if json { Output::Stream } else { Output::Text })
 }
 
+/// Variables that make a child count as the calling sm seat. Inside an agent
+/// seat, a headless `claude -p` that kept them would send its hooks as that
+/// seat, and sm would repoint the seat's transcript at the headless run and
+/// mark the seat idle mid-turn. Without them the run is booked to the
+/// `unassigned` seat on the active account.
+const SEAT_ENV: [&str; 2] = ["CLAUDE_SESSION_MANAGER_ID", "SM_SESSION_CREDENTIAL"];
+
 fn tool_binary(tool: &str) -> String {
     env::var(format!("SM_RUN_{}_BIN", tool.to_ascii_uppercase()))
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| tool.to_owned())
+}
+
+fn tool_process(binary: &str, argv: &[String]) -> Process {
+    let mut process = Process::new(binary);
+    process.args(argv);
+    for key in SEAT_ENV {
+        process.env_remove(key);
+    }
+    process
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    process
 }
 
 /// Spawns the tool with stdout piped and calls `on_line` per stdout line;
@@ -123,11 +144,7 @@ fn stream_tool(
     mut on_line: impl FnMut(&str) -> Result<()>,
 ) -> Result<i32> {
     let binary = tool_binary(tool);
-    let mut child = Process::new(&binary)
-        .args(argv)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+    let mut child = tool_process(&binary, argv)
         .spawn()
         .with_context(|| format!("failed to start {binary}"))?;
     let stdout = child.stdout.take().context("no stdout from the tool")?;
@@ -292,6 +309,17 @@ mod tests {
         let (_, output) = claude_argv(strings(&["--output-format=stream-json", "x"])).unwrap();
         assert_eq!(output, Output::Stream);
         assert!(claude_argv(strings(&["--output-format", "yaml"])).is_err());
+    }
+
+    #[test]
+    fn the_tool_never_inherits_the_calling_seat() {
+        let process = tool_process("claude", &strings(&["-p", "x"]));
+        let removed = process
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(removed, SEAT_ENV);
     }
 
     #[test]
