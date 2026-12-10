@@ -26,6 +26,31 @@ enum PacerCommand {
     Plan(PacerJsonArgs),
     /// Tick now instead of waiting for the hour
     Tick(PacerJsonArgs),
+    /// Spend all of an account's remaining weekly quota by a deadline, for
+    /// a reset you will trigger before the natural one
+    BurnBy(PacerBurnByArgs),
+}
+
+/// Sets a deadline for the provider's active account. From now to the
+/// deadline the pacer follows a straight line from the weekly meter's
+/// reading now to 100%: while the meter is below the line it fills every
+/// free lane of each target (`sm pacer add --lanes`), and while it is at or
+/// above the line it starts nothing. It replaces the forecast-based pace for
+/// that account and clears itself at the deadline or when the account
+/// resets.
+#[derive(Args)]
+struct PacerBurnByArgs {
+    /// claude or codex
+    provider: String,
+    /// Deadline as an RFC 3339 time, for example 2026-12-10T14:00:00-08:00
+    #[arg(required_unless_present = "clear")]
+    deadline: Option<String>,
+    /// 5-hour meter reading that holds the account (default 80)
+    #[arg(long, value_name = "PERCENT")]
+    session_hold: Option<f64>,
+    /// Drop the deadline and go back to the forecast pace
+    #[arg(long, conflicts_with_all = ["deadline", "session_hold"])]
+    clear: bool,
 }
 
 #[derive(Args)]
@@ -58,9 +83,14 @@ struct PacerAddArgs {
     /// Seats one launch runs at once
     #[arg(long, default_value_t = 1)]
     seats: u32,
-    /// Run one launch at a time across accounts and recheck the budget after success
-    #[arg(long)]
+    /// Run one launch at a time across accounts
+    #[arg(long, conflicts_with = "lanes")]
     serial: bool,
+    /// Most launches of this target running at once across accounts; the
+    /// pacer refills a lane as soon as its launch ends (default: no limit
+    /// beyond the pace, and 8 under a burn-by)
+    #[arg(long)]
+    lanes: Option<u32>,
     /// Stop a launch after this long (for example 6h)
     #[arg(long, default_value = "6h")]
     timeout: String,
@@ -97,7 +127,44 @@ pub(crate) fn run_pacer(client: &ApiClient, args: PacerArgs) -> Result<()> {
         PacerCommand::Resume(args) => set_paused(client, &args.name, false),
         PacerCommand::Plan(args) => tick(client, true, args.json),
         PacerCommand::Tick(args) => tick(client, false, args.json),
+        PacerCommand::BurnBy(args) => burn_by(client, args),
     }
+}
+
+fn burn_by(client: &ApiClient, args: PacerBurnByArgs) -> Result<()> {
+    let response = client.post_json(
+        "/pacer/burn-by",
+        json!({
+            "provider": args.provider,
+            "burn_by": args.deadline,
+            "session_hold_percent": args.session_hold,
+            "clear": args.clear,
+        }),
+    )?;
+    if args.clear {
+        if response["cleared"] == true {
+            println!(
+                "Cleared the {} burn-by; the forecast pace applies again.",
+                args.provider
+            );
+        } else {
+            println!("No {} burn-by was set.", args.provider);
+        }
+        return Ok(());
+    }
+    let burn = &response["burn_by"];
+    println!(
+        "{}: spending the remaining {:.1} pts of the weekly meter (now {:.1}%) on a straight line to 100% by {}.",
+        burn["account_key"].as_str().unwrap_or("?"),
+        100.0 - burn["start_percent"].as_f64().unwrap_or(0.0),
+        burn["start_percent"].as_f64().unwrap_or(0.0),
+        burn["burn_by"].as_str().unwrap_or("?"),
+    );
+    println!(
+        "Targets fill their lanes while the meter is below the line; the 5-hour meter holds at {:.0}%. `sm pacer status` shows the line.",
+        burn["session_hold_percent"].as_f64().unwrap_or(80.0)
+    );
+    Ok(())
 }
 
 fn add(client: &ApiClient, args: PacerAddArgs) -> Result<()> {
@@ -131,6 +198,7 @@ fn add(client: &ApiClient, args: PacerAddArgs) -> Result<()> {
                 "env": env,
                 "seats": args.seats,
                 "serial": args.serial,
+                "lanes": args.lanes,
                 "timeout_seconds": parse_duration_seconds(&args.timeout)?,
                 "rotations": rotations,
             },
@@ -138,7 +206,9 @@ fn add(client: &ApiClient, args: PacerAddArgs) -> Result<()> {
     )?;
     println!("Pacer target {} registered.", args.name);
     print_target(&response["target"]);
-    println!("The pacer ticks hourly. `sm pacer plan` shows what it would launch now.");
+    println!(
+        "The pacer ticks hourly and refills a lane when its launch ends. `sm pacer plan` shows what it would launch now."
+    );
     Ok(())
 }
 
@@ -184,7 +254,7 @@ fn status(client: &ApiClient, json: bool) -> Result<()> {
     match status["last_tick"].as_object() {
         Some(_) => {
             println!(
-                "Last tick {} · ticks hourly",
+                "Last tick {} · ticks hourly and on each finished launch",
                 clock(
                     status["last_tick"]["generated_at"]
                         .as_str()
@@ -198,6 +268,16 @@ fn status(client: &ApiClient, json: bool) -> Result<()> {
     println!("\nTargets");
     for target in &targets {
         print_target(target);
+    }
+    for burn in status["burn_bys"].as_array().into_iter().flatten() {
+        println!(
+            "\nBurn-by: {} {} → 100% by {} (line starts at {:.1}%, 5-hour hold {:.0}%)",
+            burn["provider"].as_str().unwrap_or("?"),
+            burn["account_key"].as_str().unwrap_or("?"),
+            burn["burn_by"].as_str().unwrap_or("?"),
+            burn["start_percent"].as_f64().unwrap_or(0.0),
+            burn["session_hold_percent"].as_f64().unwrap_or(80.0),
+        );
     }
     let launches = status["recent_launches"]
         .as_array()
@@ -242,6 +322,22 @@ fn plan_lines(account: &Value) -> Vec<String> {
     )];
     for reason in account["reasons"].as_array().into_iter().flatten() {
         lines.push(format!("  why: {}", reason.as_str().unwrap_or("?")));
+    }
+    if let Some(burn) = account["burn_by"].as_object() {
+        let number = |key: &str| burn.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        lines.push(format!(
+            "  burn-by {} ({:.1} h left): line {:.1}% → 100%, now calls for {:.1}%; meter {:.1}% · {}",
+            clock(burn.get("burn_by").and_then(Value::as_str).unwrap_or_default()),
+            number("hours_left"),
+            number("start_percent"),
+            number("schedule_percent"),
+            number("meter_percent"),
+            if burn.get("ahead") == Some(&Value::Bool(true)) {
+                "ahead, starting nothing"
+            } else {
+                "behind, filling lanes"
+            }
+        ));
     }
     for window in account["windows"].as_array().into_iter().flatten() {
         let number = |key: &str| window[key].as_f64().unwrap_or(0.0);
@@ -299,14 +395,17 @@ fn print_target(target: &Value) {
                 .join(" · ")
         })
         .unwrap_or_default();
+    let lanes = if target["serial"] == true {
+        " · serial".to_owned()
+    } else {
+        target["lanes"]
+            .as_u64()
+            .map(|lanes| format!(" · {lanes} lane(s)"))
+            .unwrap_or_default()
+    };
     println!(
-        "  {name} · {} seat(s){} · {rotations}",
+        "  {name} · {} seat(s){lanes} · {rotations}",
         target["seats"].as_u64().unwrap_or(1),
-        if target["serial"] == true {
-            " · serial"
-        } else {
-            ""
-        }
     );
     let argv = target["argv"]
         .as_array()

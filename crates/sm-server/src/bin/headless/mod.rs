@@ -1,0 +1,319 @@
+//! `sm run claude|codex` (sm#2799): run a headless `claude -p` or
+//! `codex exec` with no tmux seat, and report its usage to sm so the quota
+//! meters and the usage ledger see it.
+//!
+//! Each run streams JSON events from the tool; `sm run` reads them, prints
+//! what the caller asked for, sends Claude's rate-limit readings to sm as
+//! they arrive, and on exit sends the run's conversation id, which sm uses
+//! to book the transcript (Claude) or rollout (Codex) and, for Codex, to
+//! read the rate limits the rollout carries.
+
+use super::*;
+use std::io::{BufRead, BufReader};
+use std::process::{Command as Process, Stdio};
+
+/// Run a headless claude or codex and record its quota use with sm.
+///
+/// Output matches the plain tool: text by default, or what
+/// `--output-format` (claude) or `--json` (codex) asks for. The exit code is
+/// the tool's. Reporting to sm is best effort: a failure prints a warning to
+/// stderr and never fails the run.
+#[derive(Args)]
+pub(crate) struct RunArgs {
+    #[command(subcommand)]
+    tool: RunTool,
+}
+
+#[derive(Subcommand)]
+enum RunTool {
+    /// `claude -p ARGS...`; -p is added when missing
+    Claude(RunToolArgs),
+    /// `codex exec ARGS...`; a leading `exec` is optional
+    Codex(RunToolArgs),
+}
+
+#[derive(Args)]
+struct RunToolArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Text,
+    Json,
+    Stream,
+}
+
+pub(crate) fn run_headless(client: &ApiClient, args: RunArgs) -> Result<()> {
+    let code = match args.tool {
+        RunTool::Claude(args) => run_claude(client, args.args)?,
+        RunTool::Codex(args) => run_codex(client, args.args)?,
+    };
+    std::process::exit(code);
+}
+
+/// The claude argv `sm run` executes, and the output the caller asked for.
+fn claude_argv(args: Vec<String>) -> Result<(Vec<String>, Output)> {
+    let mut output = Output::Text;
+    let mut argv = Vec::with_capacity(args.len() + 4);
+    let mut print = false;
+    let mut verbose = false;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let format = if arg == "--output-format" {
+            Some(
+                iter.next()
+                    .context("--output-format needs a value: text, json or stream-json")?,
+            )
+        } else {
+            arg.strip_prefix("--output-format=").map(str::to_owned)
+        };
+        if let Some(format) = format {
+            output = match format.as_str() {
+                "text" => Output::Text,
+                "json" => Output::Json,
+                "stream-json" => Output::Stream,
+                other => bail!("unknown --output-format {other:?}; use text, json or stream-json"),
+            };
+            continue;
+        }
+        print |= arg == "-p" || arg == "--print";
+        verbose |= arg == "--verbose";
+        argv.push(arg);
+    }
+    if !print {
+        argv.insert(0, "-p".to_owned());
+    }
+    argv.extend(["--output-format".to_owned(), "stream-json".to_owned()]);
+    if !verbose {
+        argv.push("--verbose".to_owned());
+    }
+    Ok((argv, output))
+}
+
+/// The codex argv `sm run` executes, and the output the caller asked for.
+fn codex_argv(mut args: Vec<String>) -> (Vec<String>, Output) {
+    if args.first().is_some_and(|arg| arg == "exec") {
+        args.remove(0);
+    }
+    let json = args
+        .iter()
+        .any(|arg| arg == "--json" || arg == "--experimental-json");
+    let mut argv = vec!["exec".to_owned()];
+    if !json {
+        argv.push("--json".to_owned());
+    }
+    argv.extend(args);
+    (argv, if json { Output::Stream } else { Output::Text })
+}
+
+fn tool_binary(tool: &str) -> String {
+    env::var(format!("SM_RUN_{}_BIN", tool.to_ascii_uppercase()))
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| tool.to_owned())
+}
+
+/// Spawns the tool with stdout piped and calls `on_line` per stdout line;
+/// returns the tool's exit code.
+fn stream_tool(
+    tool: &str,
+    argv: &[String],
+    mut on_line: impl FnMut(&str) -> Result<()>,
+) -> Result<i32> {
+    let binary = tool_binary(tool);
+    let mut child = Process::new(&binary)
+        .args(argv)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("failed to start {binary}"))?;
+    let stdout = child.stdout.take().context("no stdout from the tool")?;
+    for line in BufReader::new(stdout).lines() {
+        on_line(&line?)?;
+    }
+    let status = child.wait()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Bounds each usage report: a stalled sm server must not stall the run
+/// whose stdout `sm run` drains, or hold back its exit code.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn report(client: &ApiClient, body: Value) {
+    let client = client.with_timeout(REPORT_TIMEOUT);
+    if let Err(error) = client.post_json("/usage/headless-runs", body) {
+        eprintln!("sm run: could not record usage with sm: {error:#}");
+    }
+}
+
+fn working_dir() -> String {
+    env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn run_claude(client: &ApiClient, args: Vec<String>) -> Result<i32> {
+    let (argv, output) = claude_argv(args)?;
+    let mut session_id = None;
+    let mut result_line = None;
+    let mut stdout = io::stdout().lock();
+    let code = stream_tool("claude", &argv, |line| {
+        let event = serde_json::from_str::<Value>(line).ok();
+        if output == Output::Stream || event.is_none() {
+            writeln!(stdout, "{line}")?;
+            stdout.flush()?;
+        }
+        let Some(event) = event else {
+            return Ok(());
+        };
+        if let Some(id) = event["session_id"].as_str() {
+            session_id = Some(id.to_owned());
+        }
+        match event["type"].as_str() {
+            Some("rate_limit_event") if event["rate_limit_info"].is_object() => report(
+                client,
+                json!({"provider": "claude", "rate_limit_info": event["rate_limit_info"]}),
+            ),
+            Some("result") => result_line = Some((line.to_owned(), event)),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if let Some((line, event)) = &result_line {
+        match output {
+            Output::Text => {
+                if let Some(text) = event["result"].as_str() {
+                    writeln!(stdout, "{text}")?;
+                }
+            }
+            Output::Json => writeln!(stdout, "{line}")?,
+            Output::Stream => {}
+        }
+        stdout.flush()?;
+    }
+    if let Some(id) = session_id {
+        report(
+            client,
+            json!({"provider": "claude", "provider_session_id": id, "cwd": working_dir()}),
+        );
+    }
+    Ok(code)
+}
+
+fn run_codex(client: &ApiClient, args: Vec<String>) -> Result<i32> {
+    let (argv, output) = codex_argv(args);
+    let mut thread_id = None;
+    let mut last_message = None;
+    let mut stdout = io::stdout().lock();
+    let code = stream_tool("codex", &argv, |line| {
+        let event = serde_json::from_str::<Value>(line).ok();
+        if output == Output::Stream || event.is_none() {
+            writeln!(stdout, "{line}")?;
+            stdout.flush()?;
+        }
+        let Some(event) = event else {
+            return Ok(());
+        };
+        match event["type"].as_str() {
+            Some("thread.started") => {
+                thread_id = event["thread_id"].as_str().map(str::to_owned);
+            }
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                last_message = event["item"]["text"].as_str().map(str::to_owned);
+            }
+            Some("error") | Some("turn.failed") if output == Output::Text => {
+                let message = event["message"]
+                    .as_str()
+                    .or_else(|| event["error"]["message"].as_str())
+                    .unwrap_or("codex reported an error");
+                eprintln!("{message}");
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if output == Output::Text {
+        if let Some(message) = &last_message {
+            writeln!(stdout, "{message}")?;
+            stdout.flush()?;
+        }
+    }
+    if let Some(id) = thread_id {
+        report(
+            client,
+            json!({"provider": "codex", "provider_session_id": id, "cwd": working_dir()}),
+        );
+    }
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn claude_argv_forces_print_and_stream_json_and_keeps_the_asked_output() {
+        let (argv, output) = claude_argv(strings(&["--model", "haiku", "say ok"])).unwrap();
+        assert_eq!(
+            argv,
+            strings(&[
+                "-p",
+                "--model",
+                "haiku",
+                "say ok",
+                "--output-format",
+                "stream-json",
+                "--verbose"
+            ])
+        );
+        assert_eq!(output, Output::Text);
+
+        let (argv, output) = claude_argv(strings(&[
+            "-p",
+            "--output-format",
+            "json",
+            "--verbose",
+            "x",
+        ]))
+        .unwrap();
+        assert_eq!(
+            argv,
+            strings(&["-p", "--verbose", "x", "--output-format", "stream-json"])
+        );
+        assert_eq!(output, Output::Json);
+
+        let (_, output) = claude_argv(strings(&["--output-format=stream-json", "x"])).unwrap();
+        assert_eq!(output, Output::Stream);
+        assert!(claude_argv(strings(&["--output-format", "yaml"])).is_err());
+    }
+
+    #[test]
+    fn codex_argv_adds_exec_and_json_once() {
+        let (argv, output) = codex_argv(strings(&["exec", "-m", "gpt", "do it"]));
+        assert_eq!(argv, strings(&["exec", "--json", "-m", "gpt", "do it"]));
+        assert_eq!(output, Output::Text);
+        let (argv, output) = codex_argv(strings(&["--json", "do it"]));
+        assert_eq!(argv, strings(&["exec", "--json", "do it"]));
+        assert_eq!(output, Output::Stream);
+    }
+
+    #[test]
+    fn sm_run_parses_tool_flags_as_tool_arguments() {
+        let cli = Cli::try_parse_from(["sm", "run", "claude", "--model", "haiku", "-p", "say ok"])
+            .unwrap();
+        let Command::Run(RunArgs {
+            tool: RunTool::Claude(args),
+        }) = cli.command
+        else {
+            panic!("expected sm run claude");
+        };
+        assert_eq!(args.args, strings(&["--model", "haiku", "-p", "say ok"]));
+    }
+}

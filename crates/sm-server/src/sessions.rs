@@ -52,6 +52,8 @@ pub mod handoff_notes;
 mod handoff_store;
 #[path = "handoff/transfer.rs"]
 mod handoff_transfer;
+#[path = "headless_runs.rs"]
+pub mod headless_runs;
 #[path = "owner_settings/store.rs"]
 mod owner_settings_store;
 #[path = "session_cold.rs"]

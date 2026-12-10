@@ -698,6 +698,8 @@ pub const ACTIONS: &[(&str, &str, &str, Option<&str>)] = &[
     ("DELETE", "/pacer/targets/{name}", "pacer.remove", Some("pacer_target")),
     ("POST", "/pacer/targets/{name}/paused", "pacer.pause", Some("pacer_target")),
     ("POST", "/pacer/tick", "pacer.tick", None),
+    ("POST", "/pacer/burn-by", "pacer.burn_by", None),
+    ("POST", "/usage/headless-runs", "usage.headless_run", None),
     ("GET", "/sessions", "session.list", None),
     ("POST", "/sessions", "session.create", None),
     ("GET", "/reparent-requests", "reparent.list", None),
