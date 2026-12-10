@@ -29,7 +29,7 @@ pub(crate) struct RunArgs {
 enum RunTool {
     /// `claude -p ARGS...`; -p is added when missing
     Claude(RunToolArgs),
-    /// `codex exec ARGS...`; a leading `exec` is optional
+    /// `codex exec ARGS...` (codex-fork when on PATH); a leading `exec` is optional
     Codex(RunToolArgs),
 }
 
@@ -116,11 +116,25 @@ fn codex_argv(mut args: Vec<String>) -> (Vec<String>, Output) {
 /// `unassigned` seat on the active account.
 const SEAT_ENV: [&str; 2] = ["CLAUDE_SESSION_MANAGER_ID", "SM_SESSION_CREDENTIAL"];
 
+/// `SM_RUN_<TOOL>_BIN` when set; for codex, `codex-fork` when it is on
+/// PATH (sm prefers it for Codex seats, and stock codex refuses some models);
+/// else the tool's own name.
 fn tool_binary(tool: &str) -> String {
-    env::var(format!("SM_RUN_{}_BIN", tool.to_ascii_uppercase()))
+    if let Some(binary) = env::var(format!("SM_RUN_{}_BIN", tool.to_ascii_uppercase()))
         .ok()
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| tool.to_owned())
+    {
+        return binary;
+    }
+    let path = env::var_os("PATH").unwrap_or_default();
+    if tool == "codex" && on_path("codex-fork", &path) {
+        return "codex-fork".to_owned();
+    }
+    tool.to_owned()
+}
+
+fn on_path(binary: &str, path: &std::ffi::OsStr) -> bool {
+    env::split_paths(path).any(|dir| dir.join(binary).is_file())
 }
 
 fn tool_process(binary: &str, argv: &[String]) -> Process {
@@ -320,6 +334,17 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(removed, SEAT_ENV);
+    }
+
+    #[test]
+    fn on_path_finds_a_binary_in_any_path_entry() {
+        let dir = env::temp_dir().join(format!("sm-run-path-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("codex-fork"), "").unwrap();
+        let path = env::join_paths([PathBuf::from("/nonexistent"), dir.clone()]).unwrap();
+        assert!(on_path("codex-fork", &path));
+        assert!(!on_path("codex-missing", &path));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
