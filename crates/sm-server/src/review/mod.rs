@@ -80,7 +80,7 @@ enum Tier {
 }
 
 /// The CLAUDE.md tier of a model. Codex models name their tier last
-/// (`gpt-6.2-astra`), so a new version keeps its tier without a code change.
+/// (`gpt-6.3-astra`), so a new version keeps its tier without a code change.
 fn tier(model: &str) -> Tier {
     match model {
         "fable" => Tier::Top,
@@ -731,7 +731,7 @@ mod tests {
             ("codex", "gpt-6-luna", "sonnet"),
             ("codex", "new-model", "opus"),
             // A newer version keeps its tier from the name (#2674).
-            ("codex", "gpt-6.2-astra", "fable"),
+            ("codex", "gpt-6.3-astra", "fable"),
             ("codex", "gpt-6.2-sol", "opus"),
             ("codex", "gpt-6.3-luna", "sonnet"),
             ("claude", "fable", "gpt-6-astra"),
@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn shape_check_takes_any_codex_model_name_and_only_known_claude_models() {
         let codex = |model: &str| json!({"kind":"codex","model":model,"effort":"high"});
-        assert_eq!(validate_reviewer(&codex("gpt-6.2-astra")), Ok(()));
+        assert_eq!(validate_reviewer(&codex("gpt-6.3-astra")), Ok(()));
         for bad in ["", "gpt 6", "gpt-6;rm"] {
             assert!(validate_reviewer(&codex(bad)).is_err(), "{bad}");
         }
@@ -761,8 +761,8 @@ mod tests {
             Err("reviews.reviewer.model is not supported for this provider".into())
         );
         let paired =
-            json!({"kind":"paired","provider":"codex","model":"gpt-6.2-astra","effort":"high"});
-        assert_eq!(codex_model(&paired), Some("gpt-6.2-astra"));
+            json!({"kind":"paired","provider":"codex","model":"gpt-6.3-astra","effort":"high"});
+        assert_eq!(codex_model(&paired), Some("gpt-6.3-astra"));
         assert_eq!(codex_model(&codex("gpt-6-sol")), Some("gpt-6-sol"));
         let claude_paired =
             json!({"kind":"paired","provider":"claude","model":"fable","effort":"high"});

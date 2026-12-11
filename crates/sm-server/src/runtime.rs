@@ -596,9 +596,16 @@ impl TmuxRuntime {
         .into())
     }
 
-    /// Uses the same provider catalog as spawn validation; hidden models stay hidden.
+    /// Offer current model choices while keeping prior saved launches valid on supported providers.
     pub fn session_models(&self, provider: &str, working_dir: &Path) -> Result<Vec<String>> {
-        self.session_models_with_timeout(provider, working_dir, CODEX_MODEL_DISCOVERY_TIMEOUT)
+        let mut models =
+            self.session_models_with_timeout(provider, working_dir, CODEX_MODEL_DISCOVERY_TIMEOUT)?;
+        if matches!(provider, "codex" | "codex-fork")
+            && models.iter().any(|model| model == "gpt-6.3-astra")
+        {
+            models.retain(|model| model != "gpt-6.2-astra");
+        }
+        Ok(models)
     }
 
     fn session_models_with_timeout(
@@ -5288,6 +5295,28 @@ mod tests {
             error.to_string(),
             "Unsupported Codex model: luna. Supported models: gpt-5.6-luna, gpt-5.6-sol"
         );
+    }
+
+    #[test]
+    fn codex_catalog_replaces_astra_only_when_its_successor_is_selectable() {
+        for (visibility, expected) in [("list", "gpt-6.3-astra"), ("hide", "gpt-6.2-astra")] {
+            let models = serde_json::json!({"models": [
+                {"slug": "gpt-6.2-astra", "visibility": "list"},
+                {"slug": "gpt-6.2-sol", "visibility": "list"},
+                {"slug": "gpt-6.3-astra", "visibility": visibility}
+            ]});
+            let (command, working_dir) =
+                fake_codex_model_command(&format!("printf '%s' '{models}'"));
+            let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+            runtime.codex_fork_command = command.display().to_string();
+            let choices = runtime.session_models("codex-fork", &working_dir).unwrap();
+            runtime
+                .validate_codex_fork_model("gpt-6.2-astra", &working_dir)
+                .expect("saved launches still work if the provider lists their model");
+            assert_eq!(choices.len(), 2);
+            assert!(choices.iter().any(|model| model == expected));
+            assert!(choices.iter().any(|model| model == "gpt-6.2-sol"));
+        }
     }
 
     #[test]

@@ -24168,7 +24168,7 @@ mod tests {
                 .join("codex");
             fs::write(
                 &command,
-                "#!/bin/sh\nprintf '%s' '{\"models\":[{\"slug\":\"gpt-6.2-astra\",\"visibility\":\"list\"},{\"slug\":\"gpt-hidden\",\"visibility\":\"hide\"}]}'\n",
+                "#!/bin/sh\nprintf '%s' '{\"models\":[{\"slug\":\"gpt-6.3-astra\",\"visibility\":\"list\"},{\"slug\":\"gpt-hidden\",\"visibility\":\"hide\"}]}'\n",
             )
             .unwrap();
             fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
@@ -24194,9 +24194,9 @@ mod tests {
             assert!(body["detail"]
                 .as_str()
                 .unwrap()
-                .contains("Supported models: gpt-6.2-astra"));
+                .contains("Supported models: gpt-6.3-astra"));
         }
-        let reviewer = json!({"kind": "codex", "model": "gpt-6.2-astra", "effort": "high"});
+        let reviewer = json!({"kind": "codex", "model": "gpt-6.3-astra", "effort": "high"});
         let (status, body) =
             response_json(app.clone().oneshot(put(&reviewer)).await.unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");

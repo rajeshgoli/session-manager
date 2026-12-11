@@ -37,7 +37,7 @@ fun defaultRun(provider: String): Reviewer = when (provider) {
 
 private fun run(provider: String, model: String, effort: String) = Reviewer(provider, model = model, effort = effort)
 
-/** A model's tier; Codex models name it last (`gpt-6.2-astra`). Mirrors the server's `review::tier`. */
+/** A model's tier; Codex models name it last (`gpt-6.3-astra`). Mirrors the server's `review::tier`. */
 fun reviewTier(model: String?): String = when {
     model == "fable" || model?.endsWith("-astra") == true -> "top"
     model == "sonnet" || model == "haiku" || model?.endsWith("-luna") == true -> "low"
