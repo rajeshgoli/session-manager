@@ -98,6 +98,14 @@ if [ -z "$INPUT" ]; then
   exit 0
 fi
 
+# A `claude -p` or Agent SDK run (CLAUDE_CODE_ENTRYPOINT=sdk-*) started from a
+# seat's shell inherits CLAUDE_SESSION_MANAGER_ID, but it is a separate
+# conversation, not the seat's. Reporting it would repoint the seat's transcript
+# and turn state (sm#2804). sm launches every Claude seat interactively (`cli`).
+case "${CLAUDE_CODE_ENTRYPOINT:-}" in
+  sdk-*) exit 0 ;;
+esac
+
 # Stamped here, before the transcript retry sleeps below. Those sleeps are
 # precisely what lets a Stop land after the next turn's UserPromptSubmit, so the
 # stamp has to predate them to describe when the event actually happened.
