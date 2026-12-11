@@ -51,6 +51,9 @@ pub const FINAL_RAMP_HOURS: f64 = 24.0;
 /// A weekly meter this many points under a burn-by's start means the
 /// account reset early, which spends the burn-by.
 pub const BURN_BY_RESET_DROP_POINTS: f64 = 5.0;
+/// A weekly window's due time that moves by no more than this is the same
+/// window: Codex reports it with a second of jitter between events.
+pub const BURN_BY_RESET_JITTER_SECONDS: i64 = 5 * 60;
 /// Default run limit of one launch.
 pub const DEFAULT_TIMEOUT_SECONDS: i64 = 6 * 3600;
 
@@ -220,7 +223,7 @@ pub fn burn_by_expiry(burn: &BurnBy, report: &UsageReport, now: OffsetDateTime) 
     let weekly = account.windows.iter().find(|window| {
         window.current && window.window_kind == kind && window.window_scope.is_none()
     })?;
-    if weekly.resets_at != burn.resets_at {
+    if !same_reset(&weekly.resets_at, &burn.resets_at) {
         return Some(format!(
             "{kind} reset (was due {}, now due {})",
             burn.resets_at, weekly.resets_at
@@ -234,6 +237,18 @@ pub fn burn_by_expiry(burn: &BurnBy, report: &UsageReport, now: OffsetDateTime) 
         ));
     }
     None
+}
+
+/// Whether two reported due times name the same weekly window. Unparseable
+/// values compare as text.
+fn same_reset(a: &str, b: &str) -> bool {
+    match (
+        OffsetDateTime::parse(a, &Rfc3339),
+        OffsetDateTime::parse(b, &Rfc3339),
+    ) {
+        (Ok(a), Ok(b)) => (a - b).whole_seconds().abs() <= BURN_BY_RESET_JITTER_SECONDS,
+        _ => a == b,
+    }
 }
 
 fn burn_by_status(burn: &BurnBy, weekly: &UsageWindowReport, now: OffsetDateTime) -> BurnByStatus {

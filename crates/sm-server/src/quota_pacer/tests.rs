@@ -579,6 +579,20 @@ fn burn_by_expires_at_its_deadline_or_a_reset() {
             .unwrap()
             .contains("reset")
     );
+    // Codex reports the same window's due time a second apart (#2805).
+    let mut jittered = window("weekly_all", None, 40.0, None);
+    jittered.resets_at = "2026-12-06T00:00:01.000000000Z".to_owned();
+    assert_eq!(
+        burn_by_expiry(&burn_by(), &report(vec![jittered], &[]), at(NOW)),
+        None
+    );
+    let mut moved = window("weekly_all", None, 40.0, None);
+    moved.resets_at = "2026-12-06T00:05:01Z".to_owned();
+    assert!(
+        burn_by_expiry(&burn_by(), &report(vec![moved], &[]), at(NOW))
+            .unwrap()
+            .contains("reset")
+    );
     let fell = report(vec![window("weekly_all", None, 3.0, None)], &[]);
     assert!(burn_by_expiry(&burn_by(), &fell, at(NOW))
         .unwrap()
