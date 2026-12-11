@@ -285,14 +285,32 @@ fn run_claude(client: &ApiClient, args: Vec<String>) -> Result<i32> {
     Ok(code)
 }
 
-/// How often a running agy run tells sm it is still running, at most.
+/// How often a running agy run tells sm it is still running: on a timer, so
+/// a long silent tool call still keeps the `agy usage` poll alive.
 const AGY_HEARTBEAT: Duration = Duration::from_secs(300);
+
+/// Reports agy activity now and every [`AGY_HEARTBEAT`] until the returned
+/// sender is dropped.
+fn agy_heartbeat(client: &ApiClient) -> std::sync::mpsc::Sender<()> {
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let client = client.clone();
+    std::thread::spawn(move || loop {
+        report(&client, json!({"provider": "agy"}));
+        if !matches!(
+            stopped.recv_timeout(AGY_HEARTBEAT),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            break;
+        }
+    });
+    stop
+}
 
 fn run_agy(client: &ApiClient, args: Vec<String>) -> Result<i32> {
     let (argv, output) = agy_argv(args)?;
     let mut conversation_id = None;
     let mut result = None;
-    let mut last_heartbeat: Option<std::time::Instant> = None;
+    let heartbeat = agy_heartbeat(client);
     let mut stdout = io::stdout().lock();
     let code = stream_tool("agy", &argv, |line| {
         let event = serde_json::from_str::<Value>(line).ok();
@@ -306,15 +324,12 @@ fn run_agy(client: &ApiClient, args: Vec<String>) -> Result<i32> {
         if conversation_id.is_none() {
             conversation_id = event["conversation_id"].as_str().map(str::to_owned);
         }
-        if last_heartbeat.is_none_or(|at| at.elapsed() >= AGY_HEARTBEAT) {
-            last_heartbeat = Some(std::time::Instant::now());
-            report(client, json!({"provider": "agy"}));
-        }
         if event["event"] == "result" {
             result = Some(event["result"].clone());
         }
         Ok(())
     })?;
+    drop(heartbeat);
     if let Some(result) = &result {
         match output {
             Output::Text => {
