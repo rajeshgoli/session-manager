@@ -841,6 +841,13 @@ fn targets_validate_and_substitute_the_model() {
             ..rounds.clone()
         },
         Target {
+            rotations: BTreeMap::from([(
+                "agy".to_owned(),
+                vec!["gemini-4-carbon-high".to_owned()],
+            )]),
+            ..rounds.clone()
+        },
+        Target {
             lanes: Some(0),
             ..rounds.clone()
         },
@@ -852,4 +859,155 @@ fn targets_validate_and_substitute_the_model() {
     ] {
         assert!(broken.validate().is_err(), "{broken:?}");
     }
+}
+
+const AGY: &str = "agy:a";
+
+/// One active agy account whose windows are `windows`.
+fn agy_report(windows: Vec<UsageWindowReport>) -> UsageReport {
+    let mut report = report(windows, &[]);
+    let account = &mut report.accounts[0];
+    account.account_key = AGY.to_owned();
+    account.provider = "agy".to_owned();
+    report
+}
+
+/// agy's 3P weekly bucket, priced like [`weekly`]: 0.0714 pts/h of pace.
+fn agy_3p_weekly(seat_rates: &[(&str, f64)]) -> UsageWindowReport {
+    UsageWindowReport {
+        window_kind: "agy_3p_weekly".to_owned(),
+        window_scope: Some("3P".to_owned()),
+        ..weekly(seat_rates)
+    }
+}
+
+/// A Gemini weekly window with plenty free; the agy pacer must ignore it.
+fn agy_gemini_weekly() -> UsageWindowReport {
+    UsageWindowReport {
+        window_kind: "agy_gemini_weekly".to_owned(),
+        ..weekly(&[("gemini-4-carbon-high", 0.01)])
+    }
+}
+
+fn agy_target(name: &str, rotation: &[&str]) -> Target {
+    Target {
+        rotations: BTreeMap::from([(
+            "agy".to_owned(),
+            rotation.iter().map(|m| (*m).to_owned()).collect(),
+        )]),
+        ..target(name, &[], 1)
+    }
+}
+
+#[test]
+fn an_agy_rotation_paces_against_the_3p_bucket_and_scales_by_claude_ratios() {
+    let target = agy_target("agy-rounds", &["claude-opus-5-5-high", "claude-fable-5-2"]);
+    target.validate().unwrap();
+    let plan = plan(
+        &agy_report(vec![
+            agy_gemini_weekly(),
+            agy_3p_weekly(&[("claude-opus-5-5-high", 0.24)]),
+        ]),
+        &[target],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    assert_eq!(account.account_key, AGY);
+    assert_eq!(account.status, "spending");
+    assert_eq!(account.windows.len(), 1);
+    let budget = &account.windows[0];
+    assert_eq!(budget.window_kind, "agy_3p_weekly");
+    // Fable has no agy seat; Claude's fitted ratio prices it from Opus.
+    let fable = budget.seat_points_per_hour["claude-fable-5-2"];
+    assert!((fable - 0.01 * 0.648 / 0.167).abs() < 1e-9);
+    assert_eq!(
+        budget.priced_from["claude-fable-5-2"],
+        "claude-opus-5-5-high"
+    );
+    // 0.0714 pts/h: Opus (0.01), Fable (0.0388) and Opus fit; the next
+    // Fable does not.
+    let models = account
+        .launches
+        .iter()
+        .map(|launch| (launch.provider.as_str(), launch.model.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        models,
+        [
+            ("agy", "claude-opus-5-5-high"),
+            ("agy", "claude-fable-5-2"),
+            ("agy", "claude-opus-5-5-high")
+        ]
+    );
+}
+
+#[test]
+fn the_3p_five_hour_meter_holds_an_agy_rotation() {
+    let session = window("agy_3p_5h", Some("3P"), 85.0, None);
+    let plan = plan(
+        &agy_report(vec![
+            agy_3p_weekly(&[("claude-opus-5-5-high", 0.24)]),
+            session,
+        ]),
+        &[agy_target("agy-rounds", &["claude-opus-5-5-high"])],
+        &[],
+        at(NOW),
+    );
+    let account = &plan.accounts[0];
+    assert_eq!(account.status, "holding");
+    assert!(account.launches.is_empty());
+    assert!(account.reasons[0].contains("agy_3p_5h at 85%"));
+}
+
+#[test]
+fn an_unpriced_agy_rotation_runs_one_launch_at_a_time() {
+    // Only Gemini seats this week: nothing prices a Claude model on agy.
+    let report = agy_report(vec![agy_3p_weekly(&[])]);
+    let rotation = [agy_target("agy-rounds", &["claude-opus-5-5-high"])];
+    let probe = plan(&report, &rotation, &[], at(NOW));
+    let account = &probe.accounts[0];
+    assert_eq!(account.status, "spending");
+    assert_eq!(account.launches.len(), 1);
+    assert_eq!(account.launches[0].points_per_hour, 0.0);
+    assert!(account
+        .notes
+        .iter()
+        .any(|n| n.contains("one unpriced launch")));
+
+    let running = InFlight {
+        account_key: AGY.to_owned(),
+        model: "claude-opus-5-5-high".to_owned(),
+        ..flight("agy-rounds")
+    };
+    let waiting = plan_with_burn_bys(&report, &rotation, &[running], &[], at(NOW));
+    assert!(waiting.accounts[0].launches.is_empty());
+
+    // Nothing projected free: no probe either.
+    let mut full = agy_3p_weekly(&[]);
+    full.projection
+        .as_mut()
+        .unwrap()
+        .projected_account_percent_at_reset = 100.0;
+    let plan = plan(&agy_report(vec![full]), &rotation, &[], at(NOW));
+    assert!(plan.accounts[0].launches.is_empty());
+}
+
+#[test]
+fn an_agy_burn_by_follows_the_3p_meter() {
+    let burn = BurnBy {
+        provider: "agy".to_owned(),
+        account_key: AGY.to_owned(),
+        ..burn_by()
+    };
+    let report = agy_report(vec![agy_3p_weekly(&[])]);
+    assert_eq!(burn_by_expiry(&burn, &report, at(NOW)), None);
+    let lanes = Target {
+        lanes: Some(3),
+        ..agy_target("agy-rounds", &["claude-opus-5-5-high"])
+    };
+    let plan = plan_with_burn_bys(&report, &[lanes], &[], &[burn], at(NOW));
+    let account = &plan.accounts[0];
+    assert_eq!(account.launches.len(), 3);
+    assert!(!account.burn_by.as_ref().unwrap().ahead);
 }

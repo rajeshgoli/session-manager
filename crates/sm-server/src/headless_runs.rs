@@ -1,9 +1,12 @@
-//! Usage from headless `claude -p` and `codex exec` runs that `sm run`
-//! wraps (sm#2799). They never render a status line or own an sm seat, so
-//! `sm run` reports to the server: Claude's rate-limit readings as they
-//! stream, and each finished run's conversation id. The server binds the
-//! run's transcript or rollout to the `unassigned` seat for the usage
-//! ledger, and reads a Codex rollout's rate limits at once.
+//! Usage from headless `claude -p`, `codex exec` and `agy -p` runs that
+//! `sm run` wraps (sm#2799, sm#2806). They never render a status line or own
+//! an sm seat, so `sm run` reports to the server: Claude's rate-limit
+//! readings as they stream, and each finished run's conversation id. The
+//! server binds the run's transcript or rollout to the `unassigned` seat for
+//! the usage ledger, and reads a Codex rollout's rate limits at once. agy
+//! publishes its meters only through `agy usage`, which sm polls while agy is
+//! active; a headless agy run counts as activity and refreshes the meters
+//! when it ends.
 
 use super::*;
 use crate::usage_ledger::claude_transcripts_by_session;
@@ -43,13 +46,7 @@ impl SessionStore {
         provider_session_id: &str,
         working_dir: &str,
     ) -> Result<HeadlessRunOutcome> {
-        if provider_session_id.is_empty()
-            || !provider_session_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            anyhow::bail!("provider session id must be letters, digits, '-' or '_'");
-        }
+        validate_provider_session_id(provider_session_id)?;
         let path = match provider {
             "claude" => self.headless_claude_transcript(provider_session_id, working_dir),
             "codex" => codex_rollout_path(
@@ -79,6 +76,46 @@ impl SessionStore {
         Ok(outcome)
     }
 
+    /// Notes a headless agy run's report: for the next hour sm keeps polling
+    /// `agy usage` as it does for an active agy seat.
+    pub fn record_headless_agy_activity(&self, now: OffsetDateTime) {
+        *self
+            .last_headless_agy_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(now);
+    }
+
+    /// Books a finished headless agy run: binds its brain transcript under
+    /// `app_data_dir` to the `unassigned` seat so the ledger scan counts its
+    /// tokens.
+    pub fn record_headless_agy_run(
+        &self,
+        conversation_id: &str,
+        app_data_dir: &Path,
+    ) -> Result<HeadlessRunOutcome> {
+        validate_provider_session_id(conversation_id)?;
+        let path =
+            crate::runtime::agy_transcript_path_for_conversation(app_data_dir, conversation_id);
+        if !path.is_file() {
+            return Ok(HeadlessRunOutcome::default());
+        }
+        let path_text = path.display().to_string();
+        self.seat_session_store
+            .append("unassigned", "agy", conversation_id, Some(&path_text))?;
+        Ok(HeadlessRunOutcome {
+            windows_recorded: 0,
+            artifact_path: Some(path_text),
+        })
+    }
+
+    /// Polls `agy usage` now with `command` and records its meters.
+    pub fn refresh_agy_usage(&self, command: &str, now: OffsetDateTime) -> Result<usize> {
+        let Some(store) = self.usage_burn_store.as_ref() else {
+            return Ok(0);
+        };
+        store.poll_agy_usage(command, now)
+    }
+
     fn headless_claude_transcript(
         &self,
         provider_session_id: &str,
@@ -100,6 +137,17 @@ impl SessionStore {
                 })
             })
     }
+}
+
+fn validate_provider_session_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        anyhow::bail!("provider session id must be letters, digits, '-' or '_'");
+    }
+    Ok(())
 }
 
 /// The rollout `codex exec` wrote for `thread_id`: Codex files it as
@@ -155,6 +203,49 @@ fn record_rollout_rate_limits(store: &UsageBurnStore, path: &Path) -> Result<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_headless_agy_run_binds_its_transcript_and_keeps_the_usage_poll_alive() {
+        let root = std::env::temp_dir().join(format!(
+            "sm-headless-agy-{}-{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let state = root.join("sessions.json");
+        fs::write(&state, r#"{"sessions":[]}"#).unwrap();
+        let store = SessionStore::new(state);
+        let app_data = root.join("agy-app");
+        let conversation = "d9288624-2fc0-49fc-8e11-81f287e48cc5";
+        let transcript =
+            crate::runtime::agy_transcript_path_for_conversation(&app_data, conversation);
+
+        // Before agy writes the transcript there is nothing to bind.
+        let outcome = store
+            .record_headless_agy_run(conversation, &app_data)
+            .unwrap();
+        assert_eq!(outcome, HeadlessRunOutcome::default());
+        assert!(store
+            .record_headless_agy_run("../escape", &app_data)
+            .is_err());
+
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "{}\n").unwrap();
+        let outcome = store
+            .record_headless_agy_run(conversation, &app_data)
+            .unwrap();
+        assert_eq!(
+            outcome.artifact_path.as_deref(),
+            Some(transcript.display().to_string().as_str())
+        );
+
+        let now = OffsetDateTime::parse("2026-12-11T12:00:00Z", &Rfc3339).unwrap();
+        assert!(!store.has_recently_active_agy_seat(now, 3600));
+        store.record_headless_agy_activity(now);
+        assert!(store.has_recently_active_agy_seat(now + time::Duration::minutes(59), 3600));
+        assert!(!store.has_recently_active_agy_seat(now + time::Duration::minutes(61), 3600));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn codex_rollout_is_found_in_its_dated_folder_or_by_a_full_walk() {

@@ -445,9 +445,9 @@ pub(super) async fn post_burn_by(
 ) -> Result<Json<Value>, ApiError> {
     ensure_session_allowed_from_parts(&state.config, &headers, Some(peer_addr), "/pacer/burn-by")?;
     ensure_core_writes_enabled(&state)?;
-    if !matches!(payload.provider.as_str(), "claude" | "codex") {
+    if quota_pacer::weekly_kind(&payload.provider).is_none() {
         return Err(bad_request(anyhow::anyhow!(
-            "unknown provider {:?}; use claude or codex",
+            "unknown provider {:?}; use claude, codex or agy",
             payload.provider
         )));
     }
@@ -503,11 +503,8 @@ fn new_burn_by(
     if deadline <= now {
         anyhow::bail!("the deadline has passed");
     }
-    let weekly_kind = if provider == "claude" {
-        "weekly_all"
-    } else {
-        "codex_10080"
-    };
+    let weekly_kind = quota_pacer::weekly_kind(provider)
+        .with_context(|| format!("unknown provider {provider:?}"))?;
     let account = report
         .accounts
         .iter()
@@ -516,9 +513,7 @@ fn new_burn_by(
     let weekly = account
         .windows
         .iter()
-        .find(|window| {
-            window.current && window.window_kind == weekly_kind && window.window_scope.is_none()
-        })
+        .find(|window| window.current && quota_pacer::is_pacing_weekly(provider, window))
         .with_context(|| {
             format!(
                 "{} has no current {weekly_kind} meter yet",
