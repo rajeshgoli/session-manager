@@ -40,7 +40,7 @@ enum PacerCommand {
 /// resets.
 #[derive(Args)]
 struct PacerBurnByArgs {
-    /// claude or codex
+    /// claude, codex or agy (agy's 3P bucket, agy_3p_weekly)
     provider: String,
     /// Deadline as an RFC 3339 time, for example 2026-12-10T14:00:00-08:00
     #[arg(required_unless_present = "clear")]
@@ -80,6 +80,12 @@ struct PacerAddArgs {
     /// Codex model rotation, comma-separated
     #[arg(long, value_delimiter = ',')]
     codex: Vec<String>,
+    /// agy model rotation, comma-separated: third-party models such as
+    /// claude-opus-5-5-high, paced against agy's 3P bucket (agy_3p_weekly,
+    /// held by agy_3p_5h), not its Gemini one. COMMAND is typically
+    /// `sm run agy --model {model} ...`
+    #[arg(long, value_delimiter = ',')]
+    agy: Vec<String>,
     /// Seats one launch runs at once
     #[arg(long, default_value_t = 1)]
     seats: u32,
@@ -173,7 +179,11 @@ fn add(client: &ApiClient, args: PacerAddArgs) -> Result<()> {
         None => env::current_dir()?,
     };
     let mut rotations = BTreeMap::new();
-    for (provider, models) in [("claude", args.claude), ("codex", args.codex)] {
+    for (provider, models) in [
+        ("claude", args.claude),
+        ("codex", args.codex),
+        ("agy", args.agy),
+    ] {
         let models = models
             .into_iter()
             .map(|model| model.trim().to_owned())
@@ -184,7 +194,7 @@ fn add(client: &ApiClient, args: PacerAddArgs) -> Result<()> {
         }
     }
     if rotations.is_empty() {
-        bail!("give a model rotation with --claude and/or --codex");
+        bail!("give a model rotation with --claude, --codex and/or --agy");
     }
     let env = apply_queue_environment_overrides(captured_queue_environment(), args.env_pairs)?;
     let response = client.post_json(
@@ -502,5 +512,29 @@ mod tests {
         assert_eq!(args.seats, 2);
         assert_eq!(args.command, ["fr", "rounds", "--model", "{model}"]);
         assert!(Cli::try_parse_from(["sm", "pacer"]).is_ok());
+
+        let cli = Cli::try_parse_from([
+            "sm",
+            "pacer",
+            "add",
+            "agy-rounds",
+            "--agy",
+            "claude-opus-5-5-high,claude-sonnet-5-5-high",
+            "--",
+            "sm",
+            "run",
+            "agy",
+            "--model",
+            "{model}",
+        ])
+        .unwrap();
+        let Command::Pacer(PacerArgs {
+            command: Some(PacerCommand::Add(args)),
+        }) = cli.command
+        else {
+            panic!("expected pacer add");
+        };
+        assert_eq!(args.agy, ["claude-opus-5-5-high", "claude-sonnet-5-5-high"]);
+        assert!(args.claude.is_empty());
     }
 }

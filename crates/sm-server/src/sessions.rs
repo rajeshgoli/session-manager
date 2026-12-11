@@ -248,6 +248,9 @@ pub struct SessionStore {
     usage_ledger_store: Option<UsageLedgerStore>,
     usage_report_store: Option<UsageReportStore>,
     usage_project_keys: Arc<Mutex<BTreeMap<String, (String, String)>>>,
+    /// Last report from a headless `sm run agy` (sm#2806), which keeps the
+    /// `agy usage` poll running with no agy seat active.
+    last_headless_agy_at: Arc<Mutex<Option<OffsetDateTime>>>,
     /// Owner follows fired by `sm task-complete` (sm#1569).
     owner_push_db_path: Option<PathBuf>,
 }
@@ -390,6 +393,7 @@ impl SessionStore {
             usage_ledger_store: None,
             usage_report_store: None,
             usage_project_keys: Arc::new(Mutex::new(BTreeMap::new())),
+            last_headless_agy_at: Arc::new(Mutex::new(None)),
             shared,
             owner_push_db_path: None,
         }
@@ -625,6 +629,14 @@ impl SessionStore {
     }
 
     pub fn has_recently_active_agy_seat(&self, now: OffsetDateTime, window_secs: i64) -> bool {
+        if self
+            .last_headless_agy_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|at| (now - at).whole_seconds() <= window_secs)
+        {
+            return true;
+        }
         let Ok(records) = self.list_sessions(true) else {
             return false;
         };
@@ -2272,6 +2284,7 @@ impl SessionStore {
             usage_ledger_store: None,
             usage_report_store: None,
             usage_project_keys: Arc::new(Mutex::new(BTreeMap::new())),
+            last_headless_agy_at: Arc::new(Mutex::new(None)),
             shared,
             owner_push_db_path: None,
         }

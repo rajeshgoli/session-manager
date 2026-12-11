@@ -603,6 +603,19 @@ fn premium_context(
         })
 }
 
+/// Whether a window's meter counts a row of `model`. agy meters two
+/// buckets, each billing only its own models: `agy_3p_*` third-party models
+/// and `agy_gemini_*` Gemini ones. Every other window counts every row.
+fn window_charges_model(window_kind: &str, model: &str) -> bool {
+    if window_kind.starts_with("agy_3p_") {
+        crate::quota_pacer::agy_3p_model(model)
+    } else if window_kind.starts_with("agy_gemini_") {
+        !crate::quota_pacer::agy_3p_model(model)
+    } else {
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_window_report(
     window: &BurnWindow,
@@ -627,7 +640,10 @@ fn build_window_report(
     let mut weighted = Vec::new();
     let mut credit_by_seat = BTreeMap::<String, i64>::new();
     let mut tokens_by_seat = BTreeMap::<String, i64>::new();
-    for row in rows {
+    for row in rows
+        .iter()
+        .filter(|row| window_charges_model(&window.window_kind, &row.model))
+    {
         *tokens_by_seat.entry(row.seat_id.clone()).or_default() += row.tokens.total();
         if row.credit_metered {
             *credit_by_seat.entry(row.seat_id.clone()).or_default() += row.tokens.total();
@@ -1310,6 +1326,79 @@ mod tests {
         assert!(report.residual.is_none());
         assert!(report.possibly_inflated);
         assert_eq!(report.models[0].weight_source, "assumed-ratio");
+    }
+
+    #[test]
+    fn agy_buckets_charge_only_their_own_models() {
+        let row = |seat: &str, model: &str| WindowRow {
+            seat_id: seat.to_owned(),
+            model: model.to_owned(),
+            credit_metered: false,
+            first_bucket_ts: Some("2026-08-10T01:00:00Z".to_owned()),
+            tokens: TokenCounts {
+                input: 1_000,
+                ..TokenCounts::default()
+            },
+        };
+        let rows = vec![
+            row("seat-gemini", "gemini-4-carbon-high"),
+            row("seat-claude", "claude-opus-5-5-high"),
+        ];
+        let window = |kind: &str, scope: Option<&str>| BurnWindow {
+            id: 1,
+            account_key: "agy:a".to_owned(),
+            window_kind: kind.to_owned(),
+            window_scope: scope.map(str::to_owned),
+            window_start: "2026-08-10T00:00:00Z".to_owned(),
+            percent: 20.0,
+            resets_at: "2026-08-17T00:00:00Z".to_owned(),
+            observed_at: "2026-08-10T16:00:00Z".to_owned(),
+        };
+        let build = |window: &BurnWindow| {
+            build_window_report(
+                window,
+                "agy",
+                &rows,
+                None,
+                None,
+                &BTreeMap::new(),
+                false,
+                false,
+                DEFAULT_PREMIUM_CAP_RATIO,
+                OffsetDateTime::parse("2026-08-10T16:00:00Z", &Rfc3339).unwrap(),
+                &mut BTreeSet::new(),
+            )
+        };
+        for (kind, scope, seat, model) in [
+            (
+                "agy_3p_weekly",
+                Some("3P"),
+                "seat-claude",
+                "claude-opus-5-5-high",
+            ),
+            (
+                "agy_gemini_weekly",
+                None,
+                "seat-gemini",
+                "gemini-4-carbon-high",
+            ),
+        ] {
+            let report = build(&window(kind, scope));
+            let seats = report
+                .seats
+                .iter()
+                .map(|seat| (seat.seat_id.as_str(), seat.burn_percent))
+                .collect::<Vec<_>>();
+            assert_eq!(seats, [(seat, Some(20.0))], "{kind}");
+            let projected = report
+                .projection
+                .expect("weekly projection")
+                .additional_seats
+                .into_iter()
+                .map(|seat| seat.model)
+                .collect::<Vec<_>>();
+            assert_eq!(projected, [model], "{kind}");
+        }
     }
 
     #[test]

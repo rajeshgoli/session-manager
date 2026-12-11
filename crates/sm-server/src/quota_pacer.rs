@@ -79,7 +79,9 @@ pub struct Target {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lanes: Option<u32>,
     pub timeout_seconds: i64,
-    /// Model rotation per provider (`claude`, `codex`); repeats set the mix.
+    /// Model rotation per provider (`claude`, `codex`, `agy`); repeats set
+    /// the mix. An `agy` rotation runs third-party models through agy and is
+    /// paced against agy's 3P bucket (`agy_3p_weekly`), not its Gemini one.
     pub rotations: BTreeMap<String, Vec<String>>,
     /// Next rotation index per provider.
     #[serde(default)]
@@ -129,9 +131,20 @@ impl Target {
         if let Some(provider) = self
             .rotations
             .keys()
-            .find(|provider| !matches!(provider.as_str(), "claude" | "codex"))
+            .find(|provider| weekly_kind(provider).is_none())
         {
-            bail!("unknown provider {provider:?} in rotation; use claude or codex");
+            bail!("unknown provider {provider:?} in rotation; use claude, codex or agy");
+        }
+        if let Some(model) = self
+            .rotations
+            .get("agy")
+            .into_iter()
+            .flatten()
+            .find(|model| !agy_3p_model(model))
+        {
+            bail!(
+                "agy rotation model {model:?} does not bill agy's 3P bucket; give third-party models such as claude-opus-5-5-high (Gemini models bill agy_gemini_weekly, which the pacer does not pace)"
+            );
         }
         Ok(())
     }
@@ -220,9 +233,10 @@ pub fn burn_by_expiry(burn: &BurnBy, report: &UsageReport, now: OffsetDateTime) 
     }
     let kind = weekly_kind(&burn.provider).unwrap_or_default();
     // No current weekly meter: keep the deadline; the plan holds and says why.
-    let weekly = account.windows.iter().find(|window| {
-        window.current && window.window_kind == kind && window.window_scope.is_none()
-    })?;
+    let weekly = account
+        .windows
+        .iter()
+        .find(|window| window.current && is_pacing_weekly(&burn.provider, window))?;
     if !same_reset(&weekly.resets_at, &burn.resets_at) {
         return Some(format!(
             "{kind} reset (was due {}, now due {})",
@@ -325,10 +339,12 @@ pub struct Plan {
     pub cursors: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
-fn weekly_kind(provider: &str) -> Option<&'static str> {
+/// The weekly meter the pacer paces a provider's rotations against.
+pub fn weekly_kind(provider: &str) -> Option<&'static str> {
     match provider {
         "claude" => Some("weekly_all"),
         "codex" => Some("codex_10080"),
+        "agy" => Some("agy_3p_weekly"),
         _ => None,
     }
 }
@@ -337,8 +353,24 @@ fn session_kind(provider: &str) -> Option<&'static str> {
     match provider {
         "claude" => Some("session_5h"),
         "codex" => Some("codex_300"),
+        "agy" => Some("agy_3p_5h"),
         _ => None,
     }
+}
+
+/// Whether `window` is the weekly meter the pacer paces `provider` against.
+/// Claude's and Codex's are unscoped; agy's 3P bucket carries scope `3P`,
+/// which names the bucket, not a model family.
+pub fn is_pacing_weekly(provider: &str, window: &UsageWindowReport) -> bool {
+    weekly_kind(provider) == Some(window.window_kind.as_str())
+        && (window.window_scope.is_none() || provider == "agy")
+}
+
+/// Whether agy bills `model` to its third-party (3P) bucket rather than its
+/// Gemini one. Rows with no model fall to agy's default, a Gemini model.
+pub fn agy_3p_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    !model.is_empty() && model != "unknown" && !model.contains("gemini")
 }
 
 fn hours_until(resets_at: &str, now: OffsetDateTime) -> Option<f64> {
@@ -410,7 +442,9 @@ fn model_matches_scope(model: &str, scope: &str) -> bool {
 /// seat this week is scaled from the dearest seen one, recorded in
 /// `priced_from`.
 fn seat_rate(budget: &mut WindowBudget, provider: &str, model: &str) -> Option<Option<f64>> {
-    if let Some(scope) = &budget.window_scope {
+    // Only Claude's scoped weekly window names a model family; agy's `3P`
+    // scope names the bucket every agy rotation model bills.
+    if let (Some(scope), "weekly_scoped") = (&budget.window_scope, budget.window_kind.as_str()) {
         if !model_matches_scope(model, scope) {
             return None;
         }
@@ -422,6 +456,13 @@ fn scaled_seat_rate(budget: &mut WindowBudget, provider: &str, model: &str) -> O
     if let Some(rate) = budget.seat_points_per_hour.get(model) {
         return Some(*rate);
     }
+    // agy has no fitted prices of its own; its 3P models are Claude's, so
+    // scale between them by Claude's family ratios.
+    let provider = if provider == "agy" {
+        "claude"
+    } else {
+        provider
+    };
     let target = crate::quota_rates::pricing(provider, model);
     if target.family == "other" || target.rate <= 0.0 {
         return None;
@@ -456,6 +497,23 @@ fn launch_costs(
         }
     }
     (!costs.is_empty()).then_some(costs)
+}
+
+/// agy's 3P weekly bucket at 0% with no forecast: agy omits the reset of a
+/// bucket nobody has used since its last reset.
+fn untouched_agy_bucket(provider: &str, weekly: &UsageWindowReport) -> bool {
+    provider == "agy" && weekly.projection.is_none() && weekly.last_known_percent <= 0.0
+}
+
+/// An unpriced agy launch may start when the account runs and plans nothing
+/// else and the forecast leaves quota free.
+fn agy_probe_allowed(result: &AccountPlan, flights: &[&InFlight]) -> bool {
+    flights.is_empty()
+        && result.launches.is_empty()
+        && result
+            .windows
+            .first()
+            .is_some_and(|window| window.pace_points_per_hour > 0.0)
 }
 
 /// The launches for this tick. `cursors` start from each target's saved
@@ -571,7 +629,7 @@ fn plan_account(
     let weekly_kind = weekly_kind(provider).unwrap_or_default();
     let Some(weekly) = current
         .iter()
-        .find(|window| window.window_kind == weekly_kind && window.window_scope.is_none())
+        .find(|window| is_pacing_weekly(provider, window))
     else {
         result.reasons.push(format!(
             "no current {weekly_kind} meter; nothing to pace against"
@@ -616,6 +674,13 @@ fn plan_account(
             .to_owned();
             return result;
         }
+    } else if untouched_agy_bucket(provider, weekly) {
+        // agy publishes no reset for a 3P bucket nobody has used, so sm
+        // dates the window from each reading and it never ages into a
+        // forecast. One launch uses the bucket and starts its window.
+        result.notes.push(format!(
+            "{weekly_kind} untouched this week, so no forecast; one launch at a time starts it"
+        ));
     } else {
         let scoped = current
             .iter()
@@ -659,8 +724,15 @@ fn plan_account(
             }
         }
     }
-    let mut cap = MAX_LAUNCHES_PER_TICK;
-    if !stale.is_empty() {
+    let untouched = burn_by.is_none() && untouched_agy_bucket(provider, weekly);
+    let mut cap = if untouched && !flights.is_empty() {
+        0
+    } else if untouched {
+        1
+    } else {
+        MAX_LAUNCHES_PER_TICK
+    };
+    if !stale.is_empty() && cap > 0 {
         let ages = stale
             .iter()
             .map(|window| {
@@ -728,9 +800,30 @@ fn plan_account(
                 .or_insert(0);
             let model = rotation[*cursor % rotation.len()].clone();
             let mut points_per_hour = 0.0;
-            if !burning {
-                let Some(costs) = launch_costs(&mut result.windows, provider, &model, target.seats)
-                else {
+            if !burning && !untouched {
+                let costs = launch_costs(&mut result.windows, provider, &model, target.seats);
+                if costs.is_none() && provider == "agy" && agy_probe_allowed(&result, &flights) {
+                    // No agy seat priced this model this week, and the
+                    // headless runs the pacer launches book to `unassigned`,
+                    // which never prices one: run one launch at a time.
+                    result.notes.push(format!(
+                        "{}: no agy seat priced {model} this week; one unpriced launch at a time",
+                        target.name
+                    ));
+                    cap = result.launches.len() + 1;
+                    result.launches.push(PlannedLaunch {
+                        target: target.name.clone(),
+                        account_key: account.account_key.clone(),
+                        provider: provider.to_owned(),
+                        model,
+                        seats: target.seats,
+                        points_per_hour: 0.0,
+                    });
+                    *cursor = (*cursor + 1) % rotation.len();
+                    *lanes_used.entry(target.name.clone()).or_default() += 1;
+                    continue;
+                }
+                let Some(costs) = costs else {
                     result.notes.push(format!(
                         "{}: no seat rate for {model} this week and no fitted price to scale; skipped",
                         target.name
