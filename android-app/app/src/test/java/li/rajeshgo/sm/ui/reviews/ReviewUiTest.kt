@@ -31,7 +31,7 @@ class ReviewUiTest {
         assertEquals("agy", reviewModelProvider("agy"))
         assertEquals(listOf("low", "medium", "high", "xhigh", "max"), REVIEW_EFFORTS["agy"])
         assertEquals(Reviewer("agy", model = "gemini-4-neon-high", effort = "high"), defaultRun("agy"))
-        val catalog = listOf("gpt-6.2-astra", "gpt-6.2-sol")
+        val catalog = listOf("gpt-6.3-astra", "gpt-6.2-sol")
         assertEquals(catalog, reviewModelOptions(catalog, "gpt-6.2-sol"))
         assertEquals(catalog + "gpt-5.5", reviewModelOptions(catalog, "gpt-5.5"))
         assertEquals(listOf("gpt-5.5"), reviewModelOptions(emptyList(), "gpt-5.5"))
@@ -50,7 +50,7 @@ class ReviewUiTest {
         assertEquals("sonnet", reviewFallback(Reviewer("codex", model = "gpt-5.6-luna", effort = "high")).single().model)
         assertEquals("opus", reviewFallback(Reviewer("codex", model = "gpt-5.5", effort = "high")).single().model)
         // A newer Codex version keeps the tier its name ends in (#2674).
-        assertEquals("fable", reviewFallback(Reviewer("codex", model = "gpt-6.2-astra", effort = "medium")).single().model)
+        assertEquals("fable", reviewFallback(Reviewer("codex", model = "gpt-6.3-astra", effort = "medium")).single().model)
         assertEquals("sonnet", reviewFallback(Reviewer("codex", model = "gpt-6.3-luna", effort = "high")).single().model)
         assertEquals(listOf(Reviewer("codex", model = "gpt-6-astra", effort = "high")), reviewFallback(Reviewer("claude", model = "fable", effort = "max")))
         assertEquals("gpt-6-luna", reviewFallback(Reviewer("claude", model = "haiku", effort = "low")).single().model)

@@ -20,7 +20,7 @@ const FIRST = {
   agy: { model: 'gemini-4-neon-high', effort: 'high' },
 };
 const PROVIDER_LABEL = { codex: 'Codex', claude: 'Claude', agy: 'Agy' };
-/** A model's tier; Codex models name it last (`gpt-6.2-astra`). Mirrors `review::tier`. */
+/** A model's tier; Codex models name it last (`gpt-6.3-astra`). Mirrors `review::tier`. */
 export function tier(model) {
   if (model === 'fable' || /-astra$/.test(model || '')) return 'top';
   if (model === 'sonnet' || model === 'haiku' || /-luna$/.test(model || '')) return 'low';

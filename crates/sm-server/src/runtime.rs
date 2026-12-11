@@ -665,7 +665,7 @@ impl TmuxRuntime {
                 "model catalog returned invalid JSON: {error}"
             ))
         })?;
-        let supported = catalog
+        let mut supported = catalog
             .get("models")
             .and_then(Value::as_array)
             .ok_or_else(|| {
@@ -682,6 +682,10 @@ impl TmuxRuntime {
                 }
                 models
             });
+        // Older clients and provider catalogs may still offer only Astra 6.2.
+        if supported.iter().any(|model| model == "gpt-6.3-astra") {
+            supported.retain(|model| model != "gpt-6.2-astra");
+        }
         if supported.is_empty() {
             return Err(CodexModelValidationError::DiscoveryUnavailable(
                 "model catalog returned no selectable models".to_owned(),
@@ -5288,6 +5292,25 @@ mod tests {
             error.to_string(),
             "Unsupported Codex model: luna. Supported models: gpt-5.6-luna, gpt-5.6-sol"
         );
+    }
+
+    #[test]
+    fn codex_catalog_replaces_astra_only_when_its_successor_is_selectable() {
+        for (visibility, expected) in [("list", "gpt-6.3-astra"), ("hide", "gpt-6.2-astra")] {
+            let models = serde_json::json!({"models": [
+                {"slug": "gpt-6.2-astra", "visibility": "list"},
+                {"slug": "gpt-6.2-sol", "visibility": "list"},
+                {"slug": "gpt-6.3-astra", "visibility": visibility}
+            ]});
+            let (command, working_dir) =
+                fake_codex_model_command(&format!("printf '%s' '{models}'"));
+            let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+            runtime.codex_fork_command = command.display().to_string();
+            let choices = runtime.session_models("codex-fork", &working_dir).unwrap();
+            assert_eq!(choices.len(), 2);
+            assert!(choices.iter().any(|model| model == expected));
+            assert!(choices.iter().any(|model| model == "gpt-6.2-sol"));
+        }
     }
 
     #[test]
