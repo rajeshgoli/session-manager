@@ -27,6 +27,14 @@ if [ -z "${CLAUDE_SESSION_MANAGER_ID:-}" ] || ! command -v jq >/dev/null 2>&1; t
   exit 0
 fi
 
+# A `claude -p` or Agent SDK run (CLAUDE_CODE_ENTRYPOINT=sdk-*) started from a
+# seat's shell inherits CLAUDE_SESSION_MANAGER_ID, but it is a separate
+# conversation, not the seat's. Reporting it would act on the seat's context
+# state (sm#2804). sm launches every Claude seat interactively (`cli`).
+case "${CLAUDE_CODE_ENTRYPOINT:-}" in
+  sdk-*) exit 0 ;;
+esac
+
 HEADERS=(-H "Content-Type: application/json")
 if [ -n "${SM_HOOK_SECRET:-}" ]; then
   HEADERS+=(-H "X-SM-Hook-Secret: $SM_HOOK_SECRET")

@@ -254,3 +254,76 @@ def test_legacy_install_is_not_registered_twice(tmp_path, event, matcher):
     run_installer(tmp_path)
 
     assert len(commands_for(read_settings(tmp_path), event, matcher)) == 1
+
+
+SEAT_SCOPED_HOOKS = (
+    "notify_server.sh",
+    "precompact_notify.sh",
+    "session_clear_notify.sh",
+    "post_compact_recovery.sh",
+)
+
+
+def run_hook_capturing_post(tmp_path, script, entrypoint):
+    """Run a hook from inside a seat; return the body it POSTed, or None."""
+    capture = tmp_path / "posted.json"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text(
+        """#!/bin/bash
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-d" ]; then
+    shift
+    printf '%s' "$1" > "$CAPTURE"
+    exit 0
+  fi
+  shift
+done
+exit 1
+"""
+    )
+    fake_curl.chmod(0o755)
+    payload = {
+        "session_id": "conv-1",
+        "hook_event_name": "Stop",
+        "transcript_path": str(tmp_path / "conv-1.jsonl"),
+    }
+    subprocess.run(
+        ["bash", str(REPO_ROOT / "hooks" / script)],
+        input=json.dumps(payload) + "\n",
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "CAPTURE": str(capture),
+            "CLAUDE_HOOK_LOG_PATH": str(tmp_path / "hooks.log"),
+            "CLAUDE_SESSION_MANAGER_ID": "seat-123",
+            "CLAUDE_CODE_ENTRYPOINT": entrypoint,
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    # notify_server.sh posts from a detached background curl.
+    for _ in range(50):
+        if capture.exists():
+            return json.loads(capture.read_text())
+        time.sleep(0.02)
+    return None
+
+
+@pytest.mark.parametrize("script", SEAT_SCOPED_HOOKS)
+def test_interactive_claude_hook_reports_to_its_seat(tmp_path, script):
+    posted = run_hook_capturing_post(tmp_path, script, "cli")
+
+    assert posted is not None
+    assert "seat-123" in (posted.get("session_manager_id"), posted.get("session_id"))
+
+
+@pytest.mark.parametrize("script", SEAT_SCOPED_HOOKS)
+@pytest.mark.parametrize("entrypoint", ["sdk-cli", "sdk-ts", "sdk-py"])
+def test_headless_claude_run_inside_a_seat_reports_nothing(tmp_path, script, entrypoint):
+    # sm#2804: `claude -p` from a seat's shell inherits the seat id, and its
+    # hooks used to repoint the seat's transcript and mark it idle mid-turn.
+    assert run_hook_capturing_post(tmp_path, script, entrypoint) is None

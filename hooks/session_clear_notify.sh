@@ -19,6 +19,14 @@ if [ -z "${CLAUDE_SESSION_MANAGER_ID:-}" ] || ! command -v jq >/dev/null 2>&1; t
   exit 0
 fi
 
+# A `claude -p` or Agent SDK run (CLAUDE_CODE_ENTRYPOINT=sdk-*) started from a
+# seat's shell inherits CLAUDE_SESSION_MANAGER_ID, but it is a separate
+# conversation, not the seat's. Reporting it would act on the seat's context
+# state (sm#2804). sm launches every Claude seat interactively (`cli`).
+case "${CLAUDE_CODE_ENTRYPOINT:-}" in
+  sdk-*) exit 0 ;;
+esac
+
 # The stamp marks where the new accumulation cycle begins. It is taken on this
 # host, and the status-line samples it is compared against are too, so a node
 # whose clock trails the primary cannot have its fresh samples read as stale.
