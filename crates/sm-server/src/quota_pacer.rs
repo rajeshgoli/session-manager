@@ -499,6 +499,12 @@ fn launch_costs(
     (!costs.is_empty()).then_some(costs)
 }
 
+/// agy's 3P weekly bucket at 0% with no forecast: agy omits the reset of a
+/// bucket nobody has used since its last reset.
+fn untouched_agy_bucket(provider: &str, weekly: &UsageWindowReport) -> bool {
+    provider == "agy" && weekly.projection.is_none() && weekly.last_known_percent <= 0.0
+}
+
 /// An unpriced agy launch may start when the account runs and plans nothing
 /// else and the forecast leaves quota free.
 fn agy_probe_allowed(result: &AccountPlan, flights: &[&InFlight]) -> bool {
@@ -668,6 +674,13 @@ fn plan_account(
             .to_owned();
             return result;
         }
+    } else if untouched_agy_bucket(provider, weekly) {
+        // agy publishes no reset for a 3P bucket nobody has used, so sm
+        // dates the window from each reading and it never ages into a
+        // forecast. One launch uses the bucket and starts its window.
+        result.notes.push(format!(
+            "{weekly_kind} untouched this week, so no forecast; one launch at a time starts it"
+        ));
     } else {
         let scoped = current
             .iter()
@@ -711,8 +724,15 @@ fn plan_account(
             }
         }
     }
-    let mut cap = MAX_LAUNCHES_PER_TICK;
-    if !stale.is_empty() {
+    let untouched = burn_by.is_none() && untouched_agy_bucket(provider, weekly);
+    let mut cap = if untouched && !flights.is_empty() {
+        0
+    } else if untouched {
+        1
+    } else {
+        MAX_LAUNCHES_PER_TICK
+    };
+    if !stale.is_empty() && cap > 0 {
         let ages = stale
             .iter()
             .map(|window| {
@@ -780,7 +800,7 @@ fn plan_account(
                 .or_insert(0);
             let model = rotation[*cursor % rotation.len()].clone();
             let mut points_per_hour = 0.0;
-            if !burning {
+            if !burning && !untouched {
                 let costs = launch_costs(&mut result.windows, provider, &model, target.seats);
                 if costs.is_none() && provider == "agy" && agy_probe_allowed(&result, &flights) {
                     // No agy seat priced this model this week, and the

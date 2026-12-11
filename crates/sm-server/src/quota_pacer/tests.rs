@@ -1011,3 +1011,28 @@ fn an_agy_burn_by_follows_the_3p_meter() {
     assert_eq!(account.launches.len(), 3);
     assert!(!account.burn_by.as_ref().unwrap().ahead);
 }
+
+#[test]
+fn an_untouched_3p_bucket_starts_with_one_launch() {
+    // agy omits the reset of an unused 3P bucket, so it never forecasts.
+    let report = agy_report(vec![window("agy_3p_weekly", Some("3P"), 0.0, None)]);
+    let rotation = [agy_target("agy-rounds", &["claude-opus-5-5-high"])];
+    let started = plan(&report, &rotation, &[], at(NOW));
+    let account = &started.accounts[0];
+    assert_eq!(account.status, "spending");
+    assert_eq!(account.launches.len(), 1);
+    assert!(account.notes.iter().any(|n| n.contains("untouched")));
+
+    let running = InFlight {
+        account_key: AGY.to_owned(),
+        model: "claude-opus-5-5-high".to_owned(),
+        ..flight("agy-rounds")
+    };
+    let waiting = plan_with_burn_bys(&report, &rotation, &[running], &[], at(NOW));
+    assert!(waiting.accounts[0].launches.is_empty());
+
+    // Once used without a forecast yet, the bucket holds as any other.
+    let used = agy_report(vec![window("agy_3p_weekly", Some("3P"), 2.0, None)]);
+    let held = plan(&used, &rotation, &[], at(NOW));
+    assert_eq!(held.accounts[0].status, "holding");
+}
