@@ -19225,7 +19225,7 @@ mod tests {
     mod cold_tests {
         include!("http/cold_tests.rs");
     }
-    mod perf_tests {
+    pub(crate) mod perf_tests {
         include!("http/perf_tests.rs");
     }
     mod app_links_tests {

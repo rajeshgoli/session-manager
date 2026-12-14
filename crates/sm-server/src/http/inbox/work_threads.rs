@@ -2,15 +2,27 @@ use super::*;
 use crate::owner_docs::{DocInboxFacts, OwnerDocPublish};
 use crate::work_claims::{WorkClaim, WorkItem};
 
+type PublishMap = BTreeMap<String, Vec<OwnerDocPublish>>;
+
 struct WorkIndex {
     claims: Vec<WorkClaim>,
+    claims_by_session: Option<BTreeMap<String, Vec<ParsedClaim>>>,
     items: BTreeMap<(String, i64), WorkItem>,
     links: BTreeMap<(String, i64), Vec<i64>>,
     reader_keys: BTreeMap<String, String>,
 }
 
+struct ParsedClaim {
+    index: usize,
+    start: Option<OffsetDateTime>,
+    end: Option<OffsetDateTime>,
+}
+
 impl WorkIndex {
-    fn load(state: &AppState) -> Result<Self, ApiError> {
+    fn load(
+        state: &AppState,
+        batch: Option<(&[(String, String)], &PublishMap)>,
+    ) -> Result<Self, ApiError> {
         let store = crate::http::claims::work_claim_store(state);
         let mut links: BTreeMap<(String, i64), Vec<i64>> = BTreeMap::new();
         for (repo, pr, ticket) in store.all_links()? {
@@ -19,8 +31,11 @@ impl WorkIndex {
                 .or_default()
                 .push(ticket);
         }
+        let claims = store.all_claims()?;
+        let claims_by_session = batch.map(|_| Self::index_claims(&claims));
         let mut index = Self {
-            claims: store.all_claims()?,
+            claims,
+            claims_by_session,
             items: store
                 .all_items()?
                 .into_iter()
@@ -30,11 +45,17 @@ impl WorkIndex {
             reader_keys: BTreeMap::new(),
         };
         let docs = owner_doc_store(state);
-        for (session_id, doc_id) in docs.reader_sessions()? {
-            let (Some(doc), Some(first)) = (
-                docs.get(&doc_id)?,
-                docs.publishes(&doc_id)?.into_iter().next(),
-            ) else {
+        let reader_sessions = match batch {
+            Some((sessions, _)) => sessions.to_vec(),
+            None => docs.reader_sessions()?,
+        };
+        for (session_id, doc_id) in reader_sessions {
+            let doc = docs.get(&doc_id)?;
+            let publishes = match batch {
+                Some((_, all)) => all.get(&doc_id).cloned().unwrap_or_default(),
+                None => docs.publishes(&doc_id)?,
+            };
+            let (Some(doc), Some(first)) = (doc, publishes.into_iter().next()) else {
                 continue;
             };
             index
@@ -44,8 +65,48 @@ impl WorkIndex {
         Ok(index)
     }
 
+    fn index_claims(claims: &[WorkClaim]) -> BTreeMap<String, Vec<ParsedClaim>> {
+        let mut by_session: BTreeMap<String, Vec<ParsedClaim>> = BTreeMap::new();
+        for (index, claim) in claims.iter().enumerate() {
+            by_session
+                .entry(claim.session_id.clone())
+                .or_default()
+                .push(ParsedClaim {
+                    index,
+                    start: parse_ts(&claim.claimed_at),
+                    end: claim.ended_at.as_deref().and_then(parse_ts),
+                });
+        }
+        by_session
+    }
+
     fn claim_key(&self, session_id: &str, at: &str, kind: &str) -> Option<String> {
         let at = parse_ts(at)?;
+        if let Some(by_session) = &self.claims_by_session {
+            return by_session
+                .get(session_id)?
+                .iter()
+                .filter(|entry| {
+                    let claim = &self.claims[entry.index];
+                    claim.kind == kind
+                        && entry.start.is_some_and(|start| start <= at)
+                        && entry.end.is_none_or(|end| at <= end)
+                })
+                .map(|entry| &self.claims[entry.index])
+                .min_by(|a, b| {
+                    a.claimed_at
+                        .cmp(&b.claimed_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|claim| {
+                    format!(
+                        "{}:{}#{}",
+                        kind,
+                        claim.repo.to_ascii_lowercase(),
+                        claim.number
+                    )
+                });
+        }
         self.claims
             .iter()
             .filter(|claim| {
@@ -195,14 +256,37 @@ fn add_agent_entry<'a>(
 
 impl ThreadCatalog {
     pub(crate) fn load(state: &AppState) -> Result<Self, ApiError> {
+        Self::load_with_batch(
+            state,
+            crate::autopm::switches::is_on("autopm.inbox-catalog-batch"),
+        )
+    }
+
+    fn load_with_batch(state: &AppState, batch: bool) -> Result<Self, ApiError> {
         let world = World::load(state)?;
         let ask_answer_keys = ask_answer_keys(&world);
-        let work = WorkIndex::load(state)?;
         let store = owner_doc_store(state);
-        let facts = store.inbox_facts()?;
+        let (work, facts, summaries, mut all_publishes) = if batch {
+            let facts = store.inbox_facts()?;
+            let reader_sessions = store.reader_sessions()?;
+            let summaries = store.summaries(None, false)?;
+            let mut ids: Vec<String> = reader_sessions.iter().map(|(_, id)| id.clone()).collect();
+            ids.extend(summaries.iter().map(|summary| summary.doc.id.clone()));
+            let publishes = store.publishes_for(&ids)?;
+            let work = WorkIndex::load(state, Some((&reader_sessions, &publishes)))?;
+            (work, facts, summaries, publishes)
+        } else {
+            let work = WorkIndex::load(state, None)?;
+            let facts = store.inbox_facts()?;
+            (work, facts, store.summaries(None, false)?, BTreeMap::new())
+        };
         let mut docs = Vec::new();
-        for summary in store.summaries(None, false)? {
-            let publishes = store.publishes(&summary.doc.id)?;
+        for summary in summaries {
+            let publishes = if batch {
+                all_publishes.remove(&summary.doc.id).unwrap_or_default()
+            } else {
+                store.publishes(&summary.doc.id)?
+            };
             let Some(first) = publishes.first() else {
                 continue;
             };
@@ -1148,10 +1232,89 @@ mod tests {
                 claim("reviewer", "pr", 1785, "2026-09-01T00:00:00Z", None),
                 claim("first", "pr", 1785, "2026-09-01T00:00:00Z", None),
             ],
+            claims_by_session: None,
             items: BTreeMap::new(),
             links: BTreeMap::new(),
             reader_keys: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn indexed_claims_keep_start_end_and_ticket_priority() {
+        let mut index = index();
+        index.claims = vec![
+            claim(
+                "a1b2c3d4",
+                "ticket",
+                7,
+                "2026-09-01T10:00:00Z",
+                Some("2026-09-01T11:00:00Z"),
+            ),
+            claim("a1b2c3d4", "pr", 8, "2026-09-01T10:30:00Z", None),
+            claim("a1b2c3d4", "ticket", 9, "2026-09-01T10:59:00Z", None),
+        ];
+        for indexed in [false, true] {
+            index.claims_by_session = indexed.then(|| WorkIndex::index_claims(&index.claims));
+            for (at, expected) in [
+                ("2026-09-01T10:45:00Z", "ticket:owner/repo#7"),
+                ("2026-09-01T11:00:00Z", "ticket:owner/repo#7"),
+                ("2026-09-01T11:30:00Z", "ticket:owner/repo#9"),
+            ] {
+                assert_eq!(index.agent_key("a1b2c3d4", at), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_claims_keep_invalid_time_and_id_tie_rules() {
+        let mut index = index();
+        index.claims = vec![
+            claim("agent", "ticket", 1, "bad-start", None),
+            claim(
+                "agent",
+                "ticket",
+                2,
+                "2026-09-01T10:00:00Z",
+                Some("bad-end"),
+            ),
+            claim("agent", "ticket", 3, "2026-09-01T10:00:00Z", None),
+        ];
+        index.claims[1].id = "z".into();
+        index.claims[2].id = "a".into();
+        for indexed in [false, true] {
+            index.claims_by_session = indexed.then(|| WorkIndex::index_claims(&index.claims));
+            assert_eq!(
+                index.claim_key("agent", "2026-09-01T11:00:00Z", "ticket"),
+                Some("ticket:owner/repo#3".into())
+            );
+            index.claims[2].id = "zz".into();
+            if indexed {
+                index.claims_by_session = Some(WorkIndex::index_claims(&index.claims));
+            }
+            assert_eq!(
+                index.claim_key("agent", "2026-09-01T11:00:00Z", "ticket"),
+                Some("ticket:owner/repo#2".into())
+            );
+            index.claims[2].id = "a".into();
+        }
+    }
+
+    #[test]
+    fn batch_catalog_matches_original_on_many_docs() {
+        let state = crate::http::tests::perf_tests::polling_fixture();
+        let original = ThreadCatalog::load_with_batch(&state, false).unwrap();
+        let batched = ThreadCatalog::load_with_batch(&state, true).unwrap();
+        assert_eq!(original.docs.len(), 150);
+        assert_eq!(batched.docs.len(), original.docs.len());
+        for (left, right) in original.docs.iter().zip(&batched.docs) {
+            assert_eq!(left.summary.doc.id, right.summary.doc.id);
+            assert_eq!(left.publishes, right.publishes);
+            assert_eq!(left.key, right.key);
+        }
+        assert_eq!(
+            serde_json::to_value(original.rows(&state).unwrap()).unwrap(),
+            serde_json::to_value(batched.rows(&state).unwrap()).unwrap()
+        );
     }
 
     fn doc(pr: Option<i64>, author: &str) -> crate::owner_docs::OwnerDoc {
