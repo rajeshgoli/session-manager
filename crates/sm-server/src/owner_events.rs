@@ -813,7 +813,7 @@ pub fn resolve(method: &str, route: &str, params: &[String]) -> ResolvedAction {
             let (first, rest) = (&params[0], &params[1]);
             if crate::owner_docs::is_owner_doc_id(first) {
                 // `/docs/{id}/view` opens; the other subroutes name themselves.
-                const SUBROUTES: [&str; 14] = [
+                const SUBROUTES: [&str; 15] = [
                     "raw",
                     "head",
                     "drafts",
@@ -822,6 +822,7 @@ pub fn resolve(method: &str, route: &str, params: &[String]) -> ResolvedAction {
                     "ask-items",
                     "retract",
                     "review",
+                    "review-replies",
                     "dismiss-review",
                     "assign",
                     "merge-hold",
