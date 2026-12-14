@@ -316,6 +316,12 @@ fn resolve_names_targets_and_falls_back_to_the_template() {
         ("doc.open", Some("doc"), Some("abcd1234")),
     );
     check(
+        "GET",
+        sub,
+        &["abcd1234", "review-replies"],
+        ("doc.review_replies", Some("doc"), Some("abcd1234")),
+    );
+    check(
         "POST",
         sub,
         &["abcd1234", "review"],
