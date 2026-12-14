@@ -3,7 +3,7 @@ use axum::http::HeaderValue;
 
 const AT: &str = "2100-01-01T00:00:00Z";
 
-fn polling_fixture() -> AppState {
+pub(crate) fn polling_fixture() -> AppState {
     let mut config = context_monitor_test_config("claude", "idle");
     config.usage.enabled = false;
     config.codex_requests.db_path = config.sm_send.db_path.clone();
