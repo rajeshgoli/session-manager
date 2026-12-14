@@ -17,10 +17,16 @@ merge or drop the weakest entries. Keep these six sections.
   another running job had declared, 62 on concurrency limits. No kill followed. (readout 2026-W45)
 - Works mainly in the web terminal: 1,066 terminal switches across 162 sessions Nov 2–16; scanning bursts
   of 3+ quick switches are modest (83 in two weeks). (readout 2026-W47)
+- Opens inbox threads and messages most days despite not working from it: 77–190 inbox requests a week since
+  Oct 26; message opens come almost all from Android (25 of 27, Nov 30–Dec 13). (readout 2026-W51)
 
 ## What worked
 - Answering an owner retire before worktree cleanup: mean 2.83 s → 0.21 s and 0.24 s in the two halves
   (13 and 21 retires), 1 undo, no bugs; kept 2026-11-30 for under 1 Codex point. (x-2026w47-retire-no-wait)
+- Drawing a review doc from cached PR state: mean 0.43 s → 0.22 s and 0.23 s (265 and 155 opens), no errors;
+  kept 2026-12-14 for under 1 Codex point. (x-2026w49-doc-open-cached-pr)
+- Per-row database connections are a repeat cause of slow lists: artifacts (669 rows) and the inbox catalogue
+  (331 docs) both opened one per row; one query fixed each. (x-2026w50, x-2026w51, 2026-12-14)
 
 ## What did not
 - Decision cards for stalled doc asks: 18 of 154 asks waited ≥4 h, 5 of them overnight; ask load barely moves
@@ -69,12 +75,17 @@ merge or drop the weakest entries. Keep these six sections.
   `building → dark`, on its timer. x-2026w47 sat in planned after its build deployed. (2026-11-16)
 - `doc.open` covers the page, `GET /docs/{id}` details, files beside a doc, and readable opens whose target is
   `repo-name/path` (the apps' main route). Match both target forms to `owner_docs`. (plan #2688, 2026-11-30)
+- Before #2817 (deployed 2026-12-14 17:43 UTC) `doc.open` also logged the reader's background GitHub fetch of
+  review replies (`/docs/{id}/review-replies`, 0.4–0.9 s); it is now `doc.review_replies`. (readout 2026-W51)
+- To locate a slow live route: `sample <pid> 6` while curling it in a loop, compare frames inside the handler
+  (idle threads pollute totals), then time the suspect directly on a database copy. (plan #2814, 2026-12-14)
 - Time a slow route on a scratch server before concluding from pooled log means: W48 ruled out the GitHub PR
   lookup from pooled rows; scratch timing showed it was ~0.4 s of every open. (readout 2026-W49)
 - `sm task-complete` cancels your pending `sm remind` reminders; set measurement reminders after it, or rely on
   sm's own measurement wake. (2026-11-23)
 
 ## Open hypotheses
-1. Repeat opens of the same review doc take 0.5–0.85 s on the live server with the PR state cached; the PR
-   lookup, tmux capture, store reads and the database write lock are each under 5 ms. Time each step of the
-   page on a scratch copy next. Docs without a PR now open in ~0.03 s. (readout 2026-W50)
+1. Starting an agent from the Board takes 2.5 s mean (18 starts, Dec 5–14). Board use faded before (W48);
+   check that this week's use is steady before planning. (readout 2026-W51)
+2. The first open of each review doc after a server restart waits ~0.4 s for PR state (in-memory cache); later
+   opens draw in ~0.02 s. Small; worth it only if restarts stay frequent. (readout 2026-W51)
