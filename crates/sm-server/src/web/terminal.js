@@ -258,6 +258,7 @@ export function shortFact(agent, now = Date.now()) {
     return { text: span(fact.text) || first(fact.text), tone: fact.tone };
   }
   const state = agent.facts && agent.facts.agent && agent.facts.agent.state;
+  if (state === 'starting' || agent.state === 'starting') return { text: 'starting', tone: 'amber' };
   if (state === 'parked') return { text: 'parked', tone: 'amber' };
   return { text: first(age(agent.facts && agent.facts.agent && agent.facts.agent.since, now)), tone: state === 'working' ? 'green' : 'muted' };
 }
@@ -364,14 +365,19 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
   const [doc, watchError, reload] = watch;
   const agent = doc && (doc.sessions || []).find((s) => s.id === id);
   const shell = isShell(agent);
-  // Wait for identity before connecting, so a shell can never attach as an agent.
-  const targetKind = agent && agent.state !== 'stopped' && agent.attention?.section !== 'stopped'
+  const starting = !!agent && !shell && agent.state === 'starting';
+  // Wait for identity and startup completion before connecting, so a shell never
+  // attaches as an agent and a starting local agent connects once tmux is ready.
+  const targetKind = agent && !starting && agent.state !== 'stopped' && agent.attention?.section !== 'stopped'
     ? (shell ? 'shell' : 'agent') : null;
   const lookupFailed = !doc && !!watchError;
-  const unavailable = !!doc && !targetKind;
-  const connection = lookupFailed || unavailable ? 'Ended' : targetKind ? transportConnection : 'Connecting';
+  const unavailable = !!doc && !starting && !targetKind;
+  const connection = lookupFailed || unavailable ? 'Ended'
+    : starting ? 'Starting'
+    : targetKind ? transportConnection : 'Connecting';
   const error = lookupFailed ? 'Could not load session information. Retry to check whether this terminal is still available.'
     : unavailable ? 'This terminal has ended or could not be found. The session may have stopped or been retired. Choose another session in the sidebar.'
+    : starting ? 'Starting local agent…'
     : transportError;
   useEffect(() => {
     if (!visible && connection === 'Ended') onEnded?.(id);
@@ -711,6 +717,12 @@ export function TerminalPage({ id, watch, moon, open, visible = true, onEnded })
         };
       } catch (err) {
         if (stopped) return;
+        if (err.status === 503 && /starting/i.test(err.message || '')) {
+          setConnection('Starting');
+          setError('Starting local agent…');
+          timer = setTimeout(() => connect(), 1500);
+          return;
+        }
         setError(err.message);
         if ([400, 401, 403, 404, 409].includes(err.status)) setConnection('Ended');
         else retry();

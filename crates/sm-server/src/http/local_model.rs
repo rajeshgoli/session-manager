@@ -6,7 +6,9 @@ pub(super) async fn status(
     uri: Uri,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    follows::owner_web_or_guard(&state, &headers, peer, "GET", &uri)?;
+    if crate::local_identity::current().is_none() {
+        follows::owner_web_or_guard(&state, &headers, peer, "GET", &uri)?;
+    }
     let host = crate::local_model::live(&expand_home(
         &state.config.queue_runner_state_dir().to_string_lossy(),
     ));
@@ -27,7 +29,9 @@ pub(super) async fn load(
     headers: HeaderMap,
     Json(request): Json<crate::local_model::LoadRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    follows::owner_web_or_guard(&state, &headers, peer, "POST", &uri)?;
+    if crate::local_identity::current().is_none() {
+        follows::owner_web_or_guard(&state, &headers, peer, "POST", &uri)?;
+    }
     ensure_core_writes_enabled(&state)?;
     let host = host(&state)?;
     let result = tokio::task::spawn_blocking(move || {
@@ -52,7 +56,9 @@ pub(super) async fn unload(
     headers: HeaderMap,
     Json(request): Json<UnloadRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    follows::owner_web_or_guard(&state, &headers, peer, "POST", &uri)?;
+    if crate::local_identity::current().is_none() {
+        follows::owner_web_or_guard(&state, &headers, peer, "POST", &uri)?;
+    }
     ensure_core_writes_enabled(&state)?;
     let host = host(&state)?;
     let result = tokio::task::spawn_blocking(move || {

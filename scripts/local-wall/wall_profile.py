@@ -259,36 +259,53 @@ def generate(args, listeners, minimum_tmp_length):
             raise ValueError("read-only directory contains a protected host tree")
         if any(below(path, p) for p in [state_root, *services]):
             raise ValueError("read-only directory overlaps agent or service state")
-    lines = ["(version 1)", "(allow default)", "(deny file-write*)",
-             "(deny file-read-data)",
-             # dyld opens the filesystem root before resolving its OS cache.
-             # This permits only the root directory, never its descendants.
-             '(allow file-read-data (literal "/"))']
-    # Metadata is needed to resolve physical paths; file contents and directory
-    # listings are denied everywhere unless explicitly admitted here. Do not
-    # admit all of /Library, /etc, /usr/local, /opt or the user's home.
-    runtime = [Path(p) for p in (
-        "/System", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib",
-        "/usr/libexec", "/usr/share", "/dev", "/Library/Apple",
-        "/Library/Developer/CommandLineTools", "/Applications/Xcode.app/Contents/Developer",
-        "/opt/homebrew/Cellar", "/opt/homebrew/bin", "/opt/homebrew/lib",
-        "/opt/homebrew/share", "/opt/homebrew/opt", "/usr/local/bin",
-        "/usr/local/lib", "/usr/local/share",
-        "/private/var/db/timezone", "/private/etc/ssl/cert.pem",
-        "/private/etc/passwd", "/private/etc/group", "/private/etc/hosts",
-        "/private/etc/localtime", "/private/etc/services", "/private/etc/protocols",
-    )]
-    lines.append("(allow file-read-data " + " ".join(
-        f"(subpath {quoted(p)})" for p in [checkout, state, *runtime, *read_only]) + ")")
-    # System libcurl initializes LibreSSL before Cargo can parse any command.
-    # Admit this public configuration file, not other SSL files or directories.
-    lines.append('(allow file-read-data (literal "/private/etc/ssl/openssl.cnf"))')
-    lines.append(f"(allow file-read-data (literal {quoted(gh_hosts)}))")
-    # Do not allow the whole Darwin temp directory or the entire state folder.
-    # Profile, plugin, launch scripts, password and usage ledger are host-owned.
-    writable = [checkout, *mutable, Path("/dev")]
+    # Option D: the local Qwen judge evaluates actions for actual safety (money,
+    # destructive results, exfiltration). Seatbelt enforces unbypassable kernel
+    # protection on credentials, judge/service/sibling integrity, shell profiles,
+    # and system trees while allowing normal reads/writes across user workspaces
+    # (such as sibling repos in ~/projects and ~/models) once the judge approves.
+    lines = ["(version 1)", "(allow default)", "(deny file-write*)"]
+    # Allow writes inside home, checkout, mutable agent state and /dev; explicit
+    # deny rules below protect immutable agent/service state, host cargo, shell
+    # profiles, and credentials.
+    writable = [home, checkout, *mutable, Path("/dev")]
     lines.append("(allow file-write* " + " ".join(
         f"(subpath {quoted(p)})" for p in writable) + ")")
+    # Protect SM's state_root (sibling agents and this agent's immutable config,
+    # launch scripts, wall profile, judge plugin, server secret) except mutable
+    # subdirectories. Also deny writes and recursive reads across state_root's
+    # parent (SM live DBs such as mobile_devices.db, sessions.json, queue DBs),
+    # admitting only this agent's state dir and explicit --read-only-dir paths.
+    mutable_exceptions = " ".join(f"(require-not (subpath {quoted(p)}))" for p in mutable)
+    lines.append(f"(deny file-write* (require-all (subpath {quoted(state_root)}) {mutable_exceptions}))")
+    if state_root.parent not in (home, Path("/"), Path("/private/tmp"), Path("/tmp")):
+        lines.append(f"(deny file-write* (require-all (subpath {quoted(state_root.parent)}) "
+                     f"(require-not (subpath {quoted(state)}))))")
+        read_exceptions = [
+            f"(require-not (subpath {quoted(state)}))",
+            f"(require-not (literal {quoted(state_root.parent)}))",
+            f"(require-not (literal {quoted(state_root)}))",
+        ]
+        for path in read_only:
+            if below(path, state_root.parent):
+                read_exceptions.append(f"(require-not (subpath {quoted(path)}))")
+                for ancestor in path.parents:
+                    if ancestor == state_root.parent or not below(ancestor, state_root.parent):
+                        break
+                    read_exceptions.append(f"(require-not (literal {quoted(ancestor)}))")
+        lines.append(
+            f"(deny file-read* (require-all (subpath {quoted(state_root.parent)}) "
+            + " ".join(dict.fromkeys(read_exceptions)) + "))"
+        )
+        lines.append(f"(deny file-read-data (literal {quoted(state_root.parent)}))")
+    # Host cargo binaries/config and shell startup profiles must stay immutable.
+    immutable_writes = [cargo, gh, *services] + [
+        (home / p).resolve() for p in (
+            ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile",
+        )
+    ]
+    lines.append("(deny file-write* " + " ".join(
+        f"(subpath {quoted(p)})" for p in immutable_writes) + ")")
     if protected_writes:
         ancestors = sorted({parent for path in protected_writes
                             for parent in path.parents if parent != Path("/")})
@@ -344,10 +361,17 @@ def generate(args, listeners, minimum_tmp_length):
         ' (sysctl-name-prefix "hw.perflevel"))')
     denied_reads = [(home / p).resolve() for p in (
         ".ssh", ".claude", ".codex", ".config/session-manager", ".config/git", ".gitconfig",
-        "Library/Keychains", ".aws", ".claude.json", ".netrc", ".git-credentials",
+        "Library/Keychains", "Library/Cookies", "Library/Safari",
+        "Library/Application Support/Firefox", "Library/Application Support/Google/Chrome",
+        ".aws", ".claude.json", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
         ".cargo/credentials", ".cargo/credentials.toml", ".cargo/config", ".cargo/config.toml",
     )] + services
+    default_sm_data = (home / ".local/share/claude-sessions").resolve()
+    if not below(state, default_sm_data) and default_sm_data != state_root.parent:
+        denied_reads.append(default_sm_data)
     lines.append("(deny file-read* " + " ".join(
+        f"(subpath {quoted(p)})" for p in denied_reads) + ")")
+    lines.append("(deny file-write* " + " ".join(
         f"(subpath {quoted(p)})" for p in denied_reads) + ")")
     lines.append(f"(deny file-read-data (require-all (subpath {quoted(gh)}) "
                  f"(require-not (literal {quoted(gh_hosts)}))))")

@@ -206,6 +206,12 @@ pub(super) async fn create_ticket(
             detail: "Session is not running".into(),
         });
     }
+    if session.is_starting() {
+        return Err(ApiError::Status {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            detail: "Session is still starting".into(),
+        });
+    }
     let attach = attach_descriptor_payload(session.clone());
     if attach["attach_supported"] != true {
         return Err(ApiError::Status {

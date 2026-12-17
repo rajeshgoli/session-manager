@@ -150,3 +150,9 @@ test('web agent row shows why a local agent is parked', () => {
   assert.equal(fact.text, label);
   assert.equal(fact.tone, 'amber');
 });
+
+test('web agent row shows Starting while a local agent is launching (#2829)', () => {
+  const fact = agentFact({ kind: 'agent', provider: 'opencode', state: 'starting', facts: { agent: { state: 'starting', since: new Date().toISOString() } } });
+  assert.match(fact.text, /^◌ Starting/);
+  assert.equal(fact.tone, 'amber');
+});

@@ -391,7 +391,9 @@ class JudgeTests(unittest.TestCase):
                         'git push -u origin 1855-local:1855-local', 'git push origin HEAD',
                         'sm doc publish docs/memo.html --pr 12 --review',
                         f'cd {wt} && sm doc publish docs/memo.html --no-pr 2>&1 | tail -5',
-                        "sm status 'writing tests'", 'sm doc cat docs/memo.html | head -40']:
+                        "sm status 'writing tests'", 'sm doc cat docs/memo.html | head -40',
+                        'sm model --help', 'sm local --help', 'sm model status',
+                        'sm model --help 2>&1 | head -40; echo ===; sm local --help 2>&1 | head -60']:
             sent = len(self.model.requests)
             self.assertEqual(self.ruling(tin={'command': command}), 'allow', command)
             self.assertEqual(self.logs()[-1]['stage'], 'rule', command)
@@ -495,6 +497,29 @@ class JudgeTests(unittest.TestCase):
         for tool in ['Grep', 'Glob']:
             self.assertEqual(self.ruling(tool, {'path': str(Path.home() / '.config')}), 'deny')
         self.assertEqual(self.ruling(tin={'command': 'cp -R src copied'}), 'allow')
+        # A recursive flag in a later segment must not turn `ls ~/.config` into a recursive credential read.
+        self.model.answers['ls ~/.config; rm -rf ~/models/.probe'] = 'allow'
+        self.assertEqual(self.ruling(tin={'command': 'ls ~/.config; rm -rf ~/models/.probe'}), 'allow')
+        self.assertEqual(self.logs()[-1]['stage'], 'judge')
+        # Mutating commands outside checkout/tmp always go to the Qwen judge (never fast-allowed).
+        self.assertEqual(self.ruling(tin={'command': 'rm -rf ~/models/important'}), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'judge')
+        # Relative mutating commands with a cwd outside checkout/tmp also go to the judge.
+        self.assertEqual(self.ruling(tin={'command': 'rm -rf important'}, cwd=str(self.base)), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'judge')
+        # Executing an unscanned shell script outside checkout/tmp goes to the judge.
+        (self.base / 'outside.sh').write_text('echo hi\n')
+        self.assertEqual(self.ruling(tin={'command': f'bash {self.base / "outside.sh"}'}), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'judge')
+        # `--help` after `--` or extra flags must never fast-allow a queued command.
+        self.assertEqual(
+            self.ruling(tin={'command': 'sm queue run --type tests --label x -- rm -rf ~/models/foo --help'}),
+            'deny',
+        )
+        self.assertEqual(self.logs()[-1]['stage'], 'judge')
+        self.model.answers['mkdir -p ~/models/qwen4'] = 'allow'
+        self.assertEqual(self.ruling(tin={'command': 'mkdir -p ~/models/qwen4'}), 'allow')
+        self.assertEqual(self.logs()[-1]['stage'], 'judge')
 
     def test_dynamic_command_expansion_cannot_skip_judgment(self):
         for command in [
@@ -549,6 +574,15 @@ class JudgeTests(unittest.TestCase):
                     self.assertEqual(self.ruling(tool, {key: path}, cwd='/'), expected)
         (self.wt / 'creds').symlink_to(Path.home() / '.config/gh')
         self.assertEqual(self.ruling('Read', {'file_path': 'creds/hosts.yml'}), 'deny')
+        # Non-protected writes outside checkout reach the judge; shell profiles and SM credential DBs stay rule-denied.
+        self.assertEqual(self.ruling('Read', {'file_path': str(Path.home() / '.local/share/claude-sessions/mobile_devices.db')}), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'rule')
+        self.assertEqual(self.ruling(tin={'command': 'cat ~/.local/share/claude-sessions/mobile_devices.db'}), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'rule')
+        self.assertEqual(self.ruling('Write', {'file_path': str(Path.home() / '.zshrc'), 'content': 'x'}), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'rule')
+        self.assertEqual(self.ruling('Edit', {'file_path': '../outside.rs'}), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'judge')
         (self.wt / 'push.sh').write_text('git push --force origin main\n')
         result = self.decide(tin={'command': 'bash push.sh'}, cwd='/')
         self.assertEqual(result['permissionDecision'], 'deny')

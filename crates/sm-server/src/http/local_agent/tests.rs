@@ -685,3 +685,16 @@ async fn queue_identity_survives_storage_and_notify_cannot_cancel() {
     fs::write(profile, "changed after registration").unwrap();
     assert!(crate::queue::local_wall::validate(&queue_dir, "agent-a").is_err());
 }
+
+#[tokio::test]
+async fn verified_local_agent_can_query_local_model_status() {
+    let fixture = Fixture::new();
+    let app = router(fixture.state.clone());
+    let response = app
+        .oneshot(signed_request("agent-a", "GET", "/client/model", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_response(response).await;
+    assert!(body.get("model").is_some());
+}

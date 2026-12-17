@@ -88,8 +88,10 @@ fn policy(method: &str, route: &str) -> Option<Policy> {
             | "/t/{repo}/{number}"
             | "/bugs/{bug_id}"
             | "/bugs/{bug_id}/screenshot.png"
-            | "/usage/accounts",
+            | "/usage/accounts"
+            | "/client/model",
         ) => READ,
+        ("POST", "/client/model/load" | "/client/model/unload") => READ,
         (
             "POST",
             "/claims"

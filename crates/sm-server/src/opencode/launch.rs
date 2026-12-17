@@ -542,6 +542,10 @@ fn private_file(path: &Path) -> Result<File> {
 }
 
 fn host_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    host_write_inner(path, bytes, mode, true)
+}
+
+fn host_write_inner(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {
     if path.try_exists()? || path.is_symlink() {
         private_file(path)?;
     }
@@ -559,7 +563,9 @@ fn host_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     }
     file.set_len(0)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    if sync {
+        file.sync_all()?;
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
@@ -734,7 +740,10 @@ fn copy_tree(
         } else {
             0o600
         };
-        host_write(target, &fs::read(&path)?, mode)?;
+        // SDK node_modules contains thousands of disposable cached files;
+        // skipping per-file fsync avoids ~20s of APFS barriers on every launch
+        // while keeping identical symlink/hardlink/ownership checks.
+        host_write_inner(target, &fs::read(&path)?, mode, false)?;
     } else {
         bail!("plugin library contains a special file");
     }
