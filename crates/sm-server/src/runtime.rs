@@ -49,6 +49,15 @@ const CODEX_MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_INITIAL_BRIEF_READY_TIMEOUT: Duration = Duration::from_secs(10);
 // A resumed provider reloads its whole conversation before it takes input.
 const RESTORE_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// `agy` logs this when its composer attaches to a conversation.
+const AGY_CONVERSATION_OPEN_LOG_MARKER: &str = "Streaming conversation ";
+
+struct AgyStartupGate {
+    cli_log: PathBuf,
+    opens_at: Instant,
+}
+
+static AGY_STARTUP_GATES: OnceLock<Mutex<HashMap<String, AgyStartupGate>>> = OnceLock::new();
 const DEFAULT_INITIAL_BRIEF_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER_ANCHOR_SESSION: &str = "__sm_server_anchor";
 const DEFAULT_TMUX_BINARY: &str = "tmux";
@@ -990,6 +999,7 @@ impl TmuxRuntime {
 
         self.ensure_server_anchor()
             .map_err(pre_submit_never_started)?;
+        self.register_agy_startup_gate(spec);
 
         let create_result = if self.tmux_history_limit.is_some()
             || (self.socket_name.is_some() && self.tmux_native_scrollback)
@@ -1195,11 +1205,16 @@ impl TmuxRuntime {
         Ok(true)
     }
 
-    pub fn lock_session_input(&self, tmux_session: &str) -> Result<SessionInputGuard> {
-        let key = format!(
+    /// Process-wide registry key for one tmux session on this runtime's socket.
+    fn session_registry_key(&self, tmux_session: &str) -> String {
+        format!(
             "{}:{tmux_session}",
             self.socket_name.as_deref().unwrap_or("default")
-        );
+        )
+    }
+
+    pub fn lock_session_input(&self, tmux_session: &str) -> Result<SessionInputGuard> {
+        let key = self.session_registry_key(tmux_session);
         let lock = {
             let mut locks = SESSION_INPUT_LOCKS
                 .get_or_init(|| Mutex::new(HashMap::new()))
@@ -1638,6 +1653,9 @@ impl TmuxRuntime {
         let text = typeable_text(text);
         let text = text.as_ref();
         if provider.eq_ignore_ascii_case("agy") {
+            while self.agy_startup_conversation_pending(tmux_session) {
+                thread::sleep(Duration::from_millis(50));
+            }
             self.paste_bracketed_text(tmux_session, text)?;
         } else {
             self.send_text(tmux_session, text)?;
@@ -2263,7 +2281,67 @@ impl TmuxRuntime {
         Ok(models)
     }
 
+    /// Remember that the `agy` about to launch discards input until its startup
+    /// conversation opens.
+    ///
+    /// With `--remote-control`, `agy` draws a usable-looking composer, then
+    /// about two seconds later opens a fresh conversation that silently drops
+    /// any prompt submitted before it (sm#2821). The pane does not show the
+    /// switch, but the per-launch CLI log does. An operator's own `--log-file`
+    /// is not gated: it is not reset per launch, so old lines would match.
+    fn register_agy_startup_gate(&self, spec: &TmuxSessionSpec) {
+        if spec.provider != "agy" {
+            return;
+        }
+        let cli_log = (agy_args_enable_remote_control(&self.agy_args)
+            && !agy_args_specify_log_file(&self.agy_args))
+        .then(|| agy_cli_log_path(&spec.log_file, &spec.session_id))
+        .flatten();
+        let Ok(mut gates) = AGY_STARTUP_GATES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        else {
+            return;
+        };
+        let now = Instant::now();
+        gates.retain(|_, gate| now < gate.opens_at);
+        let key = self.session_registry_key(&spec.tmux_session);
+        match cli_log {
+            Some(cli_log) => {
+                // Open before the readiness wait gives up, so an `agy` that
+                // never opens a startup conversation still gets its prompt.
+                let opens_at = now + self.initial_brief_ready_timeout.mul_f64(0.8);
+                gates.insert(key, AgyStartupGate { cli_log, opens_at });
+            }
+            None => {
+                gates.remove(&key);
+            }
+        }
+    }
+
+    /// Whether a just-launched `agy` would still discard submitted input.
+    fn agy_startup_conversation_pending(&self, tmux_session: &str) -> bool {
+        let Some(Ok(mut gates)) = AGY_STARTUP_GATES.get().map(|gates| gates.lock()) else {
+            return false;
+        };
+        let key = self.session_registry_key(tmux_session);
+        let Some(gate) = gates.get(&key) else {
+            return false;
+        };
+        let pending = Instant::now() < gate.opens_at
+            && !fs::read(&gate.cli_log).is_ok_and(|log| {
+                String::from_utf8_lossy(&log).contains(AGY_CONVERSATION_OPEN_LOG_MARKER)
+            });
+        if !pending {
+            gates.remove(&key);
+        }
+        pending
+    }
+
     fn agy_composer_is_ready(&self, tmux_session: &str) -> bool {
+        if self.agy_startup_conversation_pending(tmux_session) {
+            return false;
+        }
         let Some(pane) = self.capture_pane_text(tmux_session) else {
             return false;
         };
@@ -7975,6 +8053,81 @@ if [ "$1" = 'list-panes' ]; then cat '{}'; else exit 0; fi
         assert!(cmd.contains("--log-file"));
         assert!(cmd.contains(expected_cli_log.to_string_lossy().as_ref()));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_input_waits_for_the_startup_conversation_to_open() {
+        let (tmux_binary, log_path, temp_dir) = fake_tmux_binary();
+        fs::write(
+            &tmux_binary,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+case "$1" in
+  display-message) echo 0 ;;
+  capture-pane) printf '────────────────────\n>\n────────────────────\n? for shortcuts\n' ;;
+  load-buffer) cat > /dev/null ;;
+esac
+exit 0
+"#,
+                log = log_path.display(),
+            ),
+        )
+        .unwrap();
+        let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+        runtime.tmux_binary = tmux_binary.display().to_string();
+        runtime.agy_args = vec!["--remote-control".to_owned()];
+        runtime.initial_brief_ready_timeout = Duration::from_secs(20);
+        let spec = |id: &str| TmuxSessionSpec {
+            session_id: id.to_owned(),
+            session_credential: None,
+            tmux_session: format!("sm-{id}"),
+            working_dir: temp_dir.to_string_lossy().into_owned(),
+            log_file: temp_dir.join(format!("{id}.log")),
+            provider: "agy".to_owned(),
+            initial_message: None,
+            force_initial_prompt_stdin: false,
+            claude_session_id: None,
+            model: None,
+            reasoning_effort: None,
+        };
+
+        // The composer is on screen, but agy has not opened its conversation.
+        let gated = spec("agygate1");
+        let cli_log = agy_cli_log_path(&gated.log_file, "agygate1").unwrap();
+        fs::write(&cli_log, "CLI ready for user input\n").unwrap();
+        runtime.register_agy_startup_gate(&gated);
+        assert!(!runtime.session_input_ready("sm-agygate1", "agy"));
+
+        let sender = {
+            let runtime = runtime.clone();
+            thread::spawn(move || runtime.send_input_for_provider("sm-agygate1", "agy", "Begin"))
+        };
+        thread::sleep(Duration::from_millis(300));
+        assert!(!fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("paste-buffer"));
+        fs::write(&cli_log, "] Streaming conversation cefdd691\n").unwrap();
+        assert!(sender.join().unwrap().unwrap());
+        assert!(fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("paste-buffer"));
+        assert!(runtime.session_input_ready("sm-agygate1", "agy"));
+
+        // Without the log line the gate opens before readiness times out.
+        runtime.initial_brief_ready_timeout = Duration::from_secs(2);
+        runtime.register_agy_startup_gate(&spec("agygate2"));
+        assert!(!runtime.session_input_ready("sm-agygate2", "agy"));
+        runtime
+            .wait_for_initial_brief_readiness("sm-agygate2", "agy")
+            .unwrap();
+
+        // Without remote control agy keeps early input, so nothing waits.
+        runtime.agy_args.clear();
+        runtime.register_agy_startup_gate(&spec("agygate3"));
+        assert!(runtime.session_input_ready("sm-agygate3", "agy"));
+        fs::remove_dir_all(&temp_dir).unwrap();
     }
 
     #[test]
