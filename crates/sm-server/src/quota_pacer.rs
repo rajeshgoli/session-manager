@@ -17,7 +17,9 @@
 //! The pacer holds (starts nothing, says why) without a current weekly
 //! meter, without a forecast, or while a published 5-hour meter is at
 //! [`SESSION_HOLD_PERCENT`] or above. A stale meter allows one launch when
-//! none is running: its run refreshes the meter for the next plan.
+//! none is running: its run refreshes the meter for the next plan. A meter
+//! scoped to a model family limits only launches that spend from it
+//! (sm#2827): other models neither need it nor refresh it.
 //!
 //! Between hourly ticks the pacer refills: when a launch ends, or every
 //! minute while a burn-by holds, it plans again with running launches
@@ -436,18 +438,59 @@ fn model_matches_scope(model: &str, scope: &str) -> bool {
     model == scope || model.contains(&scope) || scope.contains(&model)
 }
 
+/// Whether a launch of `model` spends from this window. Only Claude's scoped
+/// weekly window names a model family; agy's `3P` scope names the bucket
+/// every agy rotation model bills.
+fn window_charges(window_kind: &str, window_scope: Option<&str>, model: &str) -> bool {
+    match window_scope {
+        Some(scope) if window_kind == "weekly_scoped" => model_matches_scope(model, scope),
+        _ => true,
+    }
+}
+
+/// A model-scoped window that limits launches of the models it charges.
+struct ScopedLimit<'a> {
+    window: &'a UsageWindowReport,
+    /// Launches of those models this plan may still start.
+    room: usize,
+}
+
+impl ScopedLimit<'_> {
+    fn charges(&self, model: &str) -> bool {
+        window_charges(
+            &self.window.window_kind,
+            self.window.window_scope.as_deref(),
+            model,
+        )
+    }
+}
+
+/// The `models` that spend from the limit's window, for a note.
+fn charged_models(limit: &ScopedLimit, models: &[&str]) -> String {
+    models
+        .iter()
+        .copied()
+        .filter(|model| limit.charges(model))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn meter_age(window: &UsageWindowReport) -> String {
+    format!(
+        "{} {}m old",
+        window_name(window),
+        window.sample_age_seconds.unwrap_or(0) / 60
+    )
+}
+
 /// Per-seat points per hour of `model` in `budget`: `None` when the window
 /// does not charge `model` (a scoped window charges only models in its
 /// scope), `Some(None)` when it does but cannot price it. A model with no
 /// seat this week is scaled from the dearest seen one, recorded in
 /// `priced_from`.
 fn seat_rate(budget: &mut WindowBudget, provider: &str, model: &str) -> Option<Option<f64>> {
-    // Only Claude's scoped weekly window names a model family; agy's `3P`
-    // scope names the bucket every agy rotation model bills.
-    if let (Some(scope), "weekly_scoped") = (&budget.window_scope, budget.window_kind.as_str()) {
-        if !model_matches_scope(model, scope) {
-            return None;
-        }
+    if !window_charges(&budget.window_kind, budget.window_scope.as_deref(), model) {
+        return None;
     }
     Some(scaled_seat_rate(budget, provider, model))
 }
@@ -636,6 +679,14 @@ fn plan_account(
         ));
         return result;
     };
+    // Models the active targets may launch here, each once.
+    let mut models = Vec::<&str>::new();
+    for model in mine.iter().flat_map(|target| &target.rotations[provider]) {
+        if !models.contains(&model.as_str()) {
+            models.push(model);
+        }
+    }
+    let mut scoped_limits: Vec<ScopedLimit> = Vec::new();
     let session_hold = burn_by.map_or(SESSION_HOLD_PERCENT, |burn| burn.session_hold_percent);
     let mut stale: Vec<&UsageWindowReport> = Vec::new();
     if let Some(session) = session_kind(provider)
@@ -687,10 +738,10 @@ fn plan_account(
             .filter(|window| window.window_kind == "weekly_scoped" && window.window_scope.is_some())
             .copied()
             .collect::<Vec<_>>();
+        // Scoped windows with no budget hold the models they charge.
+        let mut unbudgeted = Vec::new();
         for window in std::iter::once(*weekly).chain(scoped) {
-            if window.stale && window.window_kind != weekly_kind {
-                stale.push(window);
-            }
+            let is_scoped = window.window_kind != weekly_kind;
             match window_budget(window, now) {
                 Ok(budget) => {
                     if budget.hours_to_reset < FINAL_RAMP_HOURS {
@@ -701,9 +752,33 @@ fn plan_account(
                         ));
                     }
                     result.windows.push(budget);
+                    if is_scoped && window.stale {
+                        scoped_limits.push(ScopedLimit { window, room: 1 });
+                    }
+                }
+                Err(reason) if is_scoped => {
+                    let limit = ScopedLimit { window, room: 0 };
+                    let held = charged_models(&limit, &models);
+                    unbudgeted.push(if held.is_empty() {
+                        format!("{reason}; no active target spends from it")
+                    } else {
+                        format!("{reason}; holding {held}")
+                    });
+                    scoped_limits.push(limit);
                 }
                 Err(reason) => result.reasons.push(reason),
             }
+        }
+        let all_held = !models.is_empty()
+            && models.iter().all(|model| {
+                scoped_limits
+                    .iter()
+                    .any(|limit| limit.room == 0 && limit.charges(model))
+            });
+        if all_held || !result.reasons.is_empty() {
+            result.reasons.extend(unbudgeted);
+        } else {
+            result.notes.extend(unbudgeted);
         }
         if !result.reasons.is_empty() {
             return result;
@@ -735,13 +810,7 @@ fn plan_account(
     if !stale.is_empty() && cap > 0 {
         let ages = stale
             .iter()
-            .map(|window| {
-                format!(
-                    "{} {}m old",
-                    window_name(window),
-                    window.sample_age_seconds.unwrap_or(0) / 60
-                )
-            })
+            .map(|window| meter_age(window))
             .collect::<Vec<_>>()
             .join(", ");
         // One launch refreshes the meter; while one runs, wait for it.
@@ -755,6 +824,25 @@ fn plan_account(
             result.notes.push(format!(
                 "stale meter ({ages}): waiting for a running launch to refresh it"
             ));
+        }
+    } else if cap > 0 {
+        // The same rule for a scoped meter, over its own models only.
+        for limit in scoped_limits.iter_mut().filter(|limit| limit.room > 0) {
+            let held = charged_models(limit, &models);
+            if held.is_empty() {
+                continue;
+            }
+            let age = meter_age(limit.window);
+            if flights.iter().any(|flight| limit.charges(&flight.model)) {
+                limit.room = 0;
+                result.notes.push(format!(
+                    "stale meter ({age}): holding {held}, waiting for a running launch to refresh it"
+                ));
+            } else {
+                result.notes.push(format!(
+                    "stale meter ({age}): at most one launch of {held}, which refreshes it"
+                ));
+            }
         }
     }
     if mine.is_empty() {
@@ -798,7 +886,19 @@ fn plan_account(
                 .or_default()
                 .entry(provider.to_owned())
                 .or_insert(0);
-            let model = rotation[*cursor % rotation.len()].clone();
+            // Pass over models a scoped meter holds. The cursor moves only
+            // with a later model, so a held one keeps its turn until then.
+            let Some(turn) = (0..rotation.len())
+                .map(|offset| (*cursor + offset) % rotation.len())
+                .find(|turn| {
+                    !scoped_limits
+                        .iter()
+                        .any(|limit| limit.room == 0 && limit.charges(&rotation[*turn]))
+                })
+            else {
+                continue;
+            };
+            let model = rotation[turn].clone();
             let mut points_per_hour = 0.0;
             if !burning && !untouched {
                 let costs = launch_costs(&mut result.windows, provider, &model, target.seats);
@@ -819,7 +919,7 @@ fn plan_account(
                         seats: target.seats,
                         points_per_hour: 0.0,
                     });
-                    *cursor = (*cursor + 1) % rotation.len();
+                    *cursor = (turn + 1) % rotation.len();
                     *lanes_used.entry(target.name.clone()).or_default() += 1;
                     continue;
                 }
@@ -828,7 +928,7 @@ fn plan_account(
                         "{}: no seat rate for {model} this week and no fitted price to scale; skipped",
                         target.name
                     ));
-                    *cursor = (*cursor + 1) % rotation.len();
+                    *cursor = (turn + 1) % rotation.len();
                     let skips = unpriced.entry(target.name.clone()).or_default();
                     *skips += 1;
                     if *skips < rotation.len() {
@@ -855,6 +955,12 @@ fn plan_account(
                 }
                 points_per_hour = costs[0].1;
             }
+            for limit in scoped_limits
+                .iter_mut()
+                .filter(|limit| limit.charges(&model))
+            {
+                limit.room -= 1;
+            }
             result.launches.push(PlannedLaunch {
                 target: target.name.clone(),
                 account_key: account.account_key.clone(),
@@ -863,7 +969,7 @@ fn plan_account(
                 seats: target.seats,
                 points_per_hour,
             });
-            *cursor = (*cursor + 1) % rotation.len();
+            *cursor = (turn + 1) % rotation.len();
             *lanes_used.entry(target.name.clone()).or_default() += 1;
             if target
                 .lane_cap(burning)
