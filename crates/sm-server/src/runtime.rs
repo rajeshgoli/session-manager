@@ -1668,6 +1668,7 @@ impl TmuxRuntime {
             else {
                 return false;
             };
+            let pane = claude_pane_without_side_art(&pane);
             if claude_composer_rows(&pane).is_none() {
                 return false;
             }
@@ -1700,6 +1701,7 @@ impl TmuxRuntime {
                 .capture_pane_text(tmux_session)
                 .zip(self.pane_cursor_position(tmux_session))
                 .and_then(|(pane, (_, cursor_y))| {
+                    let pane = claude_pane_without_side_art(&pane);
                     if claude_composer_rows(&pane).is_none() {
                         return Some(false);
                     }
@@ -2598,7 +2600,8 @@ impl TmuxRuntime {
     }
 
     fn claude_empty_composer_pane(&self, tmux_session: &str) -> Option<String> {
-        let pane = self.capture_pane_text(tmux_session)?;
+        let captured = self.capture_pane_text(tmux_session)?;
+        let pane = claude_pane_without_side_art(&captured);
         if !claude_composer_layout_is_candidate(&pane) {
             return None;
         }
@@ -2609,7 +2612,7 @@ impl TmuxRuntime {
         let composer = pane.lines().nth(cursor_y)?.trim_start();
         if claude_composer_has_inline_text(composer) {
             let styled_pane = self.capture_pane_styled_text(tmux_session)?;
-            if !claude_capture_frames_match(&pane, &styled_pane) {
+            if !claude_capture_frames_match(&captured, &styled_pane) {
                 return None;
             }
             let styled_line = styled_pane.lines().nth(cursor_y)?;
@@ -2620,7 +2623,7 @@ impl TmuxRuntime {
         }
         let confirmed_cursor = self.pane_cursor_position(tmux_session)?;
         let confirmed_pane = self.capture_pane_text(tmux_session)?;
-        if confirmed_cursor != (cursor_x, cursor_y) || confirmed_pane != pane {
+        if confirmed_cursor != (cursor_x, cursor_y) || confirmed_pane != captured {
             return None;
         }
         Some(confirmed_pane)
@@ -3410,11 +3413,13 @@ fn claude_composer_has_inline_text(line: &str) -> bool {
 /// Prove that nonempty text after Claude's prompt is a dim UI suggestion, not a
 /// user draft whose caret happens to be at the prompt prefix. The styled capture
 /// must render exactly the same text as the plain capture, and every non-space
-/// suggestion character must be under SGR 2 (dim) styling.
+/// suggestion character must be under SGR 2 (dim) styling. `plain_line` may be
+/// cut short by `claude_pane_without_side_art`; only that much is compared.
 fn claude_styled_composer_has_dim_suggestion(plain_line: &str, styled_line: &str) -> bool {
-    let Some(cells) = ansi_visible_cells(styled_line) else {
+    let Some(mut cells) = ansi_visible_cells(styled_line) else {
         return false;
     };
+    cells.truncate(plain_line.chars().count());
     if cells.iter().map(|(ch, _)| ch).collect::<String>() != plain_line {
         return false;
     }
@@ -3647,15 +3652,63 @@ fn composer_holds_text(composer: &str, text: &str) -> bool {
     composer.ends_with(&tail)
 }
 
+/// Claude draws the `/buddy` pet to the right of its composer, on the same
+/// rows. Read as composer text, the pet makes an empty composer look typed in
+/// and hides the divider, so nothing is ever delivered (#2823). The divider is
+/// as wide as the composer: cut the composer rows and the divider there.
+fn claude_pane_without_side_art(pane: &str) -> Cow<'_, str> {
+    let lines = pane.split('\n').collect::<Vec<_>>();
+    let Some(start) = lines.iter().rposition(|line| {
+        let line = line.trim_start();
+        line.starts_with('❯') || line.starts_with('>')
+    }) else {
+        return Cow::Borrowed(pane);
+    };
+    let Some((end, width)) = (start + 1..lines.len())
+        .find(|index| {
+            claude_composer_footer_divider(lines[*index])
+                || claude_divider_width_beside_art(lines[*index]).is_some()
+        })
+        .and_then(|end| Some((end, claude_divider_width_beside_art(lines[end])?)))
+    else {
+        return Cow::Borrowed(pane);
+    };
+    Cow::Owned(
+        lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| {
+                if !(start..=end).contains(&index) {
+                    return (*line).to_owned();
+                }
+                let composer = line.chars().take(width).collect::<String>();
+                // Keep the no-break space Claude puts after its prompt glyph.
+                composer.trim_end_matches(' ').to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// The width of a composer divider that has art to its right: a long rule from
+/// the first column, a gap, then anything. Claude indents drafts and output, so
+/// neither can start a rule in the first column.
+fn claude_divider_width_beside_art(line: &str) -> Option<usize> {
+    let width = line.chars().take_while(|ch| is_claude_rule(*ch)).count();
+    let beside = line.chars().skip(width).collect::<String>();
+    (width >= 20 && beside.starts_with("  ") && !beside.trim().is_empty()).then_some(width)
+}
+
+fn is_claude_rule(ch: char) -> bool {
+    matches!(ch, '-' | '─' | '━' | '═' | '╌' | '╍')
+}
+
 fn claude_composer_footer_divider(line: &str) -> bool {
     let non_whitespace = line
         .chars()
         .filter(|ch| !ch.is_whitespace())
         .collect::<Vec<_>>();
-    non_whitespace.len() >= 3
-        && non_whitespace
-            .iter()
-            .all(|ch| matches!(ch, '-' | '─' | '━' | '═' | '╌' | '╍'))
+    non_whitespace.len() >= 3 && non_whitespace.iter().all(|ch| is_claude_rule(*ch))
 }
 
 fn claude_line_indicates_main_thread_activity(line: &str) -> bool {
@@ -5672,6 +5725,104 @@ esac
         assert_eq!(output, ">\n");
         let log = fs::read_to_string(log_path).unwrap();
         assert!(log.contains("capture-pane -p -S -1 -t sm-test"));
+    }
+
+    /// A Claude 2.1.348 pane with the `/buddy` pet beside the composer, as tmux
+    /// captures it. `composer` is the composer's rows as plain and styled text.
+    fn buddy_panes(composer: &[(&str, &str)]) -> (String, String) {
+        let rule = "─".repeat(60);
+        let mut plain = format!(
+            "✻ Churned for 4m 36s · done 9:53 PM{0}│ owl. │\n{0:64}|\\/*\\/|\n{1} sm-2821 ─   .-----.\n",
+            "",
+            "─".repeat(50),
+        );
+        let mut styled = format!(
+            "✻ Churned for 4m 36s · done 9:53 PM\u{1b}[38;5;114m│\u{1b}[39m \u{1b}[3mowl.\u{1b}[0m \u{1b}[38;5;114m│\u{1b}[39m\n{0:64}\u{1b}[38;5;114m|\\/*\\/|\u{1b}[39m\n\u{1b}[38;5;244m{1} sm-2821 ─\u{1b}[39m   \u{1b}[38;5;114m.-----.\u{1b}[39m\n",
+            "",
+            "─".repeat(50),
+        );
+        for (text, text_styled) in composer {
+            let pad = " ".repeat(62 - text.chars().count());
+            plain.push_str(&format!("{text}{pad}((×)v(×))\n"));
+            styled.push_str(&format!(
+                "{text_styled}{pad}\u{1b}[38;5;114m((×)v(×))\u{1b}[39m\n"
+            ));
+        }
+        plain.push_str(&format!(
+            "{rule}  (\\\u{a0}'\u{a0}'\u{a0}/)\n  Opus 5.5  [███░░░] 22%{0:40}`-m-m-´\n  ⏵⏵ auto mode on (shift+tab to cycle){0:26}Greenhouse\n",
+            ""
+        ));
+        styled.push_str(&format!(
+            "\u{1b}[38;5;244m{rule}\u{1b}[39m  \u{1b}[38;5;114m(\\\u{a0}'\u{a0}'\u{a0}/)\u{1b}[39m\n  Opus 5.5  [███░░░] 22%{0:40}`-m-m-´\n  ⏵⏵ auto mode on (shift+tab to cycle){0:26}Greenhouse\n",
+            ""
+        ));
+        (plain, styled)
+    }
+
+    /// #2823: the pet shares the composer's rows, so it read as typed text and
+    /// held every wake and first brief.
+    #[cfg(unix)]
+    #[test]
+    fn claude_input_readiness_ignores_the_buddy_beside_the_composer() {
+        let (tmux_binary, _log_path, temp_dir) = fake_tmux_binary();
+        let dir = temp_dir.display();
+        fs::write(
+            &tmux_binary,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "-L" ]; then shift 2; fi
+case "$1 $*" in
+  capture-pane*' -e '*) cat "{dir}/styled" ;;
+  capture-pane*) cat "{dir}/plain" ;;
+  display-message*) cat "{dir}/cursor" ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        let mut runtime = TmuxRuntime::from_config(&RustCoreConfig::default());
+        runtime.tmux_binary = tmux_binary.display().to_string();
+        let ready = |composer: &[(&str, &str)], cursor: &str| {
+            let (plain, styled) = buddy_panes(composer);
+            fs::write(temp_dir.join("plain"), plain).unwrap();
+            fs::write(temp_dir.join("styled"), styled).unwrap();
+            fs::write(temp_dir.join("cursor"), cursor).unwrap();
+            runtime.session_input_ready("sm-test", "claude")
+        };
+
+        assert!(ready(&[("❯\u{a0}", "❯\u{a0}")], "2,3\n"));
+        let suggestion = "❯\u{a0}Try \"fix typecheck errors\"";
+        let dim = "❯\u{a0}\u{1b}[2mTry \"fix typecheck errors\"\u{1b}[0m";
+        assert!(ready(&[(suggestion, dim)], "2,3\n"));
+
+        // A real draft still holds delivery, even with the cursor moved home.
+        assert!(!ready(&[(suggestion, suggestion)], "2,3\n"));
+        assert!(!ready(&[(suggestion, dim)], "29,3\n"));
+        assert!(!ready(
+            &[("❯\u{a0}one", "❯\u{a0}one"), ("  two", "  two")],
+            "5,4\n"
+        ));
+    }
+
+    #[test]
+    fn claude_composer_beside_the_buddy_still_shows_an_unsubmitted_draft() {
+        let (pane, _) = buddy_panes(&[
+            ("❯\u{a0}Read the handoff note first,", ""),
+            ("  then continue the work.", ""),
+        ]);
+        assert!(claude_composer_rows(&pane).is_none());
+        let pane = claude_pane_without_side_art(&pane);
+        assert!(claude_composer_holds_text(
+            &pane,
+            4,
+            "Read the handoff note first, then continue the work."
+        ));
+
+        // Without art, or with a short rule, the pane is left as it was.
+        let dashes = "❯ list\n-----  two\n";
+        for pane in [HELD_HANDOFF_PANE, dashes] {
+            assert_eq!(claude_pane_without_side_art(pane), pane);
+        }
     }
 
     #[test]
