@@ -674,6 +674,178 @@ fn a_scoped_window_that_cannot_price_its_model_holds_the_launch() {
         .any(|n| n.contains("no seat rate for claude-fable-5-2")));
 }
 
+const SONNET: &str = "claude-sonnet-5-5";
+const FABLE: &str = "claude-fable-5-2";
+
+/// Both meters, both models at 0.01 pts/h a seat: the pace fits 7 seats.
+fn sonnet_and_fable_meters() -> (UsageWindowReport, UsageWindowReport) {
+    let mut fable = weekly(&[(FABLE, 0.24)]);
+    fable.window_kind = "weekly_scoped".to_owned();
+    fable.window_scope = Some("Fable".to_owned());
+    (weekly(&[(SONNET, 0.24), (FABLE, 0.24)]), fable)
+}
+
+fn aged(mut window: UsageWindowReport) -> UsageWindowReport {
+    window.stale = true;
+    window.sample_age_seconds = Some(1811 * 60);
+    window
+}
+
+fn flight_on(model: &str) -> InFlight {
+    InFlight {
+        model: model.to_owned(),
+        ..flight("rounds")
+    }
+}
+
+/// One plan of target `rounds`: the account, and its launches by model.
+fn plan_rounds(
+    windows: Vec<UsageWindowReport>,
+    rotation: &[&str],
+    flights: &[InFlight],
+) -> (AccountPlan, usize, usize) {
+    let plan = plan(
+        &report(windows, &[]),
+        &[target("rounds", rotation, 1)],
+        flights,
+        at(NOW),
+    );
+    let account = plan.accounts[0].clone();
+    let count = |model: &str| account.launches.iter().filter(|l| l.model == model).count();
+    let (sonnet, fable) = (count(SONNET), count(FABLE));
+    (account, sonnet, fable)
+}
+
+fn has_note(account: &AccountPlan, parts: &[&str]) -> bool {
+    account
+        .notes
+        .iter()
+        .any(|note| parts.iter().all(|part| note.contains(part)))
+}
+
+#[test]
+fn a_stale_scoped_meter_leaves_other_models_alone() {
+    // sm#2827: Sonnet never refreshes the Fable meter, so that meter going
+    // stale must not limit a Sonnet-only target.
+    let (all, fable) = sonnet_and_fable_meters();
+    let windows = vec![all, aged(fable)];
+    let (account, sonnet, _) = plan_rounds(windows.clone(), &[SONNET], &[]);
+    assert_eq!(sonnet, 7);
+    assert!(!has_note(&account, &["stale meter"]), "{:?}", account.notes);
+    let (account, sonnet, _) = plan_rounds(windows, &[SONNET], &[flight_on(SONNET)]);
+    assert_eq!(sonnet, 6);
+    assert!(!has_note(&account, &["stale meter"]), "{:?}", account.notes);
+}
+
+#[test]
+fn a_stale_scoped_meter_allows_its_own_models_one_launch() {
+    let (all, fable) = sonnet_and_fable_meters();
+    let windows = vec![all, aged(fable)];
+    let (account, _, fable) = plan_rounds(windows.clone(), &[FABLE], &[]);
+    assert_eq!(fable, 1);
+    assert!(has_note(
+        &account,
+        &[
+            "weekly_scoped (Fable) 1811m old",
+            "at most one launch",
+            FABLE
+        ]
+    ));
+    // A running Fable launch will refresh the meter: wait for it.
+    let (account, _, fable) = plan_rounds(windows.clone(), &[FABLE], &[flight_on(FABLE)]);
+    assert_eq!(fable, 0);
+    assert!(has_note(
+        &account,
+        &["weekly_scoped (Fable) 1811m old", "waiting", FABLE]
+    ));
+    // A running Sonnet launch will not, so Fable still gets its one.
+    let (_, _, fable) = plan_rounds(windows, &[FABLE], &[flight_on(SONNET)]);
+    assert_eq!(fable, 1);
+}
+
+#[test]
+fn a_stale_scoped_meter_holds_only_its_models_in_a_mixed_rotation() {
+    let (all, fable) = sonnet_and_fable_meters();
+    let windows = vec![all, aged(fable)];
+    let (account, sonnet, fable) = plan_rounds(windows.clone(), &[SONNET, FABLE], &[]);
+    assert_eq!((sonnet, fable), (6, 1));
+    assert!(has_note(&account, &["at most one launch", FABLE]));
+    assert!(!has_note(&account, &["stale meter", SONNET]));
+    let (account, sonnet, fable) =
+        plan_rounds(windows.clone(), &[SONNET, FABLE], &[flight_on(FABLE)]);
+    assert_eq!((sonnet, fable), (6, 0));
+    assert!(has_note(&account, &["waiting", FABLE]));
+
+    // Fable keeps its turn when the launch after it does not start either.
+    let mut rounds = target("rounds", &[FABLE, SONNET], 1);
+    rounds.lanes = Some(1);
+    let held = plan(
+        &report(windows, &[]),
+        &[rounds],
+        &[flight_on(FABLE)],
+        at(NOW),
+    );
+    assert!(held.accounts[0].launches.is_empty());
+    assert_eq!(
+        held.cursors["rounds"].get("claude").copied().unwrap_or(0),
+        0
+    );
+}
+
+#[test]
+fn a_stale_account_meter_limits_every_model() {
+    let (all, fable) = sonnet_and_fable_meters();
+    let session = window("session_5h", None, 10.0, None);
+    for windows in [
+        vec![aged(all.clone()), fable.clone()],
+        vec![all.clone(), fable.clone(), aged(session)],
+        vec![aged(all), aged(fable)],
+    ] {
+        for rotation in [&[SONNET][..], &[FABLE][..], &[SONNET, FABLE][..]] {
+            let (account, sonnet, fable) = plan_rounds(windows.clone(), rotation, &[]);
+            assert_eq!(sonnet + fable, 1, "{rotation:?}");
+            assert!(has_note(&account, &["stale meter", "at most one launch"]));
+            for running in [SONNET, FABLE] {
+                let (account, sonnet, fable) =
+                    plan_rounds(windows.clone(), rotation, &[flight_on(running)]);
+                assert_eq!(sonnet + fable, 0, "{rotation:?} with {running} running");
+                assert!(has_note(&account, &["stale meter", "waiting"]));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_scoped_meter_without_a_budget_holds_only_its_models() {
+    let (all, fable) = sonnet_and_fable_meters();
+    let mut no_forecast = fable.clone();
+    no_forecast.projection = None;
+    let mut already_reset = fable;
+    already_reset.resets_at = "2026-11-30T00:00:00Z".to_owned();
+    for (scoped, why) in [
+        (no_forecast, "no forecast yet"),
+        (already_reset, "already reset"),
+    ] {
+        let windows = vec![all.clone(), scoped];
+        let (account, sonnet, _) = plan_rounds(windows.clone(), &[SONNET], &[]);
+        assert_eq!((account.status.as_str(), sonnet), ("spending", 7), "{why}");
+        let (_, sonnet, _) = plan_rounds(windows.clone(), &[SONNET], &[flight_on(SONNET)]);
+        assert_eq!(sonnet, 6, "{why}");
+
+        for flights in [vec![], vec![flight_on(FABLE)]] {
+            let (account, sonnet, fable) = plan_rounds(windows.clone(), &[SONNET, FABLE], &flights);
+            assert_eq!((sonnet, fable), (7 - flights.len(), 0), "{why}");
+            assert!(has_note(&account, &["weekly_scoped (Fable)", why, FABLE]));
+
+            // Every model held: the account holds and says why, as before.
+            let (account, _, fable) = plan_rounds(windows.clone(), &[FABLE], &flights);
+            assert_eq!((account.status.as_str(), fable), ("holding", 0), "{why}");
+            assert!(account.reasons[0].contains(why));
+            assert!(account.reasons[0].contains(FABLE));
+        }
+    }
+}
+
 #[test]
 fn paused_targets_and_other_providers_are_left_alone() {
     let mut paused = target("rounds", &["claude-opus-5-5"], 1);
