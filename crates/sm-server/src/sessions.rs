@@ -19440,6 +19440,12 @@ impl SessionRecord {
             || completion_status_is_retired(self.completion_status.as_deref())
     }
 
+    /// True while a provisional launch record is still preparing its runtime
+    /// and tmux windows, before the terminal is attachable.
+    pub(crate) fn is_starting(&self) -> bool {
+        !self.is_stopped() && self.status == "starting"
+    }
+
     /// Retired or killed by an operator or the agent itself. Unlike a plain
     /// stop (a crash, a provider exit, a codex-fork shutdown event), this is
     /// the end of the seat's work, not a pause before `sm restore`.

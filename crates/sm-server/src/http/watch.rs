@@ -273,6 +273,11 @@ pub(super) fn watch_state(state: &AppState, params: &WatchParams) -> Result<Valu
         config,
         now,
     };
+    let starting_since: BTreeMap<&str, &str> = records
+        .iter()
+        .filter(|record| record.is_starting())
+        .map(|record| (record.id.as_str(), record.created_at.as_str()))
+        .collect();
     for entry in tree_order(&listed) {
         if top_level && entry.depth > 0 {
             continue;
@@ -280,12 +285,17 @@ pub(super) fn watch_state(state: &AppState, params: &WatchParams) -> Result<Valu
         let v = &listed[entry.index];
         let id = s(v, "id");
         let obligation = obligations.get(id);
-        let state = match display_state(v, obligation) {
-            _ if s(v, "status") == "stopped" => "stopped",
-            "working" | "thinking" => "working",
-            "waiting" => "waiting",
-            "stopped" => "stopped",
-            _ => "idle",
+        let is_starting = starting_since.contains_key(id);
+        let state = if is_starting {
+            "starting"
+        } else {
+            match display_state(v, obligation) {
+                _ if s(v, "status") == "stopped" => "stopped",
+                "working" | "thinking" => "working",
+                "waiting" => "waiting",
+                "stopped" => "stopped",
+                _ => "idle",
+            }
         };
         let field = |key: &str| obligation.map_or_else(|| json!([]), |o| o[key].clone());
         // Closed/released work remains useful context when deciding to retire an agent.
@@ -311,23 +321,29 @@ pub(super) fn watch_state(state: &AppState, params: &WatchParams) -> Result<Valu
             let value = s(v, key);
             (!value.is_empty()).then(|| value.to_owned())
         };
-        let activity_since = launch.get(id).and_then(|l| l.since(state)).or_else(|| {
-            (state != "working")
-                .then(|| optional("last_activity"))
-                .flatten()
-        });
+        let activity_since = if let Some(&created) = starting_since.get(id) {
+            Some(created.to_owned())
+        } else {
+            launch.get(id).and_then(|l| l.since(state)).or_else(|| {
+                (state != "working")
+                    .then(|| optional("last_activity"))
+                    .flatten()
+            })
+        };
         // Commands the agent left running outside the queue (sm#2412);
         // a shell job is already among its jobs.
-        let background: Vec<Value> = (state != "working" && state != "stopped")
-            .then(|| crate::agent_memory_guard::background_jobs(id))
-            .flatten()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|job| job.shell_job_id.is_none())
-            .filter_map(|job| serde_json::to_value(job).ok())
-            .collect();
+        let background: Vec<Value> =
+            (state != "working" && state != "starting" && state != "stopped")
+                .then(|| crate::agent_memory_guard::background_jobs(id))
+                .flatten()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|job| job.shell_job_id.is_none())
+                .filter_map(|job| serde_json::to_value(job).ok())
+                .collect();
         let background_agents = running_background_agents(v);
         let mut with_background = v.clone();
+        with_background["starting"] = json!(is_starting);
         with_background["background_agents"] = json!(background_agents);
         with_background["background_jobs"] = json!(background);
         let (facts, attention) = agent_facts(
@@ -655,10 +671,13 @@ fn agent_facts(
     } = context;
     let now = *now;
     let stopped = s(session, "status") == "stopped";
+    let starting = !stopped && session["starting"].as_bool().unwrap_or(false);
     let working = matches!(s(session, "activity_state"), "working" | "thinking");
     let parked = s(session, "activity_state").starts_with("parked:");
     let agent_state = if stopped {
         "stopped"
+    } else if starting {
+        "starting"
     } else if working {
         "working"
     } else if parked {
@@ -933,7 +952,14 @@ fn agent_facts(
             |row| json!({"at": row.completed_at, "text": row.text, "read": row.read_at.is_some()}),
         );
     let note = notes.get(s(session, "id"));
-    let facts = json!({"agent": {"state": agent_state, "since": activity_since, "text": parked.then(|| s(session, "activity_state"))},
+    let agent_text = if starting {
+        Some("Starting…")
+    } else if parked {
+        Some(s(session, "activity_state"))
+    } else {
+        None
+    };
+    let facts = json!({"agent": {"state": agent_state, "since": activity_since, "text": agent_text},
         "jobs": job_facts, "background": background.len() + background_agents.len(), "you": you, "finished": finished,
         "note": note.map_or(Value::Null, |note| json!({"text": note.text, "at": note.at}))});
     let last = s(session, "last_activity");
@@ -944,7 +970,8 @@ fn agent_facts(
     let waiting_long = oldest_wait.is_some_and(|at| old_enough(at, now, threshold));
     let review_long = review_since.is_some_and(|at| old_enough(at, now, threshold));
     // A pinned note says why the agent waits, so it is not stalled.
-    let idle_with_claim = !working
+    let idle_with_claim = !starting
+        && !working
         && !parked
         && running.is_empty()
         && pending.is_empty()
@@ -985,7 +1012,8 @@ fn agent_facts(
             .min()
             .unwrap_or("");
         ("waiting_long", json!(reason), earliest.to_owned())
-    } else if working
+    } else if starting
+        || working
         || !running.is_empty()
         || !background.is_empty()
         || !background_agents.is_empty()

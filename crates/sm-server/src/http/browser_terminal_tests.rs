@@ -448,3 +448,69 @@ async fn browser_terminal_authenticated_websocket_echoes_input_and_detaches() {
     .unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn starting_local_agent_reports_starting_and_defers_browser_attach() {
+    let mut config = google_auth_config();
+    config.cloudflare_access = cloudflare_access_config().cloudflare_access;
+    config.mobile_terminal.enabled = true;
+    let state_file = write_session_state("localstart1", "starting");
+    // Give the provisional opencode session its binding so it is live, not stopped.
+    let mut raw: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    raw["sessions"][0]["provider"] = json!("opencode");
+    raw["sessions"][0]["opencode"] = json!({
+        "port": 18500,
+        "state_dir": "/tmp/localstart1",
+        "version": "1.17.9",
+        "model_base_url": "http://127.0.0.1:8000/v1"
+    });
+    fs::write(&state_file, serde_json::to_vec(&raw).unwrap()).unwrap();
+    config.paths.state_file = state_file;
+    let state = AppState::new(config);
+    seed_cloudflare_access_jwks(&state);
+    let owner =
+        test_browser_access_assertion("sm-browser-aud", "rajeshgoli@gmail.com", 4_102_444_800);
+
+    // Watch state projects the provisional launch as `starting` in the moving section.
+    let watch = router(state.clone())
+        .oneshot(browser_terminal_request(
+            Method::GET,
+            "/watch/state",
+            Some(&owner),
+            "https://sm.example.com",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(watch.status(), StatusCode::OK);
+    let watch_body = response_json(watch).await.1;
+    let row = watch_body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "localstart1")
+        .expect("localstart1 in /watch/state");
+    assert_eq!(row["state"], "starting");
+    assert_eq!(row["facts"]["agent"]["state"], "starting");
+    assert_eq!(row["attention"]["section"], "moving");
+
+    // Browser attach ticket returns 503 while starting rather than attaching a missing tmux session.
+    let ticket = router(state.clone())
+        .oneshot(browser_terminal_request(
+            Method::POST,
+            "/client/sessions/localstart1/browser-attach-ticket",
+            Some(&owner),
+            "https://sm.example.com",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ticket.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let ticket_body = response_json(ticket).await.1;
+    assert_eq!(ticket_body["detail"], "Session is still starting");
+
+    // Attach descriptor explicitly reports starting and not yet attachable.
+    let record = state.session_store.get_session("localstart1").unwrap().unwrap();
+    let attach = attach_descriptor_payload(record);
+    assert_eq!(attach["attach_supported"], false);
+    assert_eq!(attach["lifecycle_state"], "starting");
+    assert_eq!(attach["message"], "Session is still starting");
+}

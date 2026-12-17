@@ -617,7 +617,9 @@ mod tests {
             egress_port: 18700,
         };
         register(&state_dir, "launch", spec.clone()).unwrap();
-        let outside = root.join("forbidden-write");
+        // Under Option D, Seatbelt allows user-home workspaces while kernel-denying
+        // protected shell profiles and immutable agent/service state.
+        let outside = root.join(".zshrc");
         let script = format!(
             "[[ $CLAUDE_SESSION_MANAGER_ID == launch ]] || exit 10\n\
              [[ $SM_API_URL == http://127.0.0.1:18600 ]] || exit 11\n\

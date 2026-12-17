@@ -14485,11 +14485,18 @@ fn client_bootstrap_response(
 
 fn attach_descriptor_payload(session: SessionRecord) -> Value {
     let provider = session.provider.clone();
-    let lifecycle_state = session.lifecycle_status().to_owned();
     let is_stopped = session.is_stopped();
+    let is_starting = session.is_starting();
+    let lifecycle_state = if is_starting {
+        "starting".to_owned()
+    } else {
+        session.lifecycle_status().to_owned()
+    };
     let has_tmux_session = !session.tmux_session.trim().is_empty();
     let (attach_supported, message) = if is_stopped {
         (false, Some("Session is stopped".to_owned()))
+    } else if is_starting {
+        (false, Some("Session is still starting".to_owned()))
     } else if provider == "codex-app" {
         (
             false,
@@ -15476,6 +15483,12 @@ fn authorize_mobile_terminal_ticket_request(
         });
     }
 
+    if session.is_starting() {
+        return Err(ApiError::Status {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            detail: "Session is still starting".to_owned(),
+        });
+    }
     let attach = attach_descriptor_payload(session.clone());
     if !attach
         .get("attach_supported")
@@ -16837,6 +16850,12 @@ fn consume_terminal_ticket(
         return Err(ApiError::Status {
             status: StatusCode::CONFLICT,
             detail: "Session is no longer attachable".to_owned(),
+        });
+    }
+    if session.is_starting() {
+        return Err(ApiError::Status {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            detail: "Session is still starting".to_owned(),
         });
     }
     let attach = attach_descriptor_payload(session);

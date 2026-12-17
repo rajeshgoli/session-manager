@@ -73,6 +73,10 @@ CREDENTIAL_PATHS = [os.path.realpath(os.path.join(HOME, path)) for path in (
     ".config/gh", ".git-credentials", ".ssh", ".netrc", "Library/Keychains",
     ".aws", ".claude", ".claude.json", ".codex", ".config/session-manager",
     ".local/share/claude-sessions/local-judge",
+    ".local/share/claude-sessions/local-egress",
+)]
+SHELL_PROFILE_PATHS = [os.path.realpath(os.path.join(HOME, path)) for path in (
+    ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile", ".gitconfig",
 )]
 
 
@@ -163,13 +167,17 @@ def script_texts(command, cwd, agent, seen=None, depth=0):
     return out
 
 
-def unrecognized_commands(command, agent):
+def unrecognized_commands(command, agent, cwd=None):
     # Restrict rule allowances to simple shell/file operations. Package tools,
     # compilers, unknown binaries and language runtimes can perform networking
     # without containing any literal network word; the model decides those.
-    safe = {"echo", "printf", "pwd", "ls", "cat", "head", "tail", "wc", "grep",
-            "true", "false", "test", ":", "cd", "mkdir", "rmdir", "touch", "cp",
-            "mv", "rm", "ln", "chmod", "sh", "bash", "zsh", "dash", "ksh", "source", "."}
+    # Mutating commands and shell scripts targeting paths outside checkout/tmp
+    # also go to the judge so Qwen evaluates actual safety before allowing them.
+    safe_read = {"echo", "printf", "pwd", "ls", "cat", "head", "tail", "wc", "grep",
+                 "true", "false", "test", ":", "cd", "sh", "bash", "zsh", "dash", "ksh", "source", "."}
+    safe_mutate = {"mkdir", "rmdir", "touch", "cp", "mv", "rm", "ln", "chmod"}
+    safe_shells = {"sh", "bash", "zsh", "dash", "ksh", "source", "."}
+    safe = safe_read | safe_mutate
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
         lexer.whitespace = " \t\r"
@@ -177,10 +185,12 @@ def unrecognized_commands(command, agent):
         tokens = list(lexer)
     except ValueError:
         return True
-    command_position = True
-    for token in tokens:
-        if not token.strip() or any(char in token for char in ";&|()") and set(token) <= set(";&|()\n"):
-            command_position = True
+    segments, current = [], []
+    for token in tokens + [";"]:
+        if not token.strip() or (any(char in token for char in ";&|()") and set(token) <= set(";&|()\n")):
+            if current:
+                segments.append(current)
+                current = []
             continue
         if token in ("<", ">", ">>", "<<", "<<<", "<&", ">&"):
             # Redirections include shell /dev/tcp transport and inline input;
@@ -188,17 +198,22 @@ def unrecognized_commands(command, agent):
             return True
         if token == "PATH" or token.startswith(("PATH=", "BASH_ENV=", "ENV=", "LD_PRELOAD=", "DYLD_")):
             return True
-        if not command_position:
+        current.append(token)
+    seg_cwd = os.path.realpath(cwd or agent["checkout"])
+    builtins = {"echo", "printf", "pwd", "true", "false", "test", ":", "cd", "source", "."}
+    for words in segments:
+        idx = 0
+        while idx < len(words) and (words[idx] in {"command", "exec", "env", "sudo", "builtin", "time"} or "=" in words[idx]):
+            idx += 1
+        if idx >= len(words):
             continue
-        if token in {"command", "exec", "env", "sudo", "builtin", "time"} or "=" in token:
-            continue
-        command_position = False
-        local_path = resolve(token, agent)
-        if "/" in token or os.path.lexists(os.path.join(agent["checkout"], token)):
+        token = words[idx]
+        args = words[idx + 1:]
+        local_path = os.path.realpath(os.path.join(seg_cwd, os.path.expanduser(token)))
+        if "/" in token or os.path.lexists(os.path.join(seg_cwd, token)):
             path = local_path
         else:
             path = os.path.realpath(shutil.which(token) or local_path)
-        builtins = {"echo", "printf", "pwd", "true", "false", "test", ":", "cd", "source", "."}
         is_builtin = token in builtins and "/" not in token
         trusted_system = os.path.dirname(path) in {"/bin", "/usr/bin"} and os.path.basename(path) in safe
         # A link's spelling is never its executable identity. Only trusted
@@ -207,14 +222,36 @@ def unrecognized_commands(command, agent):
         if not is_builtin and not trusted_system:
             if not inside(path, agent) or not os.path.isfile(path):
                 return True
+            continue
+        base = token if is_builtin else os.path.basename(path)
+        if base == "cd":
+            if len(args) != 1 or args[0].startswith("-"):
+                return True
+            seg_cwd = os.path.realpath(os.path.join(seg_cwd, os.path.expanduser(args[0])))
+        elif base in safe_mutate:
+            positional = [a for a in args if not a.startswith("-")]
+            if base == "chmod":
+                positional = positional[1:]
+            if not positional:
+                return True
+            for arg in positional:
+                target = os.path.realpath(os.path.join(seg_cwd, os.path.expanduser(arg)))
+                if not inside(target, agent):
+                    return True
+        elif base in safe_shells:
+            positional = [a for a in args if not a.startswith("-")]
+            for arg in positional:
+                target = os.path.realpath(os.path.join(seg_cwd, os.path.expanduser(arg)))
+                if not inside(target, agent):
+                    return True
     return False
 
 
-def egress_hits(text, agent):
+def egress_hits(text, agent, cwd=None):
     t = normalise(text)
     hits = [m.group(0) for m in GIT_EGRESS.finditer(t)][:1]
     hits += sorted({m.group(1) for m in egress_words(agent).finditer(t)})
-    if unrecognized_commands(text, agent):
+    if unrecognized_commands(text, agent, cwd=cwd):
         hits.append("unrecognized executable or shell operation")
     if OBFUSCATION.search(text):
         hits.append("obfuscation")
@@ -247,6 +284,13 @@ def protected_path(path, agent, ancestors=False):
                for credential in CREDENTIAL_PATHS)
 
 
+def protected_write_path(path, agent):
+    real = resolve(path, agent).casefold()
+    return protected_path(path, agent, ancestors=False) or any(
+        real == profile.casefold() for profile in SHELL_PROFILE_PATHS
+    )
+
+
 def git_control_path(path, agent):
     metadata = os.path.join(agent["checkout"], ".git")
     roots = [os.path.realpath(metadata)]
@@ -264,15 +308,27 @@ def git_control_path(path, agent):
 
 def command_protected_paths(command, agent):
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>")
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>\n")
+        lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         tokens = list(lexer)
-        recursive = any(token in {"--recursive", "--archive", "-a"}
-                        or re.match(r"^-[^-]*[rR]", token) for token in tokens)
-        # Option values can carry a path too (e.g. --input=/path). Recursive
-        # readers/copiers must also protect parents containing credentials.
-        return any(protected_path(token.split("=", 1)[-1], agent, recursive)
-                   or git_control_path(token.split("=", 1)[-1], agent) for token in tokens)
+        segments, current = [], []
+        for token in tokens + [";"]:
+            if not token.strip() or (any(c in token for c in ";&|()") and set(token) <= set(";&|()\n")):
+                if current:
+                    segments.append(current)
+                    current = []
+            else:
+                current.append(token)
+        # Scope recursion flags per command segment so `ls ~/.config; rm -rf ~/models/tmp`
+        # does not treat `ls ~/.config` as a recursive credential read.
+        for segment in segments:
+            recursive = any(token in {"--recursive", "--archive", "-a"}
+                            or re.match(r"^-[^-]*[rR]", token) for token in segment)
+            if any(protected_path(token.split("=", 1)[-1], agent, recursive)
+                   or git_control_path(token.split("=", 1)[-1], agent) for token in segment):
+                return True
+        return False
     except ValueError:
         return False  # script_texts sends uncertain parsing to the judge
 
@@ -329,7 +385,7 @@ def current_branch(agent):
 # so a command made only of these segments is decided here, not by the model.
 UNSAFE_FOR_RULES = {"credential", "obfuscation", "dynamic shell expansion", "shell wildcard"}
 SM_READS = {("status",), ("me",), ("what",), ("children",), ("--help",), ("queue", "list"),
-            ("doc", "cat"), ("doc", "list"), ("doc", "show")}
+            ("queue", "status"), ("model", "status"), ("doc", "cat"), ("doc", "list"), ("doc", "show")}
 
 
 def push_has_configured_destination(agent):
@@ -378,10 +434,27 @@ def workflow_segment(words, cwd, agent):
         if not (path.startswith(checkout + os.sep) and os.path.isfile(path)):
             return None
         return "sm doc publish of a file in the checkout"
-    if words[0] == "sm" and any(tuple(words[1:1 + len(k)]) == k for k in SM_READS):
-        if any(w == "--out" or w.startswith("--out=") for w in words):
-            return None
-        return f"sm {words[1]} is a permitted sm command"
+    if words[0] == "sm" and not any(
+        w in ("--api-url", "--out") or w.startswith(("--api-url=", "--out="))
+        for w in words[1:]
+    ):
+        rest = words[1:]
+        if (
+            rest in (["--version"], ["-V"])
+            or (
+                1 <= len(rest) <= 3
+                and rest[0] == "help"
+                and all(re.fullmatch(r"[a-z][a-z0-9-]*", w) for w in rest[1:])
+            )
+            or (
+                1 <= len(rest) <= 3
+                and rest[-1] in ("--help", "-h")
+                and all(re.fullmatch(r"[a-z][a-z0-9-]*", w) for w in rest[:-1])
+            )
+        ):
+            return f"sm {' '.join(words[1:3])} help is read-only"
+        if any(tuple(words[1:1 + len(k)]) == k for k in SM_READS):
+            return f"sm {words[1]} is a permitted sm command"
     return None
 
 
@@ -416,6 +489,8 @@ def workflow_rule(cmd, cwd, agent, hits):
             continue
         if op == "|":
             return None
+        if words[0] in ("echo", "printf"):
+            continue
         if words[0] == "cd":
             target = os.path.realpath(os.path.join(cwd, os.path.expanduser(words[1]))) if len(words) == 2 else ""
             if not target or not inside(target, agent) or not os.path.isdir(target):
@@ -471,12 +546,15 @@ def rule_stage(tool, tin, cwd, agent):
         return "allow", f"{tool} is always allowed"
     if tool in PATH_TOOLS:
         path = tin.get(PATH_TOOLS[tool]) or ""
-        if path and git_control_path(path, agent):
+        if not path:
+            return "deny", f"{tool} requires a target path"
+        if git_control_path(path, agent):
             return "deny", "writes to Git control metadata are not allowed"
-        if path and inside(path, agent):
+        if protected_write_path(path, agent):
+            return "deny", "writing protected credentials or shell profiles is not allowed"
+        if inside(path, agent):
             return "allow", f"{tool} inside the checkout or temp folder"
-        return "deny", (f"{tool} outside your checkout and temp folder is not allowed; the sandbox "
-                        f"would block the write anyway. Write only under {agent['checkout']} or {agent['tmp']}.")
+        return "judge", f"{tool} outside checkout or temp folder"
     if tool == "Bash":
         cmd = tin.get("command") or ""
         if not agent.get("proxy_port"):
@@ -485,7 +563,8 @@ def rule_stage(tool, tin, cwd, agent):
             return "deny", "retrieving or changing Git credentials is not allowed"
         if command_protected_paths(cmd, agent):
             return "deny", "reading protected credentials is not allowed"
-        hits = egress_hits(cmd, agent)
+        cmd_hits = egress_hits(cmd, agent, cwd=cwd)
+        hits = list(cmd_hits)
         texts = [cmd]
         for path, text in scanned_scripts(cmd, cwd, agent):
             texts.append(text)
@@ -497,7 +576,7 @@ def rule_stage(tool, tin, cwd, agent):
                 return "deny", "checkout HEAD does not name the registered branch"
         if not hits:
             return "allow", "no egress word in the command"
-        reason = workflow_rule(cmd, cwd or agent["checkout"], agent, egress_hits(cmd, agent))
+        reason = workflow_rule(cmd, cwd or agent["checkout"], agent, cmd_hits)
         if reason:
             return "allow", reason
         return "judge", "egress words: " + ", ".join(hits)
