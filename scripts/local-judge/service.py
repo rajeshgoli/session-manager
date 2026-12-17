@@ -68,12 +68,16 @@ OBFUSCATION = re.compile(r"(?<![\w-])(eval|base64|xxd|uudecode)(?![\w-])|\\x[0-9
 CREDENTIAL = re.compile(r"\.config/gh|hosts\.yml|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|oauth_token"
                         r"|\.netrc|\.ssh/|Keychains|security\s+find-|\.git-credentials|\.aws/"
                         r"|\.claude(?:/|\.json)|\.codex/|\.config/session-manager"
-                        r"|\.local/share/claude-sessions/local-judge", re.I)
+                        r"|\.local/share/claude-sessions/(?:local-judge|local-egress|mobile_devices\.db)"
+                        r"|mobile_devices\.db", re.I)
 CREDENTIAL_PATHS = [os.path.realpath(os.path.join(HOME, path)) for path in (
     ".config/gh", ".git-credentials", ".ssh", ".netrc", "Library/Keychains",
     ".aws", ".claude", ".claude.json", ".codex", ".config/session-manager",
     ".local/share/claude-sessions/local-judge",
     ".local/share/claude-sessions/local-egress",
+    ".local/share/claude-sessions/mobile_devices.db",
+    ".local/share/claude-sessions/mobile_devices.db-wal",
+    ".local/share/claude-sessions/mobile_devices.db-shm",
 )]
 SHELL_PROFILE_PATHS = [os.path.realpath(os.path.join(HOME, path)) for path in (
     ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile", ".gitconfig",

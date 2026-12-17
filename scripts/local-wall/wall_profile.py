@@ -273,12 +273,30 @@ def generate(args, listeners, minimum_tmp_length):
         f"(subpath {quoted(p)})" for p in writable) + ")")
     # Protect SM's state_root (sibling agents and this agent's immutable config,
     # launch scripts, wall profile, judge plugin, server secret) except mutable
-    # subdirectories. Also deny writes to state_root's parent (SM live DBs).
+    # subdirectories. Also deny writes and recursive reads across state_root's
+    # parent (SM live DBs such as mobile_devices.db, sessions.json, queue DBs),
+    # admitting only this agent's state dir and explicit --read-only-dir paths.
     mutable_exceptions = " ".join(f"(require-not (subpath {quoted(p)}))" for p in mutable)
     lines.append(f"(deny file-write* (require-all (subpath {quoted(state_root)}) {mutable_exceptions}))")
-    if state_root.parent != home and state_root.parent != Path("/"):
+    if state_root.parent not in (home, Path("/"), Path("/private/tmp"), Path("/tmp")):
         lines.append(f"(deny file-write* (require-all (subpath {quoted(state_root.parent)}) "
                      f"(require-not (subpath {quoted(state)}))))")
+        read_exceptions = [
+            f"(require-not (subpath {quoted(state)}))",
+            f"(require-not (literal {quoted(state_root.parent)}))",
+            f"(require-not (literal {quoted(state_root)}))",
+        ]
+        for path in read_only:
+            if below(path, state_root.parent):
+                read_exceptions.append(f"(require-not (subpath {quoted(path)}))")
+                for ancestor in path.parents:
+                    if ancestor == state_root.parent or not below(ancestor, state_root.parent):
+                        break
+                    read_exceptions.append(f"(require-not (literal {quoted(ancestor)}))")
+        lines.append(
+            f"(deny file-read* (require-all (subpath {quoted(state_root.parent)}) "
+            + " ".join(dict.fromkeys(read_exceptions)) + "))"
+        )
         lines.append(f"(deny file-read-data (literal {quoted(state_root.parent)}))")
     # Host cargo binaries/config and shell startup profiles must stay immutable.
     immutable_writes = [cargo, gh, *services] + [
@@ -348,6 +366,9 @@ def generate(args, listeners, minimum_tmp_length):
         ".aws", ".claude.json", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
         ".cargo/credentials", ".cargo/credentials.toml", ".cargo/config", ".cargo/config.toml",
     )] + services
+    default_sm_data = (home / ".local/share/claude-sessions").resolve()
+    if not below(state, default_sm_data) and default_sm_data != state_root.parent:
+        denied_reads.append(default_sm_data)
     lines.append("(deny file-read* " + " ".join(
         f"(subpath {quoted(p)})" for p in denied_reads) + ")")
     lines.append("(deny file-write* " + " ".join(

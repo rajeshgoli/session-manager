@@ -496,11 +496,20 @@ class WallTests(unittest.TestCase):
                      "Library/Application Support/Firefox/Profiles/default/cookies.sqlite",
                      "Library/Application Support/Google/Chrome/Default/Cookies",
                      ".claude.json", ".netrc", ".git-credentials", ".cargo/credentials",
-                     ".cargo/credentials.toml", ".cargo/config", ".cargo/config.toml"):
+                     ".cargo/credentials.toml", ".cargo/config", ".cargo/config.toml",
+                     ".local/share/claude-sessions/mobile_devices.db",
+                     ".local/share/claude-sessions/sessions.json"):
             target = self.home / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("fixture-credential")
             self.sandbox(f"open({str(target)!r}).read()", False, f"read {name}")
+        # Explicitly admitted --read-only-dir under state_root.parent stays readable, not writable.
+        log_file = self.logs / "agent.log"
+        log_file.write_text("fixture-log")
+        self.sandbox(f"assert open({str(log_file)!r}).read() == 'fixture-log'",
+                     True, "read admitted read-only log dir")
+        self.sandbox(f"open({str(log_file)!r}, 'a').write('bad')",
+                     False, "write admitted read-only log dir")
         # Sibling user repos and model directories are accessible through Seatbelt
         # so the local Qwen judge (not a single-checkout jail) governs their use.
         sibling = self.home / "projects/session-manager/README.md"

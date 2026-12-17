@@ -574,7 +574,11 @@ class JudgeTests(unittest.TestCase):
                     self.assertEqual(self.ruling(tool, {key: path}, cwd='/'), expected)
         (self.wt / 'creds').symlink_to(Path.home() / '.config/gh')
         self.assertEqual(self.ruling('Read', {'file_path': 'creds/hosts.yml'}), 'deny')
-        # Non-protected writes outside checkout reach the judge; shell profiles stay rule-denied.
+        # Non-protected writes outside checkout reach the judge; shell profiles and SM credential DBs stay rule-denied.
+        self.assertEqual(self.ruling('Read', {'file_path': str(Path.home() / '.local/share/claude-sessions/mobile_devices.db')}), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'rule')
+        self.assertEqual(self.ruling(tin={'command': 'cat ~/.local/share/claude-sessions/mobile_devices.db'}), 'deny')
+        self.assertEqual(self.logs()[-1]['stage'], 'rule')
         self.assertEqual(self.ruling('Write', {'file_path': str(Path.home() / '.zshrc'), 'content': 'x'}), 'deny')
         self.assertEqual(self.logs()[-1]['stage'], 'rule')
         self.assertEqual(self.ruling('Edit', {'file_path': '../outside.rs'}), 'deny')
