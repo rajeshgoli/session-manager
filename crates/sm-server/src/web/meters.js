@@ -1,11 +1,14 @@
-// The sidebar's usage meters (spec 2543 B.6): one line per provider, a second
-// line only when a limit runs out before reset or most of the week will go
-// unused, and the Mac's readings only when they are high. Analytics keeps the
-// full detail.
-import { html, api, usePoll, navigate, gigabytes, meterBand } from './ui.js';
+// The sidebar's usage meters (spec 2543 B.6, #2820): compact rows per provider,
+// Claude's Week and scoped week (Fable) paired on one line, Agy Claude (3P) and
+// pace/run-out warnings collapsed behind a per-provider toggle, and Mac readings
+// only when high. Analytics keeps the full detail.
+import { useState } from 'preact/hooks';
+import { html, api, usePoll, navigate, gigabytes, meterBand, stored, store } from './ui.js';
 
 const WEEK_MS = 7 * 86400000;
+const OPEN_KEY = 'sm-dash-open';
 const WINDOW = { five_hour: ['5-hour', '5 hours'], week: ['Week', 'Week'] };
+const TONE_RANK = { red: 3, amber: 2, cyan: 1 };
 
 /** Today: the time; within a week: weekday and time; else the date. "3:00 pm" reads "3 pm". */
 export function when(iso, now = Date.now()) {
@@ -28,14 +31,65 @@ function day(iso, now) {
   return date.toLocaleDateString([], { day: 'numeric', month: 'short' });
 }
 
-/** A five-hour window shows only when it runs out before reset or is at 60% or more; weekly Agy 3P (Claude/Opus) always shows. */
+/** A five-hour window shows only when it runs out before reset or is at 60% or more; weekly Agy 3P (Claude/Opus) stays available in the collapsed section. */
 const shown = (m) => (m.window !== 'five_hour' || m.pace?.kind === 'runs_out' || m.percent >= 60);
 
+/** Highest-severity note tone for a provider's collapsed warning indicator. */
+export function highestTone(notes) {
+  let best = null;
+  for (const n of notes || []) {
+    if ((TONE_RANK[n.tone] || 0) > (TONE_RANK[best] || 0)) best = n.tone;
+  }
+  return best;
+}
+
+/** Pair a single-account provider's unscoped Week with its scoped Week (e.g. Fable) onto one line. */
+function buildLines(provider, windows, several) {
+  if (provider === 'claude' && !several) {
+    const weekIdx = windows.findIndex((w) => w.window === 'week' && !w.scope);
+    const scopedIdx = windows.findIndex((w) => w.window === 'week' && w.scope);
+    if (weekIdx >= 0 && scopedIdx >= 0) {
+      const lines = [];
+      for (let i = 0; i < windows.length; i++) {
+        if (i === weekIdx) {
+          lines.push({
+            kind: 'pair',
+            key: `${windows[weekIdx].key}+${windows[scopedIdx].key}`,
+            items: [windows[weekIdx], windows[scopedIdx]],
+          });
+        } else if (i !== scopedIdx) {
+          lines.push({ kind: 'single', ...windows[i] });
+        }
+      }
+      return lines;
+    }
+  }
+  return windows.map((w) => ({ kind: 'single', ...w }));
+}
+
+/** Tooltip text for a provider's expand/collapse toggle. */
+export function disclosureTitle(row, open) {
+  if (open) return `Hide ${row.label} details`;
+  const parts = [
+    ...(row.collapsedWindows || []).map((w) => `${w.short}: ${w.text}`),
+    ...(row.notes || []).map((n) => n.text),
+  ];
+  return parts.join('\n') || `Show ${row.label} details`;
+}
+
+/** Accessible label for a provider's expand/collapse toggle. */
+export function disclosureLabel(row, open) {
+  return `${open ? 'Hide' : 'Show'} ${row.label} details`;
+}
+
 /**
- * Each provider's compact row: `windows` ({ key, short, percent, text, band, title }) and
- * `notes` ({ text, tone }). Claude always shows a week window; a provider with no
- * current week window shows "wk –". Agy appears below Claude and Codex whenever
- * an `agy` meter reading is present.
+ * Each provider's compact row:
+ * - `windows`: always-visible windows ({ key, short, percent, text, band, title, window, scope })
+ * - `collapsedWindows`: extra windows folded behind the provider toggle (Agy 3P / Claude)
+ * - `lines`: display lines for `windows` (`{ kind: 'single', ... }` or `{ kind: 'pair', items: [w1, w2] }`)
+ * - `notes`: pace/run-out warnings ({ text, tone }), folded behind the provider toggle
+ * - `noteTone`: highest severity tone across `notes` ('red' | 'amber' | 'cyan' | null)
+ * - `collapsible`: true when the provider has any collapsed windows or notes
  */
 export function usageRows(usage, now = Date.now()) {
   if (!usage) return [];
@@ -61,7 +115,7 @@ export function usageRows(usage, now = Date.now()) {
         : { long, short };
       return account ? { long: `${base.long} · ${account}`, short: `${base.short} · ${account}` } : base;
     };
-    const windows = meters.filter(shown).map((m) => {
+    const allWindows = meters.filter(shown).map((m) => {
       const name = named(m);
       const pct = Math.round(m.percent);
       const pace = m.pace?.kind === 'runs_out' ? ` · runs out ${when(m.pace.at, now)}`
@@ -73,12 +127,17 @@ export function usageRows(usage, now = Date.now()) {
         key: `${m.account_key}:${m.window}:${m.scope || ''}`, short: name.short, percent: m.percent, text: `${pct}%`,
         band: meterBand(m.percent / 100),
         title: `${name.long}${m.label ? ` (${m.label})` : ''}: ${pct}% used · ${resetText}${pace} · read ${when(m.observed_at, now)}`,
+        window: m.window,
+        scope: m.scope || null,
       };
     });
     if (!meters.some((m) => m.window === 'week' && !m.scope)) {
-      windows.splice(meters.filter((m) => m.window === 'five_hour' && shown(m)).length, 0,
-        { key: 'week:none', short: 'Week', percent: 0, text: '–', band: 'green', title: 'Week: no reading' });
+      allWindows.splice(meters.filter((m) => m.window === 'five_hour' && shown(m)).length, 0,
+        { key: 'week:none', short: 'Week', percent: 0, text: '–', band: 'green', title: 'Week: no reading', window: 'week', scope: null });
     }
+    const collapsedWindows = provider === 'agy' ? allWindows.filter((w) => w.scope === '3P') : [];
+    const windows = provider === 'agy' ? allWindows.filter((w) => w.scope !== '3P') : allWindows;
+    const lines = buildLines(provider, windows, several);
     const out = meters.filter((m) => m.pace?.kind === 'runs_out');
     const notes = out.length
       ? out.map((m) => ({ text: `${named(m).long} runs out ${when(m.pace.at, now)}`, tone: Math.round(m.percent) >= 85 ? 'red' : 'amber' }))
@@ -91,8 +150,10 @@ export function usageRows(usage, now = Date.now()) {
         const lead = all.length > 1 || m.scope || several ? `${named(m).long}: on pace` : 'On pace';
         return { text: `${lead} for ${p}% · about ${100 - p}% unused at reset ${day(m.resets_at, now)}`, tone: 'cyan' };
       });
+    const noteTone = highestTone(notes);
+    const collapsible = collapsedWindows.length > 0 || notes.length > 0;
     const label = provider === 'claude' ? 'Claude' : provider === 'codex' ? 'Codex' : 'Agy';
-    return { provider, label, windows, notes };
+    return { provider, label, windows, collapsedWindows, lines, notes, noteTone, collapsible };
   });
 }
 
@@ -117,27 +178,59 @@ export function macReadings(host) {
   };
 }
 
-/** One aligned row: provider (first row of its group only), window, bar, value. */
-function Row({ head, short, percent, text, band, title, first }) {
+function readOpen() {
+  const saved = stored(OPEN_KEY, {});
+  return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+}
+
+/** One aligned row: provider (first row of its group only), window, bar, value, optional toggle. */
+function Row({ head, tail, short, percent, text, band, title, first }) {
   return html`<div class=${first ? 'dr first' : 'dr'} title=${title}>${head}<span class="dw">${short}</span>
     <u><s class=${band} style=${`width:${Math.max(0, Math.min(100, percent || 0))}%`}></s></u>
-    <b class=${band === 'green' || band === 'cyan' ? '' : band}>${text}</b></div>`;
+    <b class=${band === 'green' || band === 'cyan' ? '' : band}>${text}</b>${tail || null}</div>`;
+}
+
+/** Two compact side-by-side meters on one row (e.g. Claude Week + Fable). */
+function PairRow({ head, tail, items, first }) {
+  return html`<div class=${first ? 'dr pair first' : 'dr pair'}>${head}<div class="dp">${items.map((w) => html`<div class="dm" key=${w.key} title=${w.title}>
+    <span class="dm-h"><span class="dw">${w.short}</span><b class=${w.band === 'green' || w.band === 'cyan' ? '' : w.band}>${w.text}</b></span>
+    <u><s class=${w.band} style=${`width:${Math.max(0, Math.min(100, w.percent || 0))}%`}></s></u></div>`)}</div>${tail || null}</div>`;
 }
 
 export function Dash() {
   // The rail's meters are the shell's own reads, never the owner's (spec 2170 A.5).
   const [host] = usePoll(() => api('/client/host-status'), 10000, [], { background: true });
   const [usage] = usePoll(() => api('/client/usage/meters'), 30000, [], { background: true });
+  const [openGroups, setOpenGroups] = useState(readOpen);
+  const toggleGroup = (provider) => setOpenGroups((cur) => {
+    const next = { ...cur, [provider]: !cur[provider] };
+    if (!next[provider]) delete next[provider];
+    store(OPEN_KEY, next);
+    return next;
+  });
   const mac = macReadings(host);
   const open = (e) => { e.preventDefault(); navigate('/analytics/spend'); };
   const blank = html`<span></span>`;
   return html`<div class="dash" aria-label="Usage">
-    ${usageRows(usage).map(({ provider, label, windows, notes }) => html`
-      ${windows.map((w, i) => html`<${Row} key=${`${provider}:${w.key}`} ...${w} first=${i === 0} head=${i ? blank
-        : html`<a class="dk" href="/analytics/spend" title=${`${label} usage · open Analytics`} onClick=${open}>${label}</a>`} />`)}
-      ${notes.map((n) => html`<div class=${`dn ${n.tone}`}>${n.text}</div>`)}`)}
+    ${usageRows(usage).map((row) => {
+      const { provider, label, lines, collapsedWindows, notes, noteTone, collapsible } = row;
+      const isOpen = !!openGroups[provider];
+      const head = html`<a class="dk" href="/analytics/spend" title=${`${label} usage · open Analytics`} onClick=${open}>${label}</a>`;
+      const toggle = collapsible ? html`<button type="button" class=${`dt${isOpen ? ' open' : ''}`}
+        aria-expanded=${isOpen} aria-label=${disclosureLabel(row, isOpen)} title=${disclosureTitle(row, isOpen)}
+        onClick=${() => toggleGroup(provider)}>
+        ${!isOpen && noteTone ? html`<i class=${noteTone} aria-hidden="true"></i>` : null}
+        <span class="ch" aria-hidden="true">${isOpen ? '⌄' : '›'}</span>
+      </button>` : blank;
+      return html`
+        ${lines.map((line, i) => (line.kind === 'pair'
+          ? html`<${PairRow} key=${`${provider}:${line.key}`} items=${line.items} first=${i === 0} head=${i ? blank : head} tail=${i ? blank : toggle} />`
+          : html`<${Row} key=${`${provider}:${line.key}`} ...${line} first=${i === 0} head=${i ? blank : head} tail=${i ? blank : toggle} />`))}
+        ${isOpen ? collapsedWindows.map((w) => html`<${Row} key=${`${provider}:collapsed:${w.key}`} ...${w} first=${false} head=${blank} tail=${blank} />`) : null}
+        ${isOpen ? notes.map((n) => html`<div class=${`dn ${n.tone}`}>${n.text}</div>`) : null}`;
+    })}
     ${mac ? (mac.readings.length
-      ? mac.readings.map((r, i) => html`<${Row} key=${r.key} ...${r} title=${mac.title} first=${i === 0} head=${i ? blank : html`<span class="dk">Mac</span>`} />`)
+      ? mac.readings.map((r, i) => html`<${Row} key=${r.key} ...${r} title=${mac.title} first=${i === 0} head=${i ? blank : html`<span class="dk">Mac</span>`} tail=${blank} />`)
       : html`<div class="dr first" title=${mac.title}><span class="dk">Mac</span><span class="quiet">Quiet</span></div>`) : null}
   </div>`;
 }

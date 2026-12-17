@@ -17,7 +17,7 @@ registerHooks({
   },
 });
 
-const { usageRows } = await import('../crates/sm-server/src/web/meters.js');
+const { usageRows, disclosureTitle } = await import('../crates/sm-server/src/web/meters.js');
 
 const NOW = Date.parse('2026-12-06T19:25:00Z');
 
@@ -40,7 +40,7 @@ test('usageRows omits Agy row when no agy meters are present', () => {
   assert.deepEqual(rows.map((r) => r.provider), ['claude', 'codex']);
 });
 
-test('usageRows renders Agy below Claude and Codex with Gemini Week and untouched 0% Claude (3P) week', () => {
+test('usageRows renders Agy below Claude and Codex with Gemini Week visible and Claude (3P) collapsed', () => {
   const rows = usageRows({
     meters: [
       {
@@ -87,15 +87,19 @@ test('usageRows renders Agy below Claude and Codex with Gemini Week and untouche
   const agy = rows[2];
   assert.deepEqual(
     agy.windows.map((w) => [w.short, w.text]),
-    [
-      ['Week', '13%'],
-      ['Claude', '0%'],
-    ],
+    [['Week', '13%']],
   );
-  assert.match(agy.windows[1].title, /resets 7d after first use/);
+  assert.deepEqual(
+    agy.collapsedWindows.map((w) => [w.short, w.text]),
+    [['Claude', '0%']],
+  );
+  assert.equal(agy.collapsible, true);
+  assert.equal(agy.noteTone, null);
+  assert.match(agy.collapsedWindows[0].title, /resets 7d after first use/);
+  assert.equal(disclosureTitle(agy, false), 'Claude: 0%');
 });
 
-test('usageRows shows Agy 5 hours when >= 60% and scoped 3P once used', () => {
+test('usageRows shows Agy 5 hours when >= 60% and collapses scoped 3P meters and notes', () => {
   const rows = usageRows({
     meters: [
       {
@@ -126,10 +130,10 @@ test('usageRows shows Agy 5 hours when >= 60% and scoped 3P once used', () => {
         label: null,
         window: 'week',
         scope: '3P',
-        percent: 15.0,
+        percent: 45.8,
         resets_at: '2026-12-13T19:18:12Z',
         observed_at: '2026-12-06T19:20:00Z',
-        pace: null,
+        pace: { kind: 'runs_out', at: '2026-12-10T23:14:50Z' },
       },
       {
         provider: 'agy',
@@ -151,8 +155,18 @@ test('usageRows shows Agy 5 hours when >= 60% and scoped 3P once used', () => {
     [
       ['5 hours', '64%'],
       ['Week', '22%'],
-      ['Claude 5h', '62%'],
-      ['Claude', '15%'],
     ],
   );
+  assert.deepEqual(
+    agy.collapsedWindows.map((w) => [w.short, w.text]),
+    [
+      ['Claude 5h', '62%'],
+      ['Claude', '46%'],
+    ],
+  );
+  assert.equal(agy.collapsible, true);
+  assert.equal(agy.noteTone, 'amber');
+  assert.equal(agy.notes.length, 1);
+  assert.match(agy.notes[0].text, /^Claude week runs out /);
+  assert.match(disclosureTitle(agy, false), /Claude 5h: 62%\nClaude: 46%\nClaude week runs out /);
 });

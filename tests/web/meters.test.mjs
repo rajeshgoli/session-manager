@@ -16,7 +16,7 @@ function load(path) {
 const meters = load(`${root}/meters.js`);
 await meters.link((name, parent) => load(name === 'preact' ? `${root}/vendor/preact.module.js` : name === 'preact/hooks' ? `${root}/vendor/hooks.module.js` : name === 'htm' ? `${root}/vendor/htm.module.js` : resolve(dirname(parent.identifier), name)));
 await meters.evaluate();
-const { usageRows, macReadings } = meters.namespace;
+const { usageRows, macReadings, highestTone, disclosureTitle, disclosureLabel } = meters.namespace;
 
 const now = Date.parse('2026-10-27T12:00:00Z');
 const hours = (h) => new Date(now + h * 3600000).toISOString();
@@ -101,4 +101,54 @@ test('several accounts name their windows', () => {
   const usage = [meter('codex', 'week', 30, null, 48, { account_key: 'a', label: 'work@x' }),
     meter('codex', 'week', 40, null, 48, { account_key: 'b', label: 'home@x' })];
   assert.deepEqual(shorts(row(usage, 'codex')), ['Week · work', 'Week · home']);
+});
+
+test('Claude pairs Week and Fable onto a single line when single-account', () => {
+  const usage = [
+    meter('claude', 'week', 3, { kind: 'on_pace', percent: 6 }, 48),
+    meter('claude', 'week', 0, { kind: 'on_pace', percent: 0 }, 48, { scope: 'Fable' }),
+  ];
+  const claude = row(usage, 'claude');
+  assert.equal(claude.lines.length, 1);
+  assert.equal(claude.lines[0].kind, 'pair');
+  assert.deepEqual(claude.lines[0].items.map((w) => [w.short, w.text]), [['Week', '3%'], ['Fable', '0%']]);
+  assert.equal(claude.collapsible, true);
+  assert.equal(claude.noteTone, 'cyan');
+  assert.match(disclosureTitle(claude, false), /Week: on pace for 6%/);
+  assert.match(disclosureTitle(claude, false), /Fable week: on pace for 0%/);
+  assert.equal(disclosureTitle(claude, true), 'Hide Claude details');
+  assert.equal(disclosureLabel(claude, false), 'Show Claude details');
+  assert.equal(disclosureLabel(claude, true), 'Hide Claude details');
+});
+
+test('Claude keeps 5-hour on its own line above paired Week and Fable', () => {
+  const usage = [
+    meter('claude', 'five_hour', 64, { kind: 'on_pace', percent: 90 }),
+    meter('claude', 'week', 81, { kind: 'runs_out', at: hours(27) }),
+    meter('claude', 'week', 12, null, 48, { scope: 'Fable' }),
+  ];
+  const claude = row(usage, 'claude');
+  assert.equal(claude.lines.length, 2);
+  assert.equal(claude.lines[0].kind, 'single');
+  assert.equal(claude.lines[0].short, '5 hours');
+  assert.equal(claude.lines[1].kind, 'pair');
+  assert.deepEqual(claude.lines[1].items.map((w) => w.short), ['Week', 'Fable']);
+  assert.equal(claude.noteTone, 'amber');
+});
+
+test('Claude with multiple accounts does not pair Week and Fable', () => {
+  const usage = [
+    meter('claude', 'week', 10, null, 48, { account_key: 'a', label: 'work@x' }),
+    meter('claude', 'week', 5, null, 48, { account_key: 'a', label: 'work@x', scope: 'Fable' }),
+    meter('claude', 'week', 20, null, 48, { account_key: 'b', label: 'home@x' }),
+  ];
+  const claude = row(usage, 'claude');
+  assert.ok(claude.lines.every((l) => l.kind === 'single'));
+});
+
+test('highestTone ranks red above amber above cyan', () => {
+  assert.equal(highestTone([]), null);
+  assert.equal(highestTone([{ tone: 'cyan' }]), 'cyan');
+  assert.equal(highestTone([{ tone: 'cyan' }, { tone: 'amber' }]), 'amber');
+  assert.equal(highestTone([{ tone: 'amber' }, { tone: 'red' }, { tone: 'cyan' }]), 'red');
 });
