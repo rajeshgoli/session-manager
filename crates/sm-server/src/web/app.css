@@ -104,7 +104,7 @@ code, .mono { font-family: var(--mono); font-size: .9rem; }
 .sb-fact.green { color: var(--green); } .sb-fact.amber { color: var(--amber); } .sb-fact.magenta { color: var(--magenta); }
 .sb-fact.red { color: var(--red); } .sb-fact.cyan { color: var(--cyan); }
 .sb-idle { display: flex; padding-left: 31px; color: var(--ink-3); }
-.sidebar .dash { margin: 0 -7px 4px; padding: 8px 14px 10px; }
+.sidebar .dash { margin: 0 -7px 4px; padding: 8px 9px 8px 14px; }
 .sidebar > .item { flex: none; }
 /* The fold strip: the sidebar's right edge when open; alone when folded, with a dot when something needs you. */
 .sb-edge { flex: 0 0 var(--edge-w); width: var(--edge-w); padding: 0; border: 0; border-left: 1px solid var(--line); border-right: 1px solid var(--line); background: var(--panel); color: var(--ink-2); cursor: pointer; display: flex; flex-direction: column; align-items: center; justify-content: center; position: relative; }
@@ -123,10 +123,11 @@ code, .mono { font-family: var(--mono); font-size: .9rem; }
 .new-agent-host.side .pop { left: 0; right: auto; }
 /* A widened panel covers the terminal, its bar included (the bar stacks at 32). */
 .app.term.wide > .panel { z-index: 33; }
-/* Usage meters (2543 B.6): aligned rows of provider, window, bar and value; a note only when it matters. */
-.dash { --dk: 48px; --dw: 54px; --dv: 38px; display: flex; flex-direction: column; padding: 10px 7px 8px; margin: 0 -7px 4px; border-top: 1px solid var(--line); font-size: .867rem; font-variant-numeric: tabular-nums; flex: none; }
-.dash .dr { display: grid; grid-template-columns: var(--dk) var(--dw) minmax(0, 1fr) var(--dv); column-gap: 6px; align-items: center; height: 26px; }
-.dash .dr.first:not(:first-child) { margin-top: 6px; }
+/* Usage meters (2543 B.6, #2820): aligned rows, paired Claude Week/Fable, collapsible warnings & Agy Claude. */
+.dash { --dk: 2.9rem; --dw: 3.55rem; --dv: 2.2rem; --dt: 1.2rem; display: flex; flex-direction: column; padding: 8px 7px; margin: 0 -7px 4px; border-top: 1px solid var(--line); font-size: .867rem; font-variant-numeric: tabular-nums; flex: none; }
+.dash .dr { display: grid; grid-template-columns: var(--dk) var(--dw) minmax(0, 1fr) var(--dv) var(--dt); column-gap: 4px; align-items: center; height: 24px; }
+.dash .dr.pair { height: auto; min-height: 26px; padding: 1px 0; }
+.dash .dr.first:not(:first-child) { margin-top: 4px; }
 .dash .dk { color: var(--ink-2); text-decoration: none; white-space: nowrap; }
 .dash a.dk:hover { color: var(--accent); }
 .dash .dw { color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -135,7 +136,17 @@ code, .mono { font-family: var(--mono); font-size: .9rem; }
 .dash .dr s.amber { background: var(--amber); } .dash .dr s.red { background: var(--red); } .dash .dr s.cyan { background: var(--cyan); }
 .dash .dr b { font-weight: 600; color: var(--ink-2); text-align: right; white-space: nowrap; }
 .dash .dr b.amber { color: var(--amber); } .dash .dr b.red { color: var(--red); }
-.dash .dn { font-size: .8rem; line-height: 16px; padding: 1px 0 2px calc(var(--dk) + 6px); }
+.dash .dp { grid-column: 2 / 5; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 6px; align-items: center; min-width: 0; }
+.dash .dm { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.dash .dm-h { display: flex; align-items: baseline; justify-content: space-between; gap: 2px; line-height: 1.15; min-width: 0; font-size: .76rem; }
+.dash .dm u { height: 4px; border-radius: 2px; }
+.dash .dt { grid-column: 5; width: var(--dt); height: 22px; padding: 0 2px; border: 0; border-radius: 4px; background: none; color: var(--ink-3); cursor: pointer; display: inline-flex; align-items: center; justify-content: flex-end; gap: 3px; line-height: 1; }
+.dash .dt:hover, .dash .dt:focus-visible { background: var(--panel-2); color: var(--ink); outline: none; }
+.dash .dt i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.dash .dt i.red { background: var(--red); } .dash .dt i.amber { background: var(--amber); } .dash .dt i.cyan { background: var(--cyan); }
+.dash .dt .ch { font-size: .95em; line-height: 1; }
+.dash .dt.open .ch { transform: translateY(-2px); }
+.dash .dn { font-size: .8rem; line-height: 16px; padding: 1px 0 2px calc(var(--dk) + 4px); }
 .dash .dn.amber { color: var(--amber); } .dash .dn.red { color: var(--red); } .dash .dn.cyan { color: var(--cyan); }
 .dash .quiet { grid-column: 2 / -1; color: var(--ink-3); }
 

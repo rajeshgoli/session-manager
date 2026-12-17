@@ -305,7 +305,10 @@ mod tests {
         // main at 7f702448 had reached 562.5 KiB unbudgeted after terminal bar
         // folding (#2756); disabling xterm normal reflow on scrollback: 0 (#2758)
         // adds ~0.2 KiB.
-        const BUDGET: usize = 564 * 1024;
+        // main at c8e0fb8 had reached 564.5 KiB unbudgeted; compact paired
+        // Claude Week/Fable and collapsible warnings & Agy Claude (#2820)
+        // add ~4.6 KiB.
+        const BUDGET: usize = 570 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",
