@@ -315,6 +315,39 @@ fn opencode_reader_uses_persisted_limits_and_rejects_public_or_aliased_secret() 
 }
 
 #[test]
+fn opencode_reader_waits_for_restored_server_even_when_port_is_reused() {
+    let wire = Wire::new(vec![history(true, "ready")], vec![status("idle")], vec![]);
+    let fixture = Fixture::new(wire.port);
+    let path = fixture.root.join("sessions.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let launch = "c".repeat(64);
+    data["sessions"][0]["status"] = json!("starting");
+    data["sessions"][0]["session_credential_sha256"] = json!(launch);
+    fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let workers = &fixture.state.opencode_readers.workers;
+    workers
+        .lock()
+        .unwrap()
+        .get_mut("agent")
+        .unwrap()
+        .ready_launch = Some("b".repeat(64));
+    fixture.read().unwrap();
+    assert!(wire.state.lock().unwrap().requests.is_empty());
+    workers
+        .lock()
+        .unwrap()
+        .get_mut("agent")
+        .unwrap()
+        .ready_launch = Some(launch.clone());
+    fixture.read().unwrap();
+    assert_eq!(wire.state.lock().unwrap().requests[0], "/event");
+    assert_eq!(
+        workers.lock().unwrap()["agent"].subscribed_launch.as_ref(),
+        Some(&launch)
+    );
+}
+
+#[test]
 fn opencode_reader_shutdown_releases_single_worker_claim() {
     let fixture = Fixture::new(18501);
     fixture

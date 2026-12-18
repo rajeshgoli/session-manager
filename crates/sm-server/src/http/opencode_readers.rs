@@ -15,6 +15,8 @@ use std::{
 
 #[derive(Default)]
 struct ReaderState {
+    ready_launch: Option<String>,
+    subscribed_launch: Option<String>,
     subscribed_binding: Option<RuntimeBinding>,
     connected_at: Option<Instant>,
     conversation: Option<String>,
@@ -93,6 +95,7 @@ impl Readers {
                     if let Ok(mut workers) = readers.workers.lock() {
                         if let Some(worker) = workers.get_mut(&worker_id) {
                             worker.subscribed_binding = None;
+                            worker.subscribed_launch = None;
                         }
                     }
                     if state.shutdown.is_stopped() {
@@ -159,22 +162,34 @@ pub(super) fn start(state: Arc<AppState>) {
             let state = launch_state
                 .upgrade()
                 .context("opencode reader generation ended")?;
-            launch_readers.start_session(&state, &launch_handle, id.into())?;
-            let binding = state
+            let session = state
                 .session_store
                 .get_session(id)?
-                .and_then(|session| session.opencode)
+                .context("opencode launch disappeared")?;
+            let binding = session
+                .opencode
                 .context("opencode launch binding disappeared")?;
+            let launch = session
+                .session_credential_sha256
+                .context("opencode launch credential missing")?;
             let deadline = Instant::now() + Duration::from_secs(10);
             while !state.shutdown.is_stopped() && Instant::now() < deadline {
-                if launch_readers
-                    .workers
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("reader lock poisoned"))?
-                    .get(id)
-                    .is_some_and(|worker| worker.subscribed_binding.as_ref() == Some(&binding))
+                launch_readers.start_session(&state, &launch_handle, id.into())?;
                 {
-                    return Ok(());
+                    let mut workers = launch_readers
+                        .workers
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("reader lock poisoned"))?;
+                    if let Some(worker) = workers.get_mut(id) {
+                        if worker.ready_launch.as_ref() != Some(&launch) {
+                            worker.ready_launch = Some(launch.clone());
+                        }
+                        if worker.subscribed_binding.as_ref() == Some(&binding)
+                            && worker.subscribed_launch.as_ref() == Some(&launch)
+                        {
+                            return Ok(());
+                        }
+                    }
                 }
                 thread::sleep(Duration::from_millis(25));
             }
@@ -464,6 +479,21 @@ fn read_connection(
         .session_store
         .get_session(id)?
         .context("opencode session disappeared")?;
+    // Restore publishes the old conversation before the new server is ready.
+    // Its reserved socket can accept a connection without serving /event.
+    // Only the explicit launch callback admits this credential generation.
+    if session.is_starting() {
+        let workers = readers
+            .workers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("reader lock poisoned"))?;
+        let ready = workers
+            .get(id)
+            .and_then(|worker| worker.ready_launch.as_ref());
+        if ready.is_none() || ready != session.session_credential_sha256.as_ref() {
+            return Ok(());
+        }
+    }
     let (client, config) = client_and_config(state, &session)?;
     let opened = Instant::now();
     let mut stream = client.event_stream().context("event stream connect")?;
@@ -474,6 +504,7 @@ fn read_connection(
         .get_mut(id)
     {
         worker.subscribed_binding = session.opencode.clone();
+        worker.subscribed_launch = session.session_credential_sha256.clone();
     }
     // Subscribe before waiting for a creator's launch lock. Its brief is then
     // covered by this stream even while the creator commits acknowledgement.
