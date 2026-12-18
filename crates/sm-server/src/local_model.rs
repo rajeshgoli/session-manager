@@ -312,14 +312,12 @@ impl ModelHost {
         let profile = profiles::find(&request.key).filter(|_| self.config.server == "mtplx");
         let server = profile.map_or(self.config.server.as_str(), |p| p.engine);
         let seats = request.seats.unwrap_or(1);
-        let context = request.context.unwrap_or(if profile.is_some() {
-            32768
-        } else {
-            self.config.context_window
-        });
+        let context = request
+            .context
+            .unwrap_or_else(|| profile.map_or(self.config.context_window, |p| p.context));
         if let Some(p) = profile {
-            if seats != 1 || context != 32768 {
-                bail!("installed local models require one seat and 32768 context");
+            if seats != 1 || context != p.context {
+                bail!("{} requires one seat and {} context", p.key, p.context);
             }
             p.check()?;
         }
@@ -1150,6 +1148,14 @@ pub fn register_live_with_store(
         {
             bail!("unload the persisted local model before changing server configuration");
         }
+    }
+    // MLX-LM grows its cache on demand. Upgrade the saved launch limit even
+    // when the existing inference process survives the SM restart.
+    if let Some(qwen) = profiles::find("qwen4-35b-a3b") {
+        host.connect()?.execute(
+            "UPDATE local_model SET context=?1 WHERE singleton=1 AND key=?2 AND server=?3 AND context=32768",
+            params![qwen.context, qwen.key, qwen.engine],
+        )?;
     }
     host.recover()?;
     if let Some(model) = host.record()?.filter(|m| m.state == "yielded") {
