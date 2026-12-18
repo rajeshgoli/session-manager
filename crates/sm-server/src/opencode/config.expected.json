@@ -9,8 +9,8 @@
     "local": {
       "npm": "@ai-sdk/openai-compatible",
       "name": "Local model",
-      "options": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "local", "timeout": 3000000},
-      "models": {"qwen3.8-flash-next": {"name": "qwen3.8-flash-next", "limit": {"context": 200000, "input": 200000, "output": 32000}}}
+      "options": {"baseURL": "http://127.0.0.1:8000/v1", "apiKey": "local", "timeout": false, "headerTimeout": 3000000, "chunkTimeout": 3000000},
+      "models": {"qwen3.8-flash-next": {"name": "qwen3.8-flash-next", "limit": {"context": 200000, "input": 200000, "output": 200000}}}
     }
   },
   "model": "local/qwen3.8-flash-next",

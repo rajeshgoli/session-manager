@@ -101,9 +101,7 @@ pub fn loaded_config(
     effective.model_id = model.identifier.clone();
     effective.max_agents = model.seats as usize;
     effective.context_window = model.context;
-    if matches!(model.server.as_str(), "mlx-lm" | "mlx-vlm" | "llama.cpp") {
-        effective.output_limit = config.output_limit.min(4096);
-    }
+    effective.output_limit = model.context;
     let endpoint = model.endpoint.trim_end_matches('/');
     effective.model_base_url = if endpoint.ends_with("/v1") {
         endpoint.into()
@@ -340,6 +338,11 @@ impl LaunchFiles {
                     ("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into()),
                     ("OPENCODE_DISABLE_LSP_DOWNLOAD".into(), "1".into()),
                     ("OPENCODE_ENABLE_EXA".into(), "1".into()),
+                    // OpenCode 1.17.9 otherwise clamps limit.output to 32,000.
+                    (
+                        "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX".into(),
+                        self.config.output_limit.to_string(),
+                    ),
                     ("OPENCODE_SERVER_USERNAME".into(), "opencode".into()),
                     ("OPENCODE_SERVER_PASSWORD".into(), self.password.clone()),
                     ("SM_SESSION_CREDENTIAL".into(), credential.into()),

@@ -17,6 +17,13 @@ class TestAdapter(unittest.TestCase):
         self.assertEqual(args[args.index("--reasoning-format") + 1], "deepseek")
         self.assertNotEqual(args[args.index("--reasoning") + 1], "off")
 
+    @patch("adapter.subprocess.Popen")
+    def test_mlx_generation_defaults_follow_the_selected_window(self, spawn):
+        for engine, window in [("mlx-lm", "262144"), ("mlx-vlm", "32768")]:
+            adapter.launch(engine, "mlx", adapter.Path("weights"), 1234, "local", window)
+            args = spawn.call_args.args[0]
+            self.assertEqual(args[args.index("--max-tokens") + 1], window)
+
     def setUp(self):
         host = adapter.ThreadingHTTPServer(("127.0.0.1", 0), adapter.Handler)
         self.host = host
