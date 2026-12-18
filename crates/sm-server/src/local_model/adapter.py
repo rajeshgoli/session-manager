@@ -12,7 +12,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def launch(engine, program, weights, port, name):
+def launch(engine, program, weights, port, name, context):
     model = weights.name
     args = [program, "--host", "127.0.0.1", "--port", str(port)]
     if engine == "llama.cpp":
@@ -20,7 +20,7 @@ def launch(engine, program, weights, port, name):
         args += ["-m", str(weights / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-E312-00001-of-00006.gguf"),
                  "--ple", str(weights / "engram/DeepSeek-V4.1-Flash-1214-engram-Q8_0.gguf_file"),
                  "-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on",
-                 "-ngl", "99", "-fit", "off", "-fa", "on", "-c", "32768", "-np", "1",
+                 "-ngl", "99", "-fit", "off", "-fa", "on", "-c", context, "-np", "1",
                  "-b", "512", "-ub", "512", "-ctk", "q8_0", "-ctv", "q8_0",
                  "--cache-ram", "0", "--reasoning", "off", "--no-webui", "--jinja", "-a", name]
     else:
@@ -148,7 +148,7 @@ def ready(port, engine, model):
         conn.close()
 
 
-def main(name, engine, program, weights, port, token):
+def main(name, engine, program, weights, port, token, context):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         backend = sock.getsockname()[1]
@@ -158,7 +158,7 @@ def main(name, engine, program, weights, port, token):
         stopping = True
         if proc.poll() is None:
             proc.terminate()
-    model, proc = launch(engine, program, Path(weights), backend, name)
+    model, proc = launch(engine, program, Path(weights), backend, name, context)
     try:
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
