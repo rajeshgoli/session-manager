@@ -1,0 +1,63 @@
+"""Exercise the two protocol boundaries without loading a model."""
+import http.client
+import json
+import threading
+import unittest
+from unittest.mock import patch
+
+import adapter
+
+
+class TestAdapter(unittest.TestCase):
+    def setUp(self):
+        host = adapter.ThreadingHTTPServer(("127.0.0.1", 0), adapter.Handler)
+        host.token, host.name, host.model, host.backend_port = "local", "qwen4-35b-a3b", "default_model", 1
+        threading.Thread(target=host.serve_forever, args=(.01,), daemon=True).start()
+        self.addCleanup(host.server_close)
+        self.addCleanup(host.shutdown)
+        self.port = host.server_port
+
+    def request(self, body, path="/v1/messages", key="local"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2)
+        self.addCleanup(conn.close)
+        conn.request("POST", path, json.dumps(body), {"x-api-key": key})
+        response = conn.getresponse()
+        return response.status, response.read()
+
+    @patch("adapter.post")
+    def test_judge_copies_exact_policy_and_action_in_fresh_conversation(self, post):
+        policy = "line one\n\nline two \u2192 safe?\n"
+        messages = [dict(role="user", content="Action:\nwrite the file\n")]
+        body = dict(model="judge", system=policy, messages=messages, max_tokens=200, temperature=0)
+        response = post.return_value
+        response.status = 200
+        for finish, status in (("length", 502), ("stop", 200)):
+            response.read.return_value = json.dumps(dict(choices=[
+                dict(finish_reason=finish, message=dict(content="DENY: destructive action"))
+            ])).encode()
+            code, text = self.request(body)
+            self.assertEqual(code, status)
+            data = post.call_args.args[1]
+            self.assertEqual(data["messages"], [dict(role="system", content=policy), *messages])
+            self.assertEqual(data["model"], "default_model")
+            self.assertEqual((data["temperature"], data["max_tokens"]), (0, 200))
+            if code == 200:
+                self.assertIn(b"DENY: destructive action", text)
+                self.assertIn(b"message_stop", text)
+
+    @patch("adapter.post")
+    def test_only_fixed_model_and_no_management(self, post):
+        self.assertEqual(self.request({}, key="invalid")[0], 403)
+        self.assertEqual(self.request({}, "/v1/load")[0], 403)
+        self.assertEqual(self.request({"model":"other"}, "/v1/chat/completions")[0], 400)
+        media = [{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///x"}}]}]
+        self.assertEqual(self.request(dict(model="qwen4-35b-a3b",messages=media), "/v1/chat/completions")[0],400)
+        post.assert_not_called()
+        post.return_value.status = 503
+        body = dict(model="qwen4-35b-a3b", messages=[], adapter="/tmp/test", tools=[{"type":"function"}])
+        self.assertEqual(self.request(body, "/v1/chat/completions")[0], 503)
+        self.assertEqual(post.call_args.args[1], dict(model="default_model", messages=[], tools=body["tools"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

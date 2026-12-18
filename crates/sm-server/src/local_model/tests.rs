@@ -886,3 +886,83 @@ fn failed_manual_load_still_requires_an_explicit_new_load() {
     assert_eq!(failed.state, "unloaded");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn picker_never_replaces_a_live_or_parked_agents_model() {
+    let (host, backend, root) = fixture();
+    let mut m = ready(&host);
+    let _store = local_session(&host, "idle");
+    assert_eq!(host.select(identifier(FLASH_KEY)).unwrap().pid, m.pid);
+    for state in ["ready", "yielded", "unloaded"] {
+        m.state = state.into();
+        host.save(&m).unwrap();
+        let err = host.select("qwen4-35b-a3b".into()).unwrap_err();
+        assert!(err.to_string().contains("Retire current local agents"));
+        assert_eq!(host.record().unwrap().unwrap().key, FLASH_KEY);
+    }
+    assert_eq!(backend.stopped.load(Ordering::SeqCst), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unknown_or_invalid_switch_does_not_displace_ready_model() {
+    let (host, backend, root) = fixture();
+    ready(&host);
+    assert!(host.select("untrusted/path".into()).is_err());
+    assert!(host
+        .load_inner(request("invalid", None, Some(12), None), true)
+        .is_err());
+    assert_eq!(host.record().unwrap().unwrap().state, "ready");
+    assert_eq!(backend.stopped.load(Ordering::SeqCst), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn model_switch_stops_the_previous_host_before_replacing_its_record() {
+    let (host, server, root) = fixture();
+    let mut old = ready(&host);
+    old.key = "previous".into();
+    old.identifier = "previous".into();
+    host.save(&old).unwrap();
+    server.fail_stop.store(true, Ordering::SeqCst);
+    assert!(host.select(identifier(FLASH_KEY)).is_err());
+    assert_eq!(server.stopped.load(Ordering::SeqCst), 1);
+    assert_eq!(server.started.load(Ordering::SeqCst), 0);
+    assert_eq!(host.record().unwrap().unwrap().key, "previous");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "requires installed model weights and an isolated real Mac tmux socket"]
+fn installed_model_pane_switch_and_shutdown() {
+    let (mut host, _, root) = fixture();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    host.config.base_url = format!("http://127.0.0.1:{port}");
+    let backend = Arc::new(CliServer {
+        config: host.config.clone(),
+        socket: format!("picker-{}", std::process::id()),
+        port,
+    });
+    host.backend = backend.clone();
+    let result = (|| -> Result<()> {
+        for name in ["inkling-2-mini", "qwen4-35b-a3b"] {
+            let mut m = host.prepare(request(name, None, None, None))?;
+            host.load_prepared(&mut m, i64::MAX)?;
+            assert_eq!(backend.models()?["data"][0]["id"], name);
+            assert_eq!(host.record()?.unwrap().state, "ready");
+            host.unload(false, None)?;
+            assert!(!backend.running(&m)?);
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        eprintln!("{:?}", backend.tmux(&["capture-pane", "-pt", "model"]));
+        let _ = host.unload(false, None);
+        panic!("{e:#}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}

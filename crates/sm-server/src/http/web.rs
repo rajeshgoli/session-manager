@@ -308,7 +308,8 @@ mod tests {
         // main at c8e0fb8 had reached 564.5 KiB unbudgeted; compact paired
         // Claude Week/Fable and collapsible warnings & Agy Claude (#2820)
         // add ~4.6 KiB.
-        const BUDGET: usize = 570 * 1024;
+        // Installed local model picker and on-demand switching (#2831).
+        const BUDGET: usize = 572 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",

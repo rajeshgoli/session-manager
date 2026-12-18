@@ -81,6 +81,8 @@ def prepare(args):
         "--contained-processes",
         "--immutable-exec-dir", str(python_root), "--read-only-dir", str(python_root),
     ])
+    if args.service_state_dir:
+        profile_args.service_state_dir.append(str(args.service_state_dir))
     profile = state / "wall.sb"
     profile_args.command_groups = opencode if args.opencode_binary else None
     # This credential-free fixture admits only its explicit service ports and
@@ -114,6 +116,7 @@ def prepare(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--service-state-dir", type=Path)
     parser.add_argument("--opencode-binary", type=Path)
     parser.add_argument("--control-port", type=int, required=True)
     parser.add_argument("--gateway-port", type=int, default=18600)

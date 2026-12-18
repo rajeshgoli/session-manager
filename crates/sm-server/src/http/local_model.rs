@@ -22,12 +22,18 @@ pub(super) async fn status(
     .map_err(|e| ApiError::from(anyhow::anyhow!(e)))??;
     Ok(Json(result))
 }
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Load {
+    Select { select: String },
+    Explicit(crate::local_model::LoadRequest),
+}
 pub(super) async fn load(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
-    Json(request): Json<crate::local_model::LoadRequest>,
+    Json(request): Json<Load>,
 ) -> Result<Json<Value>, ApiError> {
     if crate::local_identity::current().is_none() {
         follows::owner_web_or_guard(&state, &headers, peer, "POST", &uri)?;
@@ -35,7 +41,10 @@ pub(super) async fn load(
     ensure_core_writes_enabled(&state)?;
     let host = host(&state)?;
     let result = tokio::task::spawn_blocking(move || {
-        host.load(request)?;
+        match request {
+            Load::Explicit(load) => host.load(load)?,
+            Load::Select { select } => host.select(select)?,
+        };
         host.status()
     })
     .await

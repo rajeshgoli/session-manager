@@ -16,11 +16,16 @@ pub(crate) struct PreparedLaunch {
 }
 
 pub(crate) fn prepare_launch() -> PreparedLaunch {
-    prepare_launch_for("launch", 18600, 18700)
+    prepare_launch_for_inner("launch", 18600, 18700, None, None)
 }
 
-pub(crate) fn prepare_launch_for(agent: &str, gateway: u16, egress: u16) -> PreparedLaunch {
-    prepare_launch_for_inner(agent, gateway, egress, None)
+pub(crate) fn prepare_launch_for(
+    agent: &str,
+    gateway: u16,
+    egress: u16,
+    service_dir: &Path,
+) -> PreparedLaunch {
+    prepare_launch_for_inner(agent, gateway, egress, None, Some(service_dir))
 }
 
 fn prepare_launch_for_inner(
@@ -28,6 +33,7 @@ fn prepare_launch_for_inner(
     gateway: u16,
     egress: u16,
     opencode: Option<&Path>,
+    service_dir: Option<&Path>,
 ) -> PreparedLaunch {
     let directory = TestDirectory::new();
     let broker = directory.path().join("h/s/a/tmp/b");
@@ -58,6 +64,9 @@ fn prepare_launch_for_inner(
     let scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/local-wall");
     let mut preparation = Command::new("python3");
     preparation.arg(scripts.join("test_launch.py"));
+    if let Some(dir) = service_dir {
+        preparation.arg("--service-state-dir").arg(dir);
+    }
     if let Some(source) = opencode {
         preparation.arg("--opencode-binary").arg(source);
     }
@@ -269,7 +278,7 @@ fn production_wall_pinned_opencode_serves_authenticated_health() {
     let version = Command::new(&source).arg("--version").output().unwrap();
     assert!(version.status.success());
     assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), "1.17.9");
-    let prepared = prepare_launch_for_inner("launch", 18600, 18700, Some(&source));
+    let prepared = prepare_launch_for_inner("launch", 18600, 18700, Some(&source), None);
     // Production registers the generated wall before starting its native
     // runtime. Exercise that path as well as LaunchBinding's validation.
     let queue_state = prepared._directory.path().join("queue-service");

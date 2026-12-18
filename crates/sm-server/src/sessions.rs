@@ -333,7 +333,7 @@ struct SessionClearLock {
     available: Condvar,
 }
 
-struct SessionClearGuard {
+pub(crate) struct SessionClearGuard {
     lock: Arc<SessionClearLock>,
 }
 
@@ -7400,7 +7400,10 @@ impl SessionStore {
         ))
     }
 
-    fn lock_named_clear_operation(&self, operation_key: &str) -> Result<SessionClearGuard> {
+    pub(crate) fn lock_named_clear_operation(
+        &self,
+        operation_key: &str,
+    ) -> Result<SessionClearGuard> {
         let lock = {
             let mut locks = self
                 .clear_operation_locks

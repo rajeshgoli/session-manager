@@ -20,9 +20,9 @@ export function useLocalModel() {
     // or not, from /client/model, so an unloaded model can still be picked (sm#2297).
     const refresh = () => Promise.all([
       api('/client/session-models?provider=opencode'),
-      api('/client/model').then(value => value?.model || null).catch(() => null),
+      api('/client/model').catch(() => null),
     ])
-      .then(([value, record]) => { if (alive) setLocal({ ...value, record }); })
+      .then(([value, status]) => { if (alive) setLocal({ ...value, record: status?.model, catalog: status?.catalog || [], used: status?.seats_used || 0 }); })
       .catch(() => { if (alive) setLocal(null); });
     refresh();
     const timer = setInterval(refresh, 5000);
@@ -36,20 +36,31 @@ export function useOpen() {
   useEffect(() => () => { open.current = false; }, []);
   return open;
 }
-/** The known local model needs loading before an agent can start on it. */
-const needsLoad = local => !local?.models?.length && !!local?.record && !['loading', 'ready', 'draining'].includes(local.record.state);
-export const localBlocked = (local, provider) => provider === 'opencode'
-  && (local?.models?.length ? local.available === false : !needsLoad(local));
-/** Loads the known local model if none is loaded; returns the model to start on. */
-export async function ensureLocalLoaded(local) {
-  if (local?.models?.length) return local.models[0];
-  const { key, seats, context, identifier } = local.record;
-  await api('/client/model/load', { method: 'POST', body: { key, seats, context } });
-  return identifier;
+const currentModel = local => local?.models?.[0] || local?.record?.identifier;
+const localNames = local => [...new Set([currentModel(local), ...(local?.catalog || [])].filter(Boolean))];
+export const localModelName = local => localNames(local)[0] || null;
+export const localKey = name => '__local__:' + name;
+export function localBlocked(local, provider, name) {
+  if (provider !== 'opencode') return false;
+  name ||= localModelName(local);
+  if (!localNames(local).includes(name) || ['loading', 'draining'].includes(local?.record?.state)) return true;
+  if (name !== currentModel(local)) return local.used > 0;
+  if (local.models?.includes(name)) return local.available === false;
+  return local.record?.state === 'ready';
 }
-/** The local model sm can start on, loaded or not, else null. */
-export const localModelName = local => local?.models?.[0] || local?.record?.identifier || null;
-export const LOCAL_TYPE = '__local__';
+export async function ensureLocalLoaded(local, selected) {
+  const name = selected || localModelName(local);
+  if (local.models?.includes(name)) return name;
+  if (local.catalog?.includes(name) && name !== local.record?.identifier) {
+    const result = await api('/client/model/load', { method: 'POST', body: { select: name } });
+    if (result.model?.identifier !== name || result.model?.state !== 'ready') throw new Error('Selected model did not become ready');
+  } else {
+    const { key, seats, context, identifier } = local.record;
+    if (name !== identifier) throw new Error('Selected model is no longer installed');
+    await api('/client/model/load', { method: 'POST', body: { key, seats, context } });
+  }
+  return name;
+}
 export const AGY_TYPE = '__agy__';
 /** One-click Agy Quick Start card whenever agent_types has no custom agy entry. */
 export function agyPreset(settings, onPick) {
@@ -71,21 +82,25 @@ export function matchesAgyPreset(settings, choice) {
   return (choice.model || null) === (saved.model || null)
     && (choice.reasoning_effort ?? choice.effort ?? null) === (saved.effort || null);
 }
-/** The local model as a preset card, local/<model> (sm#2307); null when sm knows no local model. */
-export function localPreset(local, onPick) {
-  const name = localModelName(local);
-  if (!name) return null;
-  const state = local.record?.state;
-  const detail = local.models?.length ? local.reason || 'Local · loaded'
-    : state === 'loading' ? 'Local · loading…'
-    : state === 'draining' ? 'Local · unloading…'
-    : 'Local · not loaded; Start loads it (minutes)';
-  return { key: LOCAL_TYPE, title: `local/${name}`, detail, disabled: localBlocked(local, 'opencode'), onPick: () => onPick(name) };
+const localLabels = new Map([
+  ['qwen3.8-flash-next', 'QFN'], ['inkling-2-mini', 'Mini'],
+  ['qwen4-35b-a3b', 'Qwen4'], ['deepseek-v4.1-flash-e312', 'DeepSeek'],
+]);
+export function localPresets(local, onPick) {
+  return localNames(local).map(name => {
+    const state = local.record?.state;
+    const detail = state === 'loading' ? 'Local · loading…'
+      : state === 'draining' ? 'Local · unloading…'
+      : name !== currentModel(local) && local.used ? 'Retire current local agents to switch'
+      : local.models?.includes(name) ? local.reason || 'Local · loaded'
+      : local.models?.length ? 'Local · Start switches models'
+      : 'Local · not loaded; Start loads it (minutes)';
+    return { key: localKey(name), title: 'local/' + (localLabels.get(name) || name), detail: name + ' · ' + detail, disabled: localBlocked(local, 'opencode', name), onPick: () => onPick(name) };
+  });
 }
-/** Under Local, Model offers only the local model; local agents take no effort. */
 export function LocalModelField({ local, value, onChange }) {
   const name = localModelName(local);
-  const names = [...new Set([value, name].filter(Boolean))];
+  const names = [...new Set([value, ...localNames(local)].filter(Boolean))];
   return html`<div class="fld"><span class="l">Model</span>
     <select class="inp" aria-label="Model" value=${value || name || ''} onChange=${e => onChange(e.target.value)}>
       ${names.map(n => html`<option value=${n}>${n}</option>`)}</select></div>`;
@@ -185,7 +200,7 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
   };
 
   const start = async () => {
-    if (!terminal && localBlocked(local, form.provider)) { setError(local?.reason || 'no local model loaded'); return; }
+    if (!terminal && localBlocked(local, form.provider, form.model)) { setError(local?.reason || 'no local model loaded'); return; }
     if (!validWorkspace(folder)) {
       setError('Choose a workspace: an absolute path or ~/ path.');
       setExpanded(true);
@@ -203,7 +218,7 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
     if (form.model) body.model = form.model;
     if (form.provider === 'opencode') {
       try {
-        body.model = await ensureLocalLoaded(local);
+        body.model = await ensureLocalLoaded(local, form.model);
         if (!open.current) return;
       } catch (e) {
         setError(`Local model did not load: ${e.message}`);
@@ -243,7 +258,7 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
     const agyCard = agyPreset(settings, choice => { setTerminal(false); setOther(false); set(choice); });
     const chosen = terminal ? TERMINAL_TYPE
       : other ? OTHER_TYPE
-      : form.provider === 'opencode' ? LOCAL_TYPE
+      : form.provider === 'opencode' ? localKey(form.model)
       : matched || (agyCard && matchesAgyPreset(settings, form) ? AGY_TYPE : OTHER_TYPE);
     const pick = (type) => {
       setTerminal(false);
@@ -252,7 +267,7 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
     };
     content = html`
       <${TypePicker} settings=${settings} value=${chosen} onPick=${pick}
-        extra=${[agyCard, localPreset(local, model => { setTerminal(false); setOther(false); set({ provider: 'opencode', model, effort: null }); }),
+        extra=${[agyCard, ...localPresets(local, model => { setTerminal(false); setOther(false); set({ provider: 'opencode', model, effort: null }); }),
           { key: TERMINAL_TYPE, title: '▹ Terminal', detail: 'zsh in a folder', onPick: () => { setTerminal(true); setError(null); } }].filter(Boolean)} />
       ${chosen === OTHER_TYPE
         ? html`
@@ -296,7 +311,7 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
       ${error ? html`<p class="err">${error}</p>` : null}
       <div class="row">
         <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-        <button type="button" class="btn pri" disabled=${busy || (!terminal && localBlocked(local, form.provider))} onClick=${start}>${busy ? (!terminal && form.provider === 'opencode' && !local?.models?.length ? 'Loading model…' : 'Starting…') : 'Start'}</button>
+        <button type="button" class="btn pri" disabled=${busy || (!terminal && localBlocked(local, form.provider, form.model))} onClick=${start}>${busy ? (!terminal && form.provider === 'opencode' && !local?.models?.includes(form.model) ? 'Loading model…' : 'Starting…') : 'Start'}</button>
       </div>`;
   }
   return html`<${Popover} onClose=${onClose} align=${align}>
