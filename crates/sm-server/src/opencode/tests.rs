@@ -506,6 +506,18 @@ fn approved_agent_config_matches_fixture_and_owner_web_ruling() {
 }
 
 #[test]
+fn deepseek_advertises_separate_reasoning_content() {
+    let config = OpencodeConfig {
+        model_id: "deepseek-v4.1-flash-e312".into(),
+        ..OpencodeConfig::default()
+    };
+    let rendered: Value = serde_json::from_str(&config.render_agent_config().unwrap()).unwrap();
+    let model = &rendered["provider"]["local"]["models"][&config.model_id];
+    assert_eq!(model["reasoning"], true);
+    assert_eq!(model["interleaved"]["field"], "reasoning_content");
+}
+
+#[test]
 fn rendered_limits_keep_pinned_compaction_above_the_reminder_threshold() {
     for (context, output, expected_trigger) in [
         (200_000, 32_000, 180_000),

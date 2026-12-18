@@ -14,9 +14,13 @@ class TestAdapter(unittest.TestCase):
         adapter.launch("llama.cpp", "llama-server", adapter.Path("weights"), 1234, "deepseek", "262144")
         args = spawn.call_args.args[0]
         self.assertEqual(args[args.index("-c") + 1], "262144")
+        self.assertEqual(args[args.index("--reasoning-format") + 1], "deepseek")
+        self.assertNotEqual(args[args.index("--reasoning") + 1], "off")
 
     def setUp(self):
         host = adapter.ThreadingHTTPServer(("127.0.0.1", 0), adapter.Handler)
+        self.host = host
+        host.engine = "mlx-lm"
         host.token, host.name, host.model, host.backend_port = "local", "qwen4-35b-a3b", "default_model", 1
         threading.Thread(target=host.serve_forever, args=(.01,), daemon=True).start()
         self.addCleanup(host.server_close)
@@ -50,6 +54,20 @@ class TestAdapter(unittest.TestCase):
             if code == 200:
                 self.assertIn(b"DENY: destructive action", text)
                 self.assertIn(b"message_stop", text)
+
+    @patch("adapter.post")
+    def test_deepseek_reasoning_is_scoped_to_agent_requests(self, post):
+        self.host.engine = "llama.cpp"
+        self.host.model = self.host.name = "deepseek-v4.1-flash-e312"
+        post.return_value.status = 503
+        messages = [dict(role="user", content="hello")]
+        self.request(dict(model=self.host.name, messages=messages, stream=True),
+                     "/v1/chat/completions")
+        self.request(dict(model="judge", messages=messages, system="policy", temperature=0, max_tokens=200))
+        agent, judge = [call.args[1] for call in post.call_args_list]
+        self.assertEqual(agent["chat_template_kwargs"], dict(thinking_mode="thinking", enable_thinking=True))
+        self.assertEqual(judge["chat_template_kwargs"], dict(thinking_mode="chat", enable_thinking=False))
+        self.assertEqual(judge["messages"], [dict(role="system", content="policy"), *messages])
 
     @patch("adapter.post")
     def test_only_fixed_model_and_no_management(self, post):
