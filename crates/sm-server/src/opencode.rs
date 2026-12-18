@@ -44,7 +44,7 @@ impl Default for OpencodeConfig {
             model_base_url: "http://127.0.0.1:8000/v1".into(),
             model_id: "qwen3.8-flash-next".into(),
             context_window: 200000,
-            output_limit: 32000,
+            output_limit: 200_000,
             max_agents: 1,
             judge_url: "http://127.0.0.1:8441".into(),
             health_timeout_secs: 60,
@@ -61,8 +61,8 @@ impl OpencodeConfig {
         if self.max_agents == 0 || self.health_timeout_secs == 0 || self.confirm_timeout_secs == 0 {
             bail!("opencode agent limit and timeouts must be positive");
         }
-        if self.output_limit == 0 || self.context_window <= self.output_limit {
-            bail!("opencode context_window must exceed its positive output_limit");
+        if self.output_limit == 0 || self.context_window < self.output_limit {
+            bail!("opencode output_limit must be positive and fit in context_window");
         }
         for (name, value) in [
             ("binary", &self.binary),
@@ -100,7 +100,7 @@ impl OpencodeConfig {
             "lsp": false, "formatter": false,
             "provider": {"local": {
                 "npm": "@ai-sdk/openai-compatible", "name": "Local model",
-                "options": {"baseURL": self.model_base_url, "apiKey": "local", "timeout": 3000000},
+                "options": {"baseURL": self.model_base_url, "apiKey": "local", "timeout": false, "headerTimeout": 3000000, "chunkTimeout": 3000000},
                 "models": {&self.model_id: model}
             }},
             "model": format!("local/{}", self.model_id),

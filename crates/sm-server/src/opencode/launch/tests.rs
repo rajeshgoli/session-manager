@@ -109,6 +109,32 @@ fn loaded_model_state_and_identifier_authorize_admission() {
 }
 
 #[test]
+fn local_generation_uses_the_loaded_window_and_preserves_auto_compaction() {
+    for (server, window) in [
+        ("llama.cpp", 262_144),
+        ("mlx-lm", 262_144),
+        ("mlx-vlm", 32_768),
+        ("mtplx", 200_000),
+    ] {
+        let mut record = model("ready");
+        record.server = server.into();
+        record.context = window;
+        let config = OpencodeConfig {
+            output_limit: 4096,
+            ..Default::default()
+        };
+        let loaded = loaded_config(&config, Some(&record), None).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&loaded.render_agent_config().unwrap()).unwrap();
+        let limits = &json["provider"]["local"]["models"]["actual-model"]["limit"];
+        assert_eq!(limits["input"], window);
+        assert_eq!(limits["output"], window);
+        assert_eq!(json["compaction"]["auto"], true);
+        assert_eq!(json["compaction"]["reserved"], window / 10);
+    }
+}
+
+#[test]
 fn ordinary_second_launch_is_refused_and_authorized_handoff_keeps_the_seat() {
     let config = OpencodeConfig::default();
     check_seat(&config, &[], None).unwrap();
@@ -191,6 +217,7 @@ fn recovery_reopens_saved_model_and_secret_without_repreparing_or_creating_secre
     let changed = OpencodeConfig {
         model_id: "new-default".into(),
         context_window: 100000,
+        output_limit: 100000,
         ..fixture.config.clone()
     };
     let recovered = LaunchFiles::reopen(&changed, &files.binding).unwrap();
@@ -350,6 +377,10 @@ fn stage_binds_the_real_durable_owner_and_explicit_provider_environment() {
     assert_eq!(settings["OPENCODE_SERVER_PASSWORD"], files.password);
     assert_eq!(settings["SM_SESSION_CREDENTIAL"], "credential");
     assert_eq!(settings["OPENCODE_ENABLE_EXA"], "1");
+    assert_eq!(
+        settings["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"],
+        files.config.output_limit.to_string()
+    );
     assert!(settings.keys().all(|key| !key.starts_with("LOCAL_")
         && !key.starts_with("ANTHROPIC_")
         && !key.starts_with("OPENAI_")));

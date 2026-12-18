@@ -20,14 +20,14 @@ def launch(engine, program, weights, port, name, context):
         args += ["-m", str(weights / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-E312-00001-of-00006.gguf"),
                  "--ple", str(weights / "engram/DeepSeek-V4.1-Flash-1214-engram-Q8_0.gguf_file"),
                  "-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on",
-                 "-ngl", "99", "-fit", "off", "-fa", "on", "-c", context, "-np", "1",
+                 "-ngl", "99", "-fit", "off", "-fa", "on", "--no-context-shift", "-c", context, "-np", "1",
                  "-b", "512", "-ub", "512", "-ctk", "q8_0", "-ctv", "q8_0",
                  "--cache-ram", "0", "--reasoning", "auto", "--reasoning-format", "deepseek", "--no-webui", "--jinja", "-a", name]
     else:
         args += ["--model", str(weights) if engine == "mlx-lm" else model]
         if engine == "mlx-lm":
             model = "default_model"
-            args += ["--max-tokens", "4096"]
+        args += ["--max-tokens", context]
     return model, subprocess.Popen(args, cwd=weights.parent, env=dict(os.environ, HF_HUB_OFFLINE="1"))
 
 
@@ -81,7 +81,7 @@ class Handler(BaseHTTPRequestHandler):
         judge = self.path == "/v1/messages"
         if not self.authorized() or not (judge or self.path == "/v1/chat/completions"):
             return self.send_error(403)
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.backend_port, timeout=300)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.backend_port, timeout=300 if judge else 3000)
         started = False
         try:
             size = int(self.headers.get("Content-Length", "0"))
