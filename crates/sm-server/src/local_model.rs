@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod profiles;
 const GB: i64 = 1_000_000_000;
 pub const FLASH_KEY: &str = "Youssofal/Qwen3.8-Flash-Next-MTPLX-Optimized-Speed";
 
@@ -233,7 +234,7 @@ impl ModelHost {
         let model = self.record()?;
         let used = self.local_sessions()?.len();
         Ok(
-            serde_json::json!({"model":model,"seats_used":used,"judge_seats":usize::from(used>0),"card":self.queue_card()?}),
+            serde_json::json!({"model":model,"catalog":profiles::catalog(&self.config),"seats_used":used,"judge_seats":usize::from(used>0),"card":self.queue_card()?}),
         )
     }
     fn local_sessions(&self) -> Result<Vec<crate::sessions::SessionRecord>> {
@@ -248,14 +249,59 @@ impl ModelHost {
             .collect())
     }
     pub fn load(&self, request: LoadRequest) -> Result<ModelRecord> {
+        self.load_inner(request, false)
+    }
+
+    pub(super) fn select(&self, key: String) -> Result<ModelRecord> {
+        let key = if key == identifier(FLASH_KEY) {
+            FLASH_KEY.to_owned()
+        } else {
+            key
+        };
+        if self.config.server != "mtplx" || (key != FLASH_KEY && profiles::find(&key).is_none()) {
+            bail!("unknown local model selection");
+        }
+        self.load_inner(
+            LoadRequest {
+                key,
+                seats: None,
+                context: None,
+                reservation: None,
+            },
+            true,
+        )
+    }
+
+    fn load_inner(&self, request: LoadRequest, switch: bool) -> Result<ModelRecord> {
         let _lock = self
             .operation
             .lock()
             .map_err(|_| anyhow::anyhow!("model operation lock poisoned"))?;
-        if self.record()?.is_some_and(|m| m.resident()) {
-            bail!("a local model is already loaded or changing state; unload it first");
+        let _admission = self
+            .sessions
+            .lock_named_clear_operation("local-seat-admission")?;
+        let previous = self.record()?;
+        if let Some(old) = previous.as_ref() {
+            if switch && old.key == request.key && old.state == "ready" {
+                return Ok(old.clone());
+            }
+            if old.resident() && (!switch || old.state != "ready") {
+                bail!("a local model is already loaded or changing state; unload it first");
+            }
+            if old.key != request.key
+                && self.state_file.exists()
+                && self.sessions.has_local_occupants()?
+            {
+                bail!(
+                    "Retire current local agents before changing models, including parked sessions"
+                );
+            }
         }
         let mut model = self.prepare(request)?;
+        if previous.is_some_and(|old| old.resident()) {
+            crate::queue::with_model_load_admission(&self.queue_dir, self.queue_policy, || Ok(()))?;
+            self.unload_locked(false, None)?;
+        }
         let available = crate::queue::host_memory_capacity()
             .context("host memory unavailable; model load refused")?
             .1;
@@ -263,12 +309,26 @@ impl ModelHost {
         Ok(model)
     }
     fn prepare(&self, request: LoadRequest) -> Result<ModelRecord> {
+        let profile = profiles::find(&request.key).filter(|_| self.config.server == "mtplx");
+        let server = profile.map_or(self.config.server.as_str(), |p| p.engine);
         let seats = request.seats.unwrap_or(1);
-        let context = request.context.unwrap_or(self.config.context_window);
+        let context = request.context.unwrap_or(if profile.is_some() {
+            32768
+        } else {
+            self.config.context_window
+        });
+        if let Some(p) = profile {
+            if seats != 1 || context != 32768 {
+                bail!("installed local models require one seat and 32768 context");
+            }
+            p.check()?;
+        }
         if request.key.trim().is_empty() || request.key.starts_with('-') {
             bail!("model key must be nonempty and cannot start with '-' ");
         }
-        if seats == 0 || seats > 64 || !(100_000..=2_000_000).contains(&context) {
+        if profile.is_none()
+            && (seats == 0 || seats > 64 || !(100_000..=2_000_000).contains(&context))
+        {
             bail!("seats must be 1..64 and context must be 100000..2000000");
         }
         let previous: i64 = self
@@ -276,7 +336,7 @@ impl ModelHost {
             .query_row(
                 "SELECT measured_peak_bytes FROM local_model_peaks
             WHERE key=?1 AND server=?2 AND seats=?3 AND context=?4",
-                params![request.key, self.config.server, seats, context],
+                params![request.key, server, seats, context],
                 |r| r.get(0),
             )
             .optional()?
@@ -295,7 +355,10 @@ impl ModelHost {
         let peak = previous.max(seeded);
         let explicit = request.reservation.map(gb_bytes).transpose()?;
         let reservation = if self.config.server == "mtplx" {
-            explicit.unwrap_or(0).max(peak_margin(peak)?)
+            explicit
+                .unwrap_or(0)
+                .max(peak_margin(peak)?)
+                .max(profile.map_or(0, |p| p.gb * GB))
         } else {
             let path = expand_home(&self.config.model_root).join(&request.key);
             let formula = lmstudio_reservation(&path, seats, context);
@@ -311,7 +374,7 @@ impl ModelHost {
         Ok(ModelRecord {
             identifier: identifier(&request.key),
             key: request.key,
-            server: self.config.server.clone(),
+            server: server.to_owned(),
             seats,
             context,
             reservation_bytes: reservation,
@@ -524,7 +587,7 @@ impl ModelHost {
         };
         let footprint = self.backend.footprint(&m)?;
         if let Some(bytes) = footprint.filter(|b| *b > m.measured_peak_bytes) {
-            let reservation = if m.server == "mtplx" {
+            let reservation = if m.server != "lmstudio" {
                 peak_margin(bytes)?
             } else {
                 bytes
@@ -730,14 +793,18 @@ impl ModelServer for CliServer {
                 bail!("LM Studio already has a model loaded outside sm");
             }
         } else {
-            let mut cmd = Command::new(expand_home(&self.config.mtplx_path));
-            cmd.arg("--version");
-            if command_output(cmd, Duration::from_secs(5))
-                .context("MTPLX version probe")?
-                .trim()
-                != "mtplx 2.12.0"
-            {
-                bail!("sm requires MTPLX 2.12.0; upgrade qualification is deliberate");
+            if let Some(profile) = profiles::find(&m.key) {
+                profile.check()?;
+            } else {
+                let mut cmd = Command::new(expand_home(&self.config.mtplx_path));
+                cmd.arg("--version");
+                if command_output(cmd, Duration::from_secs(5))
+                    .context("MTPLX version probe")?
+                    .trim()
+                    != "mtplx 2.12.0"
+                {
+                    bail!("sm requires MTPLX 2.12.0; upgrade qualification is deliberate");
+                }
             }
             if self.pane()?.is_some()
                 || std::net::TcpStream::connect_timeout(
@@ -775,29 +842,33 @@ impl ModelServer for CliServer {
         } else {
             self.config.session_bank_max_bytes
         };
-        let args = vec![
-            expand_home(&self.config.mtplx_path)
-                .to_string_lossy()
-                .into_owned(),
-            "serve".into(),
-            "--model".into(),
-            m.key.clone(),
-            "--profile".into(),
-            "turbo".into(),
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            self.port.to_string(),
-            "--context-window".into(),
-            m.context.to_string(),
-            "--max-active-requests".into(),
-            (m.seats + 1).to_string(),
-            "--batching-preset".into(),
-            "agent".into(),
-            "--api-key".into(),
-            self.config.auth_token.clone(),
-            "--yes".into(),
-        ];
+        let args = if let Some(profile) = profiles::find(&m.key) {
+            profile.args(self.port, &self.config.auth_token)
+        } else {
+            vec![
+                expand_home(&self.config.mtplx_path)
+                    .to_string_lossy()
+                    .into_owned(),
+                "serve".into(),
+                "--model".into(),
+                m.key.clone(),
+                "--profile".into(),
+                "turbo".into(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                self.port.to_string(),
+                "--context-window".into(),
+                m.context.to_string(),
+                "--max-active-requests".into(),
+                (m.seats + 1).to_string(),
+                "--batching-preset".into(),
+                "agent".into(),
+                "--api-key".into(),
+                self.config.auth_token.clone(),
+                "--yes".into(),
+            ]
+        };
         let command = format!(
             "MTPLX_SESSION_BANK_MAX_BYTES={cap} exec {}",
             args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
@@ -809,8 +880,8 @@ impl ModelServer for CliServer {
         self.pane()
     }
     fn ready(&self, m: &ModelRecord) -> Result<bool> {
-        if m.server == "mtplx" && self.pane()?.is_none() {
-            bail!("MTPLX exited before readiness; inspect its private tmux model pane");
+        if m.server != "lmstudio" && self.pane()?.is_none() {
+            bail!("Local model exited before readiness; inspect its private tmux model pane");
         }
         Ok(self
             .models()
@@ -841,7 +912,7 @@ impl ModelServer for CliServer {
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.pane()?.is_some() {
             if Instant::now() >= deadline {
-                bail!("MTPLX process still exists after stop; admission stays blocked");
+                bail!("Local model process still exists after stop; admission stays blocked");
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -860,7 +931,7 @@ impl ModelServer for CliServer {
         }
     }
     fn owned_pid(&self, m: &ModelRecord) -> Result<Option<i32>> {
-        if m.server == "mtplx" {
+        if m.server != "lmstudio" {
             self.pane()
         } else {
             Ok(None)
@@ -870,7 +941,7 @@ impl ModelServer for CliServer {
         let mut cmd = Command::new("/bin/ps");
         cmd.args(["-axo", "pid=,ppid=,command="]);
         let listing = command_output(cmd, Duration::from_secs(2))?;
-        let roots = if m.server == "mtplx" {
+        let roots = if m.server != "lmstudio" {
             self.pane()?.into_iter().collect()
         } else {
             listing
@@ -1073,7 +1144,10 @@ pub fn register_live_with_store(
     // Durable ownership survives an sm restart. Do not silently claim a
     // different backend while a model is resident.
     if let Some(m) = host.record()? {
-        if m.resident() && (m.server != host.config.server || m.endpoint != host.config.base_url) {
+        if m.resident()
+            && (!profiles::host_matches(&host.config.server, &m)
+                || m.endpoint != host.config.base_url)
+        {
             bail!("unload the persisted local model before changing server configuration");
         }
     }

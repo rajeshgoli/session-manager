@@ -19,11 +19,11 @@ export function matchType(types, choice) {
  * Every configured agent type as a one-click button (sm#1981), plus Other,
  * which hands the choice to the provider, model and effort fields.
  * `value` is the chosen type's name, OTHER_TYPE, or null; onPick gets the type, or null for Other.
- * `extra` is one more card before Other, { key, title, detail, disabled, onPick }: the local model (sm#2307).
+ * `extra` adds local model cards before Other.
  */
 export function TypePicker({ settings, value = null, onPick, other = true, extra = null }) {
   const button = (key, title, detail, pick, disabled = false) => html`<button type="button" key=${key} class=${`preset ${value === key ? 'on' : ''}`}
-    aria-pressed=${value === key} disabled=${disabled} onClick=${pick}><b>${title}</b><span>${detail}</span></button>`;
+    aria-pressed=${value === key} disabled=${disabled} title=${detail} aria-description=${detail} onClick=${pick}><b>${title}</b></button>`;
   return html`<div class="launch-presets" role="group" aria-label="Agent type">
     ${agentTypes(settings).map(t => button(t.name, t.name, exactConfig(typeConfig(t)), () => onPick(t)))}
     ${(Array.isArray(extra) ? extra : extra ? [extra] : []).map(card => button(card.key, card.title, card.detail, card.onPick, card.disabled))}

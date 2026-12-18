@@ -78,8 +78,12 @@ async fn two_agents_gateway_queue_restart_and_egress_attribution() {
         let gateway_port = listener.local_addr().unwrap().port();
         let egress = port(FIRST_PORT + 50, LAST_PORT).await;
         let egress_port = egress.local_addr().unwrap().port();
-        let fixture =
-            crate::local_sockets::service::prepare_launch_for(agent, gateway_port, egress_port);
+        let fixture = crate::local_sockets::service::prepare_launch_for(
+            agent,
+            gateway_port,
+            egress_port,
+            &service_dir,
+        );
         registrations.insert(
             agent.to_owned(),
             Registration {

@@ -299,7 +299,7 @@ def generate(args, listeners, minimum_tmp_length):
         )
         lines.append(f"(deny file-read-data (literal {quoted(state_root.parent)}))")
     # Host cargo binaries/config and shell startup profiles must stay immutable.
-    immutable_writes = [cargo, gh, *services] + [
+    immutable_writes = [cargo, gh, *services, (home / ".local/share/orca-trial").resolve()] + [
         (home / p).resolve() for p in (
             ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile",
         )
@@ -363,7 +363,7 @@ def generate(args, listeners, minimum_tmp_length):
         ".ssh", ".claude", ".codex", ".config/session-manager", ".config/git", ".gitconfig",
         "Library/Keychains", "Library/Cookies", "Library/Safari",
         "Library/Application Support/Firefox", "Library/Application Support/Google/Chrome",
-        ".aws", ".claude.json", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
+        ".aws", ".cache/huggingface/token", ".cache/huggingface/stored_tokens", ".claude.json", ".netrc", ".git-credentials", ".npmrc", ".pypirc",
         ".cargo/credentials", ".cargo/credentials.toml", ".cargo/config", ".cargo/config.toml",
     )] + services
     default_sm_data = (home / ".local/share/claude-sessions").resolve()

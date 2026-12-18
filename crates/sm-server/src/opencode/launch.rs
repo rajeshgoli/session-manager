@@ -101,6 +101,9 @@ pub fn loaded_config(
     effective.model_id = model.identifier.clone();
     effective.max_agents = model.seats as usize;
     effective.context_window = model.context;
+    if matches!(model.server.as_str(), "mlx-lm" | "mlx-vlm" | "llama.cpp") {
+        effective.output_limit = config.output_limit.min(4096);
+    }
     let endpoint = model.endpoint.trim_end_matches('/');
     effective.model_base_url = if endpoint.ends_with("/v1") {
         endpoint.into()

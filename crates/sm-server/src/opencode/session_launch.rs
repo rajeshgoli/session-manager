@@ -47,6 +47,14 @@ impl std::fmt::Debug for OpencodeLaunchContext {
 }
 
 impl SessionStore {
+    pub(crate) fn has_local_occupants(&self) -> Result<bool> {
+        let state = self.load_parsed_state()?;
+        Ok(!occupied_opencode_sessions(&state.raw, None)?.is_empty()
+            || self
+                .list_sessions(false)?
+                .iter()
+                .any(|s| s.host.as_deref() == Some("local") && !s.is_stopped()))
+    }
     /// Read-only admission hint; creation repeats the check under its reservation lock.
     pub fn opencode_capacity_reason(&self, config: &OpencodeConfig) -> Result<Option<String>> {
         let occupied = occupied_opencode_sessions(&self.load_parsed_state()?.raw, None)?;
@@ -307,7 +315,8 @@ impl SessionStore {
                 );
             }
         }
-        let config = driver.config(None)?;
+        let admission = self.lock_named_clear_operation("local-seat-admission")?;
+        let config = driver.config(original.model.as_deref())?;
         config.validate()?;
         check_opencode_capacity(
             &config,
@@ -390,6 +399,7 @@ impl SessionStore {
             self.write_raw_json_value(&state)?;
             (record, launch)
         };
+        drop(admission);
         let result = (|| {
             driver.start(&config, &record, &credential, runtime)?;
             let client = driver.client(

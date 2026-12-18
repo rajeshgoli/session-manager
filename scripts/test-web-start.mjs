@@ -77,7 +77,7 @@ for (const width of [390, 1440]) test(`New agent offers project folders and subm
   } finally { await browser.close(); }
 });
 
-for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied', 'free', 'unloaded']) {
+for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied', 'free', 'unloaded', 'switch']) {
   test(`Local ${surface} choice: ${state}`, async () => {
     const browser = await chromium.launch({ channel: 'chrome', headless: true });
     try {
@@ -95,6 +95,8 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
         if (url.pathname === '/client/session-models') return json(url.searchParams.get('provider') === 'opencode'
           ? { models: ['absent', 'unloaded'].includes(state) ? [] : ['loaded-model'], available: state === 'free', reason: state === 'occupied' ? 'no local seat free (1/1 used by worker)' : undefined }
           : { models: [] });
+        if (url.pathname === '/client/model' && state === 'switch') return json({ catalog: ['loaded-model','inkling-2-mini','qwen3.8-flash-next','qwen4-35b-a3b','deepseek-v4.1-flash-e312'], seats_used: 0, model: {identifier: 'loaded-model', state:'ready'} });
+        if (url.pathname === '/client/model/load' && state === 'switch') { posted.push(route.request().postDataJSON()); return json({model:{identifier:'inkling-2-mini',state:'ready'}}); }
         if (url.pathname === '/client/model' && state === 'unloaded') return json({ model: { key: 'org/loaded-model', identifier: 'loaded-model', seats: 1, context: 200000, state: 'unloaded' } });
         if (url.pathname === '/client/model/load') { posted.push(route.request().postDataJSON()); return json({}); }
         if (['/client/sessions', '/client/board/start'].includes(url.pathname)) { posted.push(route.request().postDataJSON()); return json({ id: 'new', session_id: 'new', name: 'local' }); }
@@ -108,13 +110,22 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
       const localRadio = page.getByRole('radio', { name: 'Local', exact: true });
       if (state === 'absent') { assert.equal(await local.count(), 0); assert.equal(await localRadio.count(), 0); return; }
       await local.waitFor();
-      if (state === 'unloaded') await page.getByText('Local · not loaded; Start loads it (minutes)', { exact: true }).waitFor();
+      if (state === 'unloaded') assert.ok((await local.getAttribute('title')).includes('Local · not loaded; Start loads it (minutes)'));
       if (state === 'occupied') {
         assert.equal(await local.isDisabled(), true);
-        await page.getByText('no local seat free (1/1 used by worker)', { exact: true }).waitFor();
+        assert.ok((await local.getAttribute('title')).includes('no local seat free (1/1 used by worker)'));
         return;
       }
-      if (state === 'free') {
+      if (state === 'switch') {
+        const tiles = page.locator('.launch-presets .preset');
+        for (const label of ['Mini', 'QFN', 'Qwen4', 'DeepSeek']) {
+          const tile = tiles.filter({ hasText: 'local/' + label });
+          await tile.waitFor();
+          assert.equal(await tile.innerText(), 'local/' + label);
+          assert.ok(await tile.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetHeight <= 44));
+        }
+        await page.getByText('local/Mini', {exact:true}).click();
+      } else if (state === 'free') {
         await localRadio.click();
         const model = page.getByRole('combobox', { name: 'Model', exact: true });
         assert.deepEqual(await model.locator('option').allTextContents(), ['loaded-model']);
@@ -127,9 +138,10 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
       await page.getByRole('button', { name: 'Start', exact: true }).click();
       await page.waitForFunction(() => window.closedPopover);
       if (state === 'unloaded') assert.deepEqual(posted.shift(), { key: 'org/loaded-model', seats: 1, context: 200000 });
+      if (state === 'switch') assert.deepEqual(posted.shift(), {select:'inkling-2-mini'});
       assert.equal(posted.length, 1);
       assert.equal(posted[0].provider, 'opencode');
-      assert.equal(posted[0].model, 'loaded-model');
+      assert.equal(posted[0].model, state === 'switch' ? 'inkling-2-mini' : 'loaded-model');
       assert.equal(posted[0].reasoning_effort, undefined);
     } finally { await browser.close(); }
   });
