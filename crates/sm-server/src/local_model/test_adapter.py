@@ -9,6 +9,12 @@ import adapter
 
 
 class TestAdapter(unittest.TestCase):
+    @patch("adapter.subprocess.Popen")
+    def test_llama_uses_session_context(self, spawn):
+        adapter.launch("llama.cpp", "llama-server", adapter.Path("weights"), 1234, "deepseek", "262144")
+        args = spawn.call_args.args[0]
+        self.assertEqual(args[args.index("-c") + 1], "262144")
+
     def setUp(self):
         host = adapter.ThreadingHTTPServer(("127.0.0.1", 0), adapter.Handler)
         host.token, host.name, host.model, host.backend_port = "local", "qwen4-35b-a3b", "default_model", 1

@@ -37,7 +37,7 @@ const PROFILES: &[Profile] = &[
         weights: "models/deepseek",
         marker: "models/deepseek/.agent-verified",
         gb: 155,
-        context: 32_768,
+        context: 262_144,
     },
 ];
 fn root() -> PathBuf {
@@ -47,6 +47,14 @@ pub(super) fn find(key: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.key == key)
 }
 impl Profile {
+    // Older Start clients and saved records replay the initial 32K window.
+    pub(super) fn launch_context(&self, requested: u64) -> u64 {
+        if self.engine == "llama.cpp" && requested == 32_768 {
+            self.context
+        } else {
+            requested
+        }
+    }
     fn installed_at(&self, dir: &Path) -> bool {
         let weights = dir.join(self.weights);
         if !dir.join(self.marker).is_file() || !dir.join(self.program).is_file() {
@@ -79,7 +87,7 @@ impl Profile {
         }
         Ok(())
     }
-    pub(super) fn args(&self, port: u16, auth: &str) -> Vec<String> {
+    pub(super) fn args(&self, port: u16, auth: &str, context: u64) -> Vec<String> {
         vec![
             "/usr/bin/python3".into(),
             "-I".into(),
@@ -91,6 +99,7 @@ impl Profile {
             root().join(self.weights).display().to_string(),
             port.to_string(),
             auth.into(),
+            context.to_string(),
         ]
     }
 }

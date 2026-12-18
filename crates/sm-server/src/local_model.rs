@@ -312,10 +312,11 @@ impl ModelHost {
         let profile = profiles::find(&request.key).filter(|_| self.config.server == "mtplx");
         let server = profile.map_or(self.config.server.as_str(), |p| p.engine);
         let seats = request.seats.unwrap_or(1);
-        let context = request
+        let mut context = request
             .context
             .unwrap_or_else(|| profile.map_or(self.config.context_window, |p| p.context));
         if let Some(p) = profile {
+            context = p.launch_context(context);
             if seats != 1 || context != p.context {
                 bail!("{} requires one seat and {} context", p.key, p.context);
             }
@@ -406,6 +407,10 @@ impl ModelHost {
                 required / GB,
                 available / GB
             );
+        }
+        // Automatic reloads reuse the persisted record without calling prepare.
+        if let Some(p) = profiles::find(&m.key).filter(|p| p.engine == m.server) {
+            m.context = p.launch_context(m.context);
         }
         self.backend.preflight(m)?;
         crate::queue::with_model_load_admission(&self.queue_dir, self.queue_policy, || {
@@ -841,7 +846,7 @@ impl ModelServer for CliServer {
             self.config.session_bank_max_bytes
         };
         let args = if let Some(profile) = profiles::find(&m.key) {
-            profile.args(self.port, &self.config.auth_token)
+            profile.args(self.port, &self.config.auth_token, m.context)
         } else {
             vec![
                 expand_home(&self.config.mtplx_path)

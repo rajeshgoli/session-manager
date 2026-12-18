@@ -966,3 +966,12 @@ fn installed_model_pane_switch_and_shutdown() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn deepseek_upgrades_saved_window_only_on_launch() {
+    let p = profiles::find("deepseek-v4.1-flash-e312").unwrap();
+    assert_eq!(p.context, 262_144);
+    assert_eq!(p.launch_context(32_768), p.context);
+    assert_eq!(p.launch_context(123), 123);
+    assert_eq!(profiles::find("inkling-2-mini").unwrap().context, 32_768);
+}
