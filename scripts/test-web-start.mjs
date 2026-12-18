@@ -11,8 +11,11 @@ const shell = `<!doctype html><meta name="viewport" content="width=device-width,
 <div id="app"></div><script type="module">
 import {render} from 'preact'; import {html, bus} from '/assets/ui.js';
 import {NewAgentPopover} from '/assets/start.js';
+window.steps = [];
+bus.on('local-start', step => window.steps.push(step));
+bus.on('toast', item => { window.notice = item.text; });
 bus.on('navigate', path => { window.navigatedTo = path; });
-render(html\`<\${NewAgentPopover} onClose=\${()=>{window.closedPopover=true}}/>\`,document.getElementById('app'));
+render(html\`<\${NewAgentPopover} onClose=\${()=>{window.closedPopover=true; render(null,document.getElementById('app'))}}/>\`,document.getElementById('app'));
 </script>`;
 for (const width of [390, 1440]) test(`New agent offers project folders and submits home paths at ${width}px`, async () => {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
@@ -77,12 +80,15 @@ for (const width of [390, 1440]) test(`New agent offers project folders and subm
   } finally { await browser.close(); }
 });
 
-for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied', 'free', 'unloaded', 'switch']) {
+for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied', 'free', 'unloaded', 'switch', 'failure']) {
   test(`Local ${surface} choice: ${state}`, async () => {
     const browser = await chromium.launch({ channel: 'chrome', headless: true });
     try {
       const page = await browser.newPage({ viewport: { width: 390, height: 1000 } });
       const posted = [];
+      const delayed = state === 'switch' || state === 'failure';
+      let release;
+      const loading = new Promise(resolve => { release = resolve; });
       const boardShell = shell.replace("import {NewAgentPopover} from '/assets/start.js';", "import {TicketStart} from '/assets/board-start.js';")
         .replace('<${NewAgentPopover} onClose=', '<${TicketStart} ticket=${{repo:"acme/repo",number:12,state:"ready",title:"Fix"}} onClose=');
       await page.route('https://start.test/**', async route => {
@@ -95,8 +101,11 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
         if (url.pathname === '/client/session-models') return json(url.searchParams.get('provider') === 'opencode'
           ? { models: ['absent', 'unloaded'].includes(state) ? [] : ['loaded-model'], available: state === 'free', reason: state === 'occupied' ? 'no local seat free (1/1 used by worker)' : undefined }
           : { models: [] });
-        if (url.pathname === '/client/model' && state === 'switch') return json({ catalog: ['loaded-model','inkling-2-mini','qwen3.8-flash-next','qwen4-35b-a3b','deepseek-v4.1-flash-e312'], seats_used: 0, model: {identifier: 'loaded-model', state:'ready'} });
-        if (url.pathname === '/client/model/load' && state === 'switch') { posted.push(route.request().postDataJSON()); return json({model:{identifier:'inkling-2-mini',state:'ready'}}); }
+        if (url.pathname === '/client/model' && delayed) return json({ catalog: ['loaded-model','inkling-2-mini','qwen3.8-flash-next','qwen4-35b-a3b','deepseek-v4.1-flash-e312'], seats_used: 0, model: {identifier: 'loaded-model', state:'ready'} });
+        if (url.pathname === '/client/model/load' && delayed) {
+          await loading;
+          if (state === 'failure') return route.fulfill({ status: 503, json: { detail: 'Model unavailable' } });
+          posted.push(route.request().postDataJSON()); return json({model:{identifier:'inkling-2-mini',state:'ready'}}); }
         if (url.pathname === '/client/model' && state === 'unloaded') return json({ model: { key: 'org/loaded-model', identifier: 'loaded-model', seats: 1, context: 200000, state: 'unloaded' } });
         if (url.pathname === '/client/model/load') { posted.push(route.request().postDataJSON()); return json({}); }
         if (['/client/sessions', '/client/board/start'].includes(url.pathname)) { posted.push(route.request().postDataJSON()); return json({ id: 'new', session_id: 'new', name: 'local' }); }
@@ -116,7 +125,7 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
         assert.ok((await local.getAttribute('title')).includes('no local seat free (1/1 used by worker)'));
         return;
       }
-      if (state === 'switch') {
+      if (delayed) {
         const tiles = page.locator('.launch-presets .preset');
         for (const label of ['Mini', 'QFN', 'Qwen4', 'DeepSeek']) {
           const tile = tiles.filter({ hasText: 'local/' + label });
@@ -137,6 +146,19 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
       assert.equal(await page.getByRole('radiogroup', { name: 'Effort', exact: true }).count(), 0);
       await page.getByRole('button', { name: 'Start', exact: true }).click();
       await page.waitForFunction(() => window.closedPopover);
+      if (delayed) {
+        await page.waitForFunction(() => window.steps[0] === 'Loading inkling-2-mini…');
+        assert.equal(posted.length, 0);
+        await page.evaluate(() => history.pushState({}, '', '/queue'));
+        release();
+      }
+      await page.waitForFunction(() => window.steps.at(-1) === '');
+      if (state === 'failure') {
+        assert.match(await page.evaluate(() => window.notice), /Could not start inkling-2-mini/);
+        assert.equal(posted.length, 0);
+        return;
+      }
+      if (surface === 'new') assert.equal(await page.evaluate(() => window.navigatedTo), delayed ? undefined : '/terminal/new');
       if (state === 'unloaded') assert.deepEqual(posted.shift(), { key: 'org/loaded-model', seats: 1, context: 200000 });
       if (state === 'switch') assert.deepEqual(posted.shift(), {select:'inkling-2-mini'});
       assert.equal(posted.length, 1);

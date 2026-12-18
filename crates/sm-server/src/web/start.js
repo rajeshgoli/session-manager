@@ -2,7 +2,7 @@
 // type and press Start, or Other for provider, model and effort; "Change"
 // opens the workspace, name and first message in the same panel.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { html, api, Popover, Seg, homeRelative, navigate } from './ui.js';
+import { html, api, Popover, Seg, homeRelative, navigate, bus, toast } from './ui.js';
 import { TypePicker, OTHER_TYPE, agentTypes, exactConfig, matchType } from './launch-fields.js';
 import { createShell, shellError } from './shell.js';
 const TERMINAL_TYPE = '__terminal__';
@@ -26,7 +26,8 @@ export function useLocalModel() {
       .catch(() => { if (alive) setLocal(null); });
     refresh();
     const timer = setInterval(refresh, 5000);
-    return () => { alive = false; clearInterval(timer); };
+    const off = bus.on('local-start', refresh);
+    return () => { alive = false; clearInterval(timer); off(); };
   }, []);
   return local;
 }
@@ -40,10 +41,30 @@ const currentModel = local => local?.models?.[0] || local?.record?.identifier;
 const localNames = local => [...new Set([currentModel(local), ...(local?.catalog || [])].filter(Boolean))];
 export const localModelName = local => localNames(local)[0] || null;
 export const localKey = name => '__local__:' + name;
+let launching = false;
+export async function launchLocal(local, body, path, close, done) {
+  if (launching) return;
+  launching = true;
+  const name = body.model || localModelName(local);
+  const progress = step => bus.emit('local-start', step && step + ' ' + name + '…');
+  try {
+    close();
+    if (!local.models?.includes(name)) progress('Loading');
+    body.model = await ensureLocalLoaded(local, name);
+    progress('Starting');
+    const result = await api(path, { method: 'POST', body });
+    done(result);
+  } catch (e) {
+    toast(`Could not start ${name}: ${e.message}`, null, { ms: 15000 });
+  } finally {
+    launching = false;
+    progress('');
+  }
+}
 export function localBlocked(local, provider, name) {
   if (provider !== 'opencode') return false;
   name ||= localModelName(local);
-  if (!localNames(local).includes(name) || ['loading', 'draining'].includes(local?.record?.state)) return true;
+  if (launching || !localNames(local).includes(name) || ['loading', 'draining'].includes(local?.record?.state)) return true;
   if (name !== currentModel(local)) return local.used > 0;
   if (local.models?.includes(name)) return local.available === false;
   return local.record?.state === 'ready';
@@ -143,7 +164,6 @@ const validWorkspace = (path) => !!path && (path.startsWith('/') || path === '~'
 export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
   const [settings, setSettings] = useState(null);
   const local = useLocalModel();
-  const open = useOpen();
   const [watch, setWatch] = useState(null);
   const [error, setError] = useState(null);
   const [expanded, setExpanded] = useState(!!prefill.message);
@@ -216,19 +236,17 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
     }
     const body = { provider: form.provider, working_dir: folder };
     if (form.model) body.model = form.model;
-    if (form.provider === 'opencode') {
-      try {
-        body.model = await ensureLocalLoaded(local, form.model);
-        if (!open.current) return;
-      } catch (e) {
-        setError(`Local model did not load: ${e.message}`);
-        setBusy(false);
-        return;
-      }
-    }
     if (form.effort) body.reasoning_effort = form.effort;
     if (form.name.trim()) body.name = form.name.trim();
     if (form.message.trim()) body.initial_message = form.message.trim();
+    if (form.provider === 'opencode') {
+      const origin = location.href;
+      return launchLocal(local, body, '/client/sessions', onClose, started => {
+        const show = () => navigate(`/terminal/${encodeURIComponent(started.id)}`);
+        if (location.href === origin) show();
+        else toast(`Started ${started.name || body.model}`, null, { action: { label: 'Open', run: show } });
+      });
+    }
     try {
       const started = await api('/client/sessions', { method: 'POST', body });
       onClose();
@@ -311,7 +329,7 @@ export function NewAgentPopover({ prefill = {}, onClose, align = 'right' }) {
       ${error ? html`<p class="err">${error}</p>` : null}
       <div class="row">
         <button type="button" class="btn" onClick=${onClose}>Cancel</button>
-        <button type="button" class="btn pri" disabled=${busy || (!terminal && localBlocked(local, form.provider, form.model))} onClick=${start}>${busy ? (!terminal && form.provider === 'opencode' && !local?.models?.includes(form.model) ? 'Loading model…' : 'Starting…') : 'Start'}</button>
+        <button type="button" class="btn pri" disabled=${busy || (!terminal && localBlocked(local, form.provider, form.model))} onClick=${start}>${busy ? 'Starting…' : 'Start'}</button>
       </div>`;
   }
   return html`<${Popover} onClose=${onClose} align=${align}>
