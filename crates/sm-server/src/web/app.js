@@ -166,6 +166,7 @@ function App() {
   const [arrangement, setArrangement] = useState(initialArrangement);
   const [palette, setPalette] = useState(false);
   const [creating, setCreating] = useState(null);
+  const [startingLocal, setStartingLocal] = useState('');
   const [toasts, setToasts] = useState([]);
   const [offline, setOffline] = useState(network.offline);
   const [stale, setStale] = useState(build.stale);
@@ -242,6 +243,7 @@ function App() {
         history.pushState({ smHistoryIndex: ++committedIndex, smFrom: carriedFrom(history.state) }, '', urlFor(path, ref));
         setLoc(readLocation());
       }),
+      bus.on('local-start', setStartingLocal),
       bus.on('toast', (item) => {
         const id = Math.random();
         setToasts((prev) => [...prev, { ...item, id }]);
@@ -339,7 +341,7 @@ function App() {
     ${barHost && creating?.at === 'bar' ? html`<span class="anchor new-agent-host">${newAgent('bar')}</span>` : null}
     ${creating?.at === 'sidebar' ? html`<span class="anchor new-agent-host side">${newAgent('sidebar')}</span>` : null}
     ${palette ? html`<${Palette} onClose=${closePalette} />` : null}
-    <${Toasts} items=${toasts} />`;
+    <${Toasts} items=${startingLocal ? [...toasts, { id: 'local', text: startingLocal }] : toasts} />`;
 }
 
 /**

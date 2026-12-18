@@ -1,7 +1,7 @@
 // Ticket Start uses the server-rendered name and brief, shared with the phone.
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, api, bus, config, Popover, Seg, Toggle, homeRelative, toast, openPanel, stored, store, trimPageData } from './ui.js';
-import { EFFORTS, useLocalModel, useOpen, localBlocked, ensureLocalLoaded, localPresets, agyPreset, matchesAgyPreset, localModelName, providerOptions, LocalModelField, localKey, AGY_TYPE } from './start.js';
+import { EFFORTS, useLocalModel, useOpen, launchLocal, localBlocked, ensureLocalLoaded, localPresets, agyPreset, matchesAgyPreset, localModelName, providerOptions, LocalModelField, localKey, AGY_TYPE } from './start.js';
 import { TypePicker, OTHER_TYPE, agentTypes, typeConfig, matchType } from './launch-fields.js';
 import { ReviewerEditor, reviewerText, switchKind } from './reviews.js';
 
@@ -190,8 +190,7 @@ export function TicketStart({ ticket, mode = 'start', bug = null, onClose, onSta
     setBusy(true); setError(null);
     try {
       if (method === 'POST' && body.provider === 'opencode') {
-        body.model = await ensureLocalLoaded(local, form.model);
-        if (!open.current) return;
+        return launchLocal(local, body, path, onClose, result => { onStarted(); done(result); });
       }
       const result = await api(path, { method, body });
       onClose(); onStarted(); done(result);
