@@ -22,7 +22,7 @@ def launch(engine, program, weights, port, name, context):
                  "-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on",
                  "-ngl", "99", "-fit", "off", "-fa", "on", "-c", context, "-np", "1",
                  "-b", "512", "-ub", "512", "-ctk", "q8_0", "-ctv", "q8_0",
-                 "--cache-ram", "0", "--reasoning", "off", "--no-webui", "--jinja", "-a", name]
+                 "--cache-ram", "0", "--reasoning", "auto", "--reasoning-format", "deepseek", "--no-webui", "--jinja", "-a", name]
     else:
         args += ["--model", str(weights) if engine == "mlx-lm" else model]
         if engine == "mlx-lm":
@@ -100,6 +100,12 @@ class Handler(BaseHTTPRequestHandler):
                 data = {k: body[k] for k in ("messages", "tools", "tool_choice", "stream",
                         "stream_options", "temperature", "top_p", "stop", "max_tokens") if k in body}
                 data["model"] = self.server.model
+            if self.server.engine == "llama.cpp":
+                # DeepSeek's template checks thinking_mode before enable_thinking.
+                data["chat_template_kwargs"] = {
+                    "thinking_mode": "chat" if judge else "thinking",
+                    "enable_thinking": not judge,
+                }
             resp = post(conn, data)
             if resp.status != 200:
                 return self.send_error(resp.status)
@@ -169,6 +175,7 @@ def main(name, engine, program, weights, port, token, context):
         if stopping or proc.poll() is not None:
             return
         with ThreadingHTTPServer(("127.0.0.1", int(port)), Handler) as host:
+            host.engine = engine
             host.backend_port, host.name, host.model, host.token = backend, name, model, token
             host.timeout = .5
             while proc.poll() is None and not stopping:

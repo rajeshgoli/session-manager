@@ -87,6 +87,13 @@ impl OpencodeConfig {
         // packages/opencode/src/session/overflow.ts. Keep compaction at 90%
         // or later when the configured output allowance is smaller.
         let compaction_reserved = self.output_limit.min((self.context_window / 10).max(1));
+        let mut model = json!({"name": self.model_id,
+            "limit": {"context": self.context_window, "input": self.context_window,
+                "output": self.output_limit}});
+        if self.model_id == "deepseek-v4.1-flash-e312" {
+            model["reasoning"] = json!(true);
+            model["interleaved"] = json!({"field": "reasoning_content"});
+        }
         Ok(serde_json::to_string_pretty(&json!({
             "$schema": "https://opencode.ai/config.json",
             "autoupdate": false, "share": "disabled", "snapshot": false,
@@ -94,9 +101,7 @@ impl OpencodeConfig {
             "provider": {"local": {
                 "npm": "@ai-sdk/openai-compatible", "name": "Local model",
                 "options": {"baseURL": self.model_base_url, "apiKey": "local", "timeout": 3000000},
-                "models": {&self.model_id: {"name": self.model_id,
-                    "limit": {"context": self.context_window, "input": self.context_window,
-                        "output": self.output_limit}}}
+                "models": {&self.model_id: model}
             }},
             "model": format!("local/{}", self.model_id),
             "small_model": format!("local/{}", self.model_id),
