@@ -8,6 +8,7 @@ pub(super) struct Profile {
     weights: &'static str,
     marker: &'static str,
     pub gb: i64,
+    pub context: u64,
 }
 
 const PROFILES: &[Profile] = &[
@@ -18,6 +19,7 @@ const PROFILES: &[Profile] = &[
         weights: "models/mini/Inkling-2-Mini-abliterated-MLX-16GB",
         marker: "models/mini/.agent-verified",
         gb: 52,
+        context: 32_768,
     },
     Profile {
         key: "qwen4-35b-a3b",
@@ -26,6 +28,7 @@ const PROFILES: &[Profile] = &[
         weights: "models/qwen/Qwen4-35B-A3B-abliterated-MLX-43GB",
         marker: "models/qwen/.agent-verified",
         gb: 80,
+        context: 262_144,
     },
     Profile {
         key: "deepseek-v4.1-flash-e312",
@@ -34,6 +37,7 @@ const PROFILES: &[Profile] = &[
         weights: "models/deepseek",
         marker: "models/deepseek/.agent-verified",
         gb: 155,
+        context: 32_768,
     },
 ];
 fn root() -> PathBuf {
