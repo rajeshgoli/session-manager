@@ -90,7 +90,10 @@ impl OpencodeConfig {
         let mut model = json!({"name": self.model_id,
             "limit": {"context": self.context_window, "input": self.context_window,
                 "output": self.output_limit}});
-        if self.model_id == "deepseek-v4.1-flash-e312" {
+        if matches!(
+            self.model_id.as_str(),
+            "deepseek-v4.1-flash-e312" | "muse-glimmer-1.5-30b"
+        ) {
             model["reasoning"] = json!(true);
             model["interleaved"] = json!({"field": "reasoning_content"});
         }

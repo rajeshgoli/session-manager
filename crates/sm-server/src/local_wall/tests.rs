@@ -170,6 +170,7 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
             .unwrap()
             .success());
         AgentRegistration {
+            model_id: String::new(),
             id: id.into(),
             name: format!("sm-{id}"),
             ticket: 2025,

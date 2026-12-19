@@ -53,6 +53,8 @@ pub struct StageTool {
 
 #[derive(Serialize, Deserialize)]
 pub struct AgentRegistration {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_id: String,
     pub id: String,
     pub name: String,
     pub ticket: i64,
@@ -216,6 +218,7 @@ impl LocalWallRuntime {
             )?;
             let tmp = PathBuf::from(String::from_utf8(temporary)?.trim());
             let registration = JudgeRegistration {
+                model_id: agent.model_id.clone(),
                 name: agent.name.clone(),
                 ticket: agent.ticket,
                 title: agent.title.clone(),
@@ -611,6 +614,9 @@ fn environment(
     judge: &JudgeEndpoint,
 ) -> BTreeMap<String, String> {
     let mut values = egress.environment();
+    if !agent.model_id.is_empty() {
+        values.insert("LOCAL_MODEL_ID".into(), agent.model_id.clone());
+    }
     if let Some(sdk) = &artifacts.sdk {
         values.insert("SDKROOT".into(), sdk.display().to_string());
     }

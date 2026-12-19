@@ -36,6 +36,7 @@ impl Fixture {
                 sm_upstream: "127.0.0.1:8420".parse().unwrap(),
             },
             agent: AgentRegistration {
+                model_id: String::new(),
                 id: "agent".into(),
                 name: "agent".into(),
                 ticket: 2086,

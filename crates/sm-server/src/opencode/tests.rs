@@ -506,15 +506,17 @@ fn approved_agent_config_matches_fixture_and_owner_web_ruling() {
 }
 
 #[test]
-fn deepseek_advertises_separate_reasoning_content() {
-    let config = OpencodeConfig {
-        model_id: "deepseek-v4.1-flash-e312".into(),
-        ..OpencodeConfig::default()
-    };
-    let rendered: Value = serde_json::from_str(&config.render_agent_config().unwrap()).unwrap();
-    let model = &rendered["provider"]["local"]["models"][&config.model_id];
-    assert_eq!(model["reasoning"], true);
-    assert_eq!(model["interleaved"]["field"], "reasoning_content");
+fn llama_profiles_advertise_separate_reasoning_content() {
+    for id in ["deepseek-v4.1-flash-e312", "muse-glimmer-1.5-30b"] {
+        let config = OpencodeConfig {
+            model_id: id.into(),
+            ..OpencodeConfig::default()
+        };
+        let rendered: Value = serde_json::from_str(&config.render_agent_config().unwrap()).unwrap();
+        let model = &rendered["provider"]["local"]["models"][&config.model_id];
+        assert_eq!(model["reasoning"], true);
+        assert_eq!(model["interleaved"]["field"], "reasoning_content");
+    }
 }
 
 #[test]
@@ -522,6 +524,7 @@ fn rendered_limits_keep_pinned_compaction_above_the_reminder_threshold() {
     for (context, output, expected_trigger) in [
         (200_000, 32_000, 180_000),
         (262_144, 32_000, 235_930),
+        (1_048_576, 1_048_576, 943_719),
         (20_000, 4_000, 18_000),
         (200_000, 8_000, 192_000),
     ] {

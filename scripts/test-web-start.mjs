@@ -101,7 +101,7 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
         if (url.pathname === '/client/session-models') return json(url.searchParams.get('provider') === 'opencode'
           ? { models: ['absent', 'unloaded'].includes(state) ? [] : ['loaded-model'], available: state === 'free', reason: state === 'occupied' ? 'no local seat free (1/1 used by worker)' : undefined }
           : { models: [] });
-        if (url.pathname === '/client/model' && delayed) return json({ catalog: ['loaded-model','inkling-2-mini','qwen3.8-flash-next','qwen4-35b-a3b','deepseek-v4.1-flash-e312'], seats_used: 0, model: {identifier: 'loaded-model', state:'ready'} });
+        if (url.pathname === '/client/model' && delayed) return json({ catalog: ['loaded-model','inkling-2-mini','qwen3.8-flash-next','qwen4-35b-a3b','deepseek-v4.1-flash-e312','muse-glimmer-1.5-30b'], seats_used: 0, model: {identifier: 'loaded-model', state:'ready'} });
         if (url.pathname === '/client/model/load' && delayed) {
           await loading;
           if (state === 'failure') return route.fulfill({ status: 503, json: { detail: 'Model unavailable' } });
@@ -127,7 +127,7 @@ for (const surface of ['new', 'board']) for (const state of ['absent', 'occupied
       }
       if (delayed) {
         const tiles = page.locator('.launch-presets .preset');
-        for (const label of ['Mini', 'QFN', 'Qwen4', 'DeepSeek']) {
+        for (const label of ['Mini', 'QFN', 'Qwen4', 'DeepSeek', 'Muse']) {
           const tile = tiles.filter({ hasText: 'local/' + label });
           await tile.waitFor();
           assert.equal(await tile.innerText(), 'local/' + label);

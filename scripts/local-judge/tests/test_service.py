@@ -175,6 +175,19 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(result['permissionDecision'], 'deny')
         return result['permissionDecisionReason'].split('Denied (')[1].split(')')[0]
 
+    def test_muse_judge_timeout_is_model_specific(self):
+        import runpy
+        from unittest.mock import patch
+        with patch.object(sys, "argv", ["service.py", "--root", str(self.root), "--policy", str(KIT / "policy.md")]):
+            service = runpy.run_path(str(KIT / "service.py"))
+        timeout = service["model_timeout"]
+        self.assertEqual(timeout({}), 30)
+        self.assertEqual(timeout({"model_id": "deepseek-v4.1-flash-e312"}), 30)
+        muse = {"model_id": "muse-glimmer-1.5-30b"}
+        self.assertEqual(timeout(muse), 120)
+        service["ARGS"].timeout = 5
+        self.assertEqual(timeout(muse), 5)
+
     def test_proof_replay(self):
         if os.environ.get('SM_JUDGE_TEST_MODEL_URL'):
             self.stop()

@@ -165,6 +165,7 @@ impl OpencodeLaunchDriver for HostDriver {
             sm_upstream: self.upstream,
         };
         let agent = AgentRegistration {
+            model_id: config.model_id.clone(),
             id: record.id.clone(),
             name: record
                 .friendly_name

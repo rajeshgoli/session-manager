@@ -35,6 +35,8 @@ impl Default for LocalJudgeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Registration {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_id: String,
     pub name: String,
     pub ticket: i64,
     pub title: String,
@@ -481,6 +483,7 @@ mod tests {
             call.join().unwrap();
         }
         let agent = Registration {
+            model_id: String::new(),
             name: "test-local".into(),
             ticket: 1977,
             title: "judge".into(),

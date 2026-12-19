@@ -9,6 +9,8 @@ struct SavedTool {
 }
 #[derive(Deserialize)]
 struct SavedAgent {
+    #[serde(default)]
+    model_id: String,
     id: String,
     name: String,
     ticket: i64,
@@ -261,6 +263,7 @@ impl GenerationWalls {
                 };
                 let saved = saved.registration;
                 let agent = AgentRegistration {
+                    model_id: saved.model_id,
                     id: saved.id,
                     name: saved.name,
                     ticket: saved.ticket,

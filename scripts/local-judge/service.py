@@ -647,6 +647,13 @@ def verdict(line):
     return decision, reason or {"allow": "allowed", "deny": "denied"}[decision] + " by the judge"
 
 
+def model_timeout(agent):
+    # Muse needs 38–46s for short verdicts on Metal. Only the host registers models.
+    if agent.get("model_id") == "muse-glimmer-1.5-30b" and ARGS.timeout == 30:
+        return 120
+    return ARGS.timeout
+
+
 def ask_judge_stream(tool, tin, cwd, agent):
     """(decision, reason, raw) or raises on timeout / unparseable reply."""
     with open(ARGS.policy) as f:
@@ -658,8 +665,9 @@ def ask_judge_stream(tool, tin, cwd, agent):
         "messages": [{"role": "user", "content": judge_message(tool, tin, cwd, agent)}],
     })
     u = urlparse(ARGS.model_url)
-    deadline = time.monotonic() + ARGS.timeout
-    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=ARGS.timeout)
+    timeout = model_timeout(agent)
+    deadline = time.monotonic() + timeout
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
     try:
         conn.request("POST", "/v1/messages", body, {"Content-Type": "application/json",
                                                     "x-api-key": MODEL_TOKEN, "anthropic-version": "2023-06-01"})
@@ -729,7 +737,7 @@ def ask_judge(tool, tin, cwd, agent):
             MODEL_SLOTS.release()
     threading.Thread(target=run, daemon=True).start()
     try:
-        ok, answer = result.get(timeout=ARGS.timeout)
+        ok, answer = result.get(timeout=model_timeout(agent))
     except queue.Empty:
         raise TimeoutError("judge did not answer in time") from None
     if not ok:
