@@ -659,7 +659,7 @@ data class SessionJob(
 }
 
 @Serializable
-data class SessionModelsResponse(val models: List<String> = emptyList(), val available: Boolean = true, val reason: String? = null) {
+data class SessionModelsResponse(val models: List<String> = emptyList(), val catalog: List<String> = emptyList(), val available: Boolean = true, val reason: String? = null) {
     val canStartLocal: Boolean get() = available && models.isNotEmpty()
 }
 

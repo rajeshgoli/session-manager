@@ -310,17 +310,18 @@ async fn start(
                     match provider {
                         "claude" => "claude",
                         "agy" => "agy",
+                        "local" => "opencode",
                         _ => "codex-fork",
                     }
                     .into(),
                 ),
                 model: Some(model.into()),
-                reasoning_effort: Some(effort.into()),
+                reasoning_effort: (!effort.is_empty()).then(|| effort.into()),
                 initial_message: None,
                 parent_session_id: None,
                 node: None,
                 wait: None,
-                max_wait_seconds: None,
+                max_wait_seconds: (provider == "local").then_some(1),
                 spawn_prompt_source: None,
                 spawn_brief: None,
                 started_by_sm: true,
@@ -804,7 +805,7 @@ fn retire_reason(
                 p["reviewer"]["kind"] == "paired"
                     && p["reviewer"]["provider"] == row.provider.as_str()
                     && p["reviewer"]["model"] == row.model.as_str()
-                    && p["reviewer"]["effort"] == row.effort.as_str()
+                    && p["reviewer"]["effort"].as_str().unwrap_or("") == row.effort.as_str()
             });
         if !still {
             return Ok(Some("the agent's policy changed"));
@@ -836,7 +837,7 @@ fn retire_reason(
             && p["reviewer"]["kind"] == "paired"
             && p["reviewer"]["provider"] == row.provider.as_str()
             && p["reviewer"]["model"] == row.model.as_str()
-            && p["reviewer"]["effort"] == row.effort.as_str()
+            && p["reviewer"]["effort"].as_str().unwrap_or("") == row.effort.as_str()
     });
     if !still {
         return Ok(Some("the ticket's policy changed"));
@@ -1045,6 +1046,214 @@ mod tests {
         assert_eq!(
             retire_reason(&state, &db, &row).unwrap(),
             Some("the author's claim ended")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_paired_reviewer_without_effort_is_retained_until_policy_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-paired-local-retire-{}-{}",
+            std::process::id(),
+            random_urlsafe_token(8)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        fs::write(
+            &state_file,
+            serde_json::to_vec(&json!({"sessions":[
+                {"id":"author","name":"aldebaran","working_dir":"/repo","tmux_session":"author","provider":"opencode","status":"running","created_at":"2026-12-18T00:00:00","last_activity":"2026-12-18T00:00:00","opencode":{"port":18503,"state_dir":dir.join("author-oc"),"version":"1.17.9","model_base_url":"http://127.0.0.1:8000/v1"}}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let db = dir.join("queue.db");
+        crate::review::policy::ensure_schema(&db).unwrap();
+        RetainedQueueStore::ensure_codex_review_requests_schema_from_path(&db).unwrap();
+        let local_reviewer =
+            json!({"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312"});
+        crate::review::policy::set(
+            &db,
+            crate::review::policy::PolicyChange {
+                scope: "ticket",
+                repo: "far/repo",
+                number: 2850,
+                reviewer: Some(&local_reviewer),
+                session_id: None,
+                name: "Rajesh",
+                now: "now",
+            },
+        )
+        .unwrap();
+        crate::review::policy::set_agent(
+            &db,
+            crate::review::policy::AgentPolicyChange {
+                agent_session_id: "author",
+                reviewer: Some(&local_reviewer),
+                session_id: None,
+                name: "Rajesh",
+                now: "now",
+            },
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "INSERT INTO work_claims(id,repo,number,kind,session_id,source,claimed_at,worktree_path) VALUES
+             ('c1','far/repo',2850,'ticket','author','test','now','~/worktrees/far-2850');",
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = db.display().to_string();
+        let state = AppState::new(config)
+            .with_github_review_poster(Arc::new(FakeGitHub(StdMutex::new(HEAD.into()))));
+
+        let ticket_row = paired::PairedReviewer {
+            session_id: "reviewer-ticket".into(),
+            repo: "far/repo".into(),
+            ticket: 2850,
+            pr_number: 7,
+            provider: "local".into(),
+            model: "deepseek-v4.1-flash-e312".into(),
+            effort: String::new(),
+            checkout: expand_home("~/worktrees/far-2850")
+                .to_string_lossy()
+                .into_owned(),
+            created_at: "now".into(),
+            retired_at: None,
+            rounds: 1,
+            last_review_url: None,
+            author_session_id: None,
+        };
+        assert_eq!(retire_reason(&state, &db, &ticket_row).unwrap(), None);
+
+        let agent_row = paired::PairedReviewer {
+            session_id: "reviewer-agent".into(),
+            ticket: 0,
+            author_session_id: Some("author".into()),
+            ..ticket_row.clone()
+        };
+        assert_eq!(retire_reason(&state, &db, &agent_row).unwrap(), None);
+
+        // Changing the local model retires both.
+        let other_model = json!({"kind":"paired","provider":"local","model":"qwen4-35b-a3b"});
+        crate::review::policy::set(
+            &db,
+            crate::review::policy::PolicyChange {
+                scope: "ticket",
+                repo: "far/repo",
+                number: 2850,
+                reviewer: Some(&other_model),
+                session_id: None,
+                name: "Rajesh",
+                now: "later",
+            },
+        )
+        .unwrap();
+        crate::review::policy::set_agent(
+            &db,
+            crate::review::policy::AgentPolicyChange {
+                agent_session_id: "author",
+                reviewer: Some(&other_model),
+                session_id: None,
+                name: "Rajesh",
+                now: "later",
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            retire_reason(&state, &db, &ticket_row).unwrap(),
+            Some("the ticket's policy changed")
+        );
+        assert_eq!(
+            retire_reason(&state, &db, &agent_row).unwrap(),
+            Some("the agent's policy changed")
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn local_paired_start_skips_cloud_meters_and_falls_back_when_unavailable() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-paired-local-start-{}-{}",
+            std::process::id(),
+            random_urlsafe_token(8)
+        ));
+        let checkout = dir.join("author-checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        git_in(&checkout, &["init", "-q"]);
+        let state_file = dir.join("sessions.json");
+        fs::write(
+            &state_file,
+            serde_json::to_vec(&json!({"sessions":[
+                {"id":"author","name":"aldebaran","working_dir":checkout.display().to_string(),"tmux_session":"author","provider":"opencode","status":"idle","created_at":"2026-12-18T00:00:00","last_activity":"2026-12-18T00:00:00","opencode":{"port":18504,"state_dir":dir.join("author-oc"),"version":"1.17.9","model_base_url":"http://127.0.0.1:8000/v1"}}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let db = dir.join("queue.db");
+        let usage_db = dir.join("usage.db");
+        let usage = rusqlite::Connection::open(&usage_db).unwrap();
+        usage
+            .execute_batch(
+                "CREATE TABLE accounts(account_key TEXT,provider TEXT,last_seen TEXT);
+                 INSERT INTO accounts VALUES('c1','claude','2026-12-18'),('x1','codex','2026-12-18');
+                 CREATE TABLE burn_samples(id INTEGER PRIMARY KEY,account_key TEXT,window_kind TEXT,percent REAL,observed_at TEXT);
+                 INSERT INTO burn_samples VALUES(1,'c1','weekly_all',99,'2026-12-18'),(2,'x1','codex_10080',99,'2026-12-18');",
+            )
+            .unwrap();
+        let r = RetainedQueueStore::create_codex_review_request_in_path(
+            &db,
+            CreateCodexReviewRequest {
+                repo: "far/repo".into(),
+                pr_number: 7,
+                requester_session_id: Some("author".into()),
+                notify_session_id: "author".into(),
+                steer: None,
+                requested_head_sha: HEAD.into(),
+                latest_request_comment_id: None,
+                latest_request_comment_url: None,
+                latest_request_posted_at: now_rfc3339(),
+                poll_interval_seconds: 30,
+                retry_interval_seconds: 120,
+            },
+        )
+        .unwrap();
+        let step = json!({"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312",
+            "agent":{"session_id":"author","name":"aldebaran"}});
+        let chain = review::chain(&step);
+        RetainedQueueStore::initialize_review_chain(&db, &r.id, &chain, "agent aldebaran").unwrap();
+        let req = RetainedQueueStore::get_codex_review_request_from_path(&db, &r.id)
+            .unwrap()
+            .unwrap();
+
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = db.display().to_string();
+        config.usage.db_path = usage_db.display().to_string();
+        config.rust_core.runtime_enabled = true;
+        let state = Arc::new(AppState::new(config));
+
+        assert_eq!(review_runs::meter_skip(&state, "local").unwrap(), None);
+        // Without a registered opencode launcher, starting the paired local reviewer
+        // fails fast and advances cleanly to the Codex fallback step.
+        assert!(poll(&state, &db, &req, &step).await.unwrap());
+        let advanced = RetainedQueueStore::get_codex_review_request_from_path(&db, &r.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(advanced.step_index, 1);
+        assert_eq!(
+            advanced.reviewer_label.as_deref(),
+            Some("Codex run (gpt-6-sol, medium)")
+        );
+        assert!(
+            advanced
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("failed to start:"),
+            "{:?}",
+            advanced.last_error
         );
         let _ = fs::remove_dir_all(dir);
     }

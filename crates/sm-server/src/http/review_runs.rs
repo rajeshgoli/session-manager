@@ -806,6 +806,9 @@ local_submitter: None,
 
 /// D3 step 1: the reason to skip a provider whose weekly meter is too high.
 pub(super) fn meter_skip(state: &AppState, provider: &str) -> Result<Option<String>> {
+    if provider == "local" {
+        return Ok(None);
+    }
     let percent = review::meter(&expand_home(&state.config.usage.db_path), provider)?;
     let limit = state.session_store.owner_settings()?["reviews"]["skip_meter_percent"]
         .as_i64()

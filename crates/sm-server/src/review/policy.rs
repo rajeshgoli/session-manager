@@ -362,8 +362,14 @@ pub fn validate(scope: &str, reviewer: &Value) -> Result<(), String> {
         if scope != "ticket" && scope != "agent" {
             return Err("A paired reviewer can only be set on a ticket or an agent.".into());
         }
-        let mut run = reviewer.clone();
         let provider = reviewer["provider"].as_str().unwrap_or("");
+        if provider == "local" {
+            return super::validate_local_paired_reviewer(reviewer);
+        }
+        if !matches!(provider, "codex" | "claude" | "agy") {
+            return Err("reviews.reviewer.provider must be codex, claude, agy or local".into());
+        }
+        let mut run = reviewer.clone();
         run["kind"] = json!(provider);
         run.as_object_mut().unwrap().remove("provider");
         validate_reviewer(&run)
@@ -674,5 +680,36 @@ mod tests {
         );
         assert!(validate("ticket", &agy_paired).is_ok());
         assert!(validate("agent", &agy_paired).is_ok());
+
+        let local_paired =
+            json!({"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312"});
+        assert_eq!(
+            validate("repo", &local_paired).unwrap_err(),
+            "A paired reviewer can only be set on a ticket or an agent."
+        );
+        assert_eq!(
+            validate("lane", &local_paired).unwrap_err(),
+            "A paired reviewer can only be set on a ticket or an agent."
+        );
+        assert!(validate("ticket", &local_paired).is_ok());
+        assert!(validate("agent", &local_paired).is_ok());
+        assert!(validate(
+            "ticket",
+            &json!({"kind":"local","model":"deepseek-v4.1-flash-e312"})
+        )
+        .is_err());
+        assert!(validate(
+            "ticket",
+            &json!({"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312","effort":"high"})
+        )
+        .is_err());
+        assert_eq!(
+            validate(
+                "ticket",
+                &json!({"kind":"paired","provider":"bogus","model":"m","effort":"high"})
+            )
+            .unwrap_err(),
+            "reviews.reviewer.provider must be codex, claude, agy or local"
+        );
     }
 }

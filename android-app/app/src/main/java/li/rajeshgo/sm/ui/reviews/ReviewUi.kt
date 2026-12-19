@@ -15,8 +15,12 @@ import li.rajeshgo.sm.ui.theme.Rose
 import li.rajeshgo.sm.ui.theme.TextMuted
 import li.rajeshgo.sm.ui.theme.TextSecondary
 
-/** Review runs use the fork's catalog, just as server validation does. */
-internal fun reviewModelProvider(provider: String): String = if (provider == "codex") "codex-fork" else provider
+/** Review runs use the fork's catalog and paired local reviewers use opencode, just as server validation does. */
+internal fun reviewModelProvider(provider: String): String = when (provider) {
+    "codex" -> "codex-fork"
+    "local" -> "opencode"
+    else -> provider
+}
 
 /** Preserve a stored model even when it is absent from today's catalog. */
 internal fun reviewModelOptions(catalog: List<String>, current: String?): List<String> =
@@ -62,23 +66,30 @@ fun reviewFallback(chosen: Reviewer): List<Reviewer> = when (chosen.kind) {
         },
     )
     "agy" -> listOf(run("claude", "opus", "high"))
-    "paired" -> {
+    "paired" -> if (chosen.provider == "local") {
+        listOf(run("codex", "gpt-6-sol", "medium"), run("claude", "opus", "high"))
+    } else {
         val sameModel = run(chosen.provider ?: "codex", chosen.model.orEmpty(), chosen.effort.orEmpty())
         listOf(sameModel) + reviewFallback(sameModel)
     }
     else -> emptyList()
 }
 
-/** `GitHub Codex`, `Codex run · gpt-6-astra · high`, `Paired Codex · gpt-6-astra · high`. */
+/** `GitHub Codex`, `Codex run · gpt-6-astra · high`, `Paired Codex · gpt-6-astra · high`, `Paired Local · deepseek-v4.1-flash-e312`. */
 fun reviewerLabel(reviewer: Reviewer): String {
     fun provider(name: String?) = when (name) {
         "claude" -> "Claude"
         "agy" -> "Agy"
+        "local" -> "Local"
         else -> "Codex"
     }
     return when (reviewer.kind) {
         "github_codex" -> "GitHub Codex"
-        "paired" -> "Paired ${provider(reviewer.provider)} · ${reviewer.model} · ${reviewer.effort}"
+        "paired" -> listOfNotNull(
+            "Paired ${provider(reviewer.provider)}",
+            reviewer.model,
+            reviewer.effort?.takeIf { it.isNotBlank() },
+        ).joinToString(" · ")
         else -> "${provider(reviewer.kind)} run · ${reviewer.model} · ${reviewer.effort}"
     }
 }
@@ -113,13 +124,19 @@ fun ReviewerEditor(
         loading = true
         modelsError = false
         try {
-            catalog = loadModels(reviewModelProvider(provider), "").models
+            val response = loadModels(reviewModelProvider(provider), "")
+            catalog = if (provider == "local") (response.models + response.catalog).distinct() else response.models
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
             modelsError = true
         } finally {
             loading = false
+        }
+    }
+    LaunchedEffect(value.kind, value.provider, value.model, catalog) {
+        if (value.kind == "paired" && value.provider == "local" && value.model.isNullOrBlank() && catalog.isNotEmpty()) {
+            onChange(value.copy(model = catalog.first(), effort = null))
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -139,18 +156,26 @@ fun ReviewerEditor(
             Text("GitHub Codex chooses its own model.", style = MaterialTheme.typography.bodySmall, color = TextMuted)
         } else {
             val provider = requireNotNull(provider)
+            val isLocal = value.kind == "paired" && provider == "local"
             if (value.kind == "paired") {
-                SegmentedChoice(listOf("codex" to "Codex", "claude" to "Claude", "agy" to "Agy"), provider, enabled) {
-                    if (it != provider) onChange(defaultRun(it).copy(kind = "paired", provider = it))
+                SegmentedChoice(listOf("codex" to "Codex", "claude" to "Claude", "agy" to "Agy", "local" to "Local"), provider, enabled) {
+                    if (it != provider) {
+                        onChange(
+                            if (it == "local") Reviewer("paired", provider = "local", model = "")
+                            else defaultRun(it).copy(kind = "paired", provider = it),
+                        )
+                    }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Dropdown("Model", value.model.orEmpty(), reviewModelOptions(catalog, value.model), enabled, Modifier.weight(1.4f)) {
-                    onChange(value.copy(model = it))
+                    onChange(if (isLocal) value.copy(model = it, effort = null) else value.copy(model = it))
                 }
-                val efforts = REVIEW_EFFORTS[provider].orEmpty()
-                Dropdown("Effort", value.effort.orEmpty(), efforts, enabled, Modifier.weight(1f)) {
-                    onChange(value.copy(effort = it))
+                if (!isLocal) {
+                    val efforts = REVIEW_EFFORTS[provider].orEmpty()
+                    Dropdown("Effort", value.effort.orEmpty(), efforts, enabled, Modifier.weight(1f)) {
+                        onChange(value.copy(effort = it))
+                    }
                 }
             }
             if (loading) Text("Loading models…", style = MaterialTheme.typography.bodySmall, color = TextMuted)
@@ -280,7 +305,8 @@ fun ReviewPolicySheet(
             error?.let { Text(it, color = Rose, style = MaterialTheme.typography.bodySmall) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, androidx.compose.ui.Alignment.End)) {
                 TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") }
-                Button(onClick = { onSave(if (own) reviewer else null) }, enabled = !busy && (own || current != null)) {
+                val incomplete = own && reviewer.kind == "paired" && reviewer.provider == "local" && reviewer.model.isNullOrBlank()
+                Button(onClick = { onSave(if (own) reviewer else null) }, enabled = !busy && !incomplete && (own || current != null)) {
                     Text(if (busy) "Saving…" else "Save")
                 }
             }

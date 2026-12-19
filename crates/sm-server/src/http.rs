@@ -3788,6 +3788,14 @@ async fn client_session_models(
     let empty_local = local && models.is_empty();
     let mut response = json!({ "models": models });
     if local {
+        let queue_dir = expand_home(&state.config.queue_runner_state_dir().to_string_lossy());
+        let local_host = state.config.local_host.clone();
+        let catalog = tokio::task::spawn_blocking(move || {
+            crate::local_model::available_models(&queue_dir, &local_host)
+        })
+        .await
+        .map_err(|error| ApiError::from(anyhow::anyhow!(error)))??;
+        response["catalog"] = json!(catalog);
         let reason = if empty_local {
             Some("no local model loaded".to_owned())
         } else {
@@ -27272,6 +27280,16 @@ mod tests {
             let (status, body) = response_json(response).await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["models"], expected);
+            if model_state.is_some() {
+                assert!(
+                    body["catalog"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m == "loaded-model"),
+                    "catalog should include recorded model even when not ready: {body}"
+                );
+            }
             assert_eq!(
                 body["reason"],
                 if expected == json!([]) {

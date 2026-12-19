@@ -19,7 +19,7 @@ await board.evaluate();
 const { groupTickets, visibleOther, openBlockers, blockedText, clockSegments, BALL_TONE, canStart } = board.namespace;
 const { startBody, providerDefaults, canStartAnyway, blockedReasons, modelShort, matchType, chipText, autoStartBody, retryBody, defaultType, laneCandidates, CUSTOM } = modules.get(`${root}/board-start.js`).namespace;
 const { canStartWhenReady, boardSections } = board.namespace;
-const { reviewFallback, reviewerText, switchKind, inheritedPolicy, inheritedText, tier } = modules.get(`${root}/reviews.js`).namespace;
+const { reviewFallback, reviewerText, switchKind, setPairedProvider, reviewerIncomplete, inheritedPolicy, inheritedText, tier } = modules.get(`${root}/reviews.js`).namespace;
 const queueModel = load(`${root}/queue-model.js`);
 await queueModel.link(() => { throw new Error('queue-model has no imports'); });
 await queueModel.evaluate();
@@ -146,6 +146,8 @@ test('the shown fallback matches the spec table (1768 C2)', () => {
   assert.equal(tier('fable'), 'top'); assert.equal(tier('opus'), 'mid'); assert.equal(tier('haiku'), 'low');
   // A newer Codex version keeps the tier its name ends in (#2674).
   assert.equal(text({ kind: 'paired', provider: 'codex', model: 'gpt-6.3-astra', effort: 'medium' }), 'Codex run · gpt-6.3-astra · medium > Claude run · fable · xhigh');
+  assert.equal(text({ kind: 'paired', provider: 'local', model: 'deepseek-v4.1-flash-e312' }), 'Codex run · gpt-6-sol · medium > Claude run · opus · high');
+  assert.equal(reviewerText({ kind: 'paired', provider: 'local', model: 'deepseek-v4.1-flash-e312' }), 'Paired Local · deepseek-v4.1-flash-e312');
   assert.equal(text({ kind: 'codex', model: 'gpt-6.3-luna', effort: 'high' }), 'Claude run · sonnet · high');
   assert.equal(tier('gpt-6.3-astra'), 'top'); assert.equal(tier('gpt-6.1-terra'), 'mid');
 });
@@ -154,6 +156,11 @@ test('switching reviewer kind keeps model and effort only on the same provider',
   assert.deepEqual(switchKind({ kind: 'github_codex' }, 'codex'), { kind: 'codex', model: 'gpt-6-sol', effort: 'medium' });
   assert.deepEqual(switchKind({ kind: 'codex', model: 'gpt-6-astra', effort: 'high' }, 'paired'), { kind: 'paired', provider: 'codex', model: 'gpt-6-astra', effort: 'high' });
   assert.deepEqual(switchKind({ kind: 'paired', provider: 'claude', model: 'fable', effort: 'max' }, 'claude'), { kind: 'claude', model: 'fable', effort: 'max' });
+  assert.deepEqual(switchKind({ kind: 'paired', provider: 'local', model: 'deepseek-v4.1-flash-e312' }, 'paired'), { kind: 'paired', provider: 'local', model: 'deepseek-v4.1-flash-e312' });
+  assert.deepEqual(switchKind({ kind: 'paired', provider: 'local', model: 'deepseek-v4.1-flash-e312' }, 'codex'), { kind: 'codex', model: 'gpt-6-sol', effort: 'medium' });
+  assert.deepEqual(setPairedProvider('local', ['deepseek-v4.1-flash-e312', 'qwen4-35b-a3b']), { kind: 'paired', provider: 'local', model: 'deepseek-v4.1-flash-e312' });
+  assert.equal(reviewerIncomplete(setPairedProvider('local', [])), true);
+  assert.equal(reviewerIncomplete(setPairedProvider('local', ['deepseek-v4.1-flash-e312'])), false);
   assert.deepEqual(switchKind({ kind: 'codex', model: 'gpt-6-astra', effort: 'high' }, 'claude'), { kind: 'claude', model: 'opus', effort: 'high' });
   assert.deepEqual(switchKind({ kind: 'claude', model: 'fable', effort: 'max' }, 'github_codex'), { kind: 'github_codex' });
 });

@@ -1178,6 +1178,24 @@ pub fn live(state_dir: &Path) -> Option<Arc<ModelHost>> {
         .get(&fs::canonicalize(state_dir).ok()?)
         .cloned()
 }
+/// Local models known to this host: the recorded model (loaded or last-used),
+/// followed by installed profiles from the local catalog.
+pub fn available_models(state_dir: &Path, config: &LocalHostConfig) -> Result<Vec<String>> {
+    let mut models = Vec::new();
+    if let Some(host) = live(state_dir) {
+        if let Some(record) = host.record()? {
+            if !record.identifier.is_empty() {
+                models.push(record.identifier);
+            }
+        }
+    }
+    for model in profiles::catalog(config) {
+        if !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    Ok(models)
+}
 pub fn hold_perf(state_dir: &Path, label: &str) -> Result<bool> {
     live(state_dir).map_or(Ok(false), |h| {
         h.request_yield(format!("perf {label}"), false)
