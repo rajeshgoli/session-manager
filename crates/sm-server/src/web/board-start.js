@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, api, bus, config, Popover, Seg, Toggle, homeRelative, toast, openPanel, stored, store, trimPageData } from './ui.js';
 import { EFFORTS, useLocalModel, useOpen, launchLocal, localBlocked, ensureLocalLoaded, localPresets, agyPreset, matchesAgyPreset, localModelName, providerOptions, LocalModelField, localKey, AGY_TYPE } from './start.js';
 import { TypePicker, OTHER_TYPE, agentTypes, typeConfig, matchType } from './launch-fields.js';
-import { ReviewerEditor, reviewerText, switchKind } from './reviews.js';
+import { ReviewerEditor, reviewerIncomplete, reviewerText, switchKind } from './reviews.js';
 
 export const REVIEWER_KINDS = [{ value: '', label: 'Lane default' }, { value: 'github_codex', label: 'GitHub' },
   { value: 'codex', label: 'Codex run' }, { value: 'claude', label: 'Claude run' }, { value: 'agy', label: 'Agy run' }, { value: 'paired', label: 'Paired' }];
@@ -227,7 +227,7 @@ export function TicketStart({ ticket, mode = 'start', bug = null, onClose, onSta
   const startable = later || !blocked || canStartAnyway(ticket);
   if (reporting) {
     const locked = !!filed;
-    const ready = report.text.trim() && (!report.startAgent || (form && !localBlocked(local, form.provider, form.model)));
+    const ready = report.text.trim() && (!report.startAgent || (form && !localBlocked(local, form.provider, form.model) && !reviewerIncomplete(form.reviewer)));
     return html`<${Popover} onClose=${onClose} className="ticket-start bug-report">
       <h2>Report a bug</h2>
       <${BugText} value=${report.text} disabled=${locked} onInput=${(text) => setReport({ ...report, text })} />
@@ -268,7 +268,7 @@ export function TicketStart({ ticket, mode = 'start', bug = null, onClose, onSta
     ${error ? html`<p class="err" role="alert">${error}</p>` : null}
     <div class="row"><button class="btn" disabled=${busy} onClick=${onClose}>${startable && !later ? 'Cancel' : 'Close'}</button>
       ${auto ? html`<button class="btn" disabled=${busy} onClick=${() => run('DELETE', autoStartPath(ticket), undefined, () => toast('Cancelled'))}>Cancel auto-start</button>` : null}
-      ${startable ? html`<button class="btn pri" disabled=${!form || busy || localBlocked(local, form?.provider, form?.model) || (later && form?.provider === 'opencode' && !local?.models?.includes(form.model))} onClick=${start}>${busy ? 'Starting…' : later ? 'Start when ready' : blocked ? 'Start anyway' : 'Start'}</button>` : null}</div>
+      ${startable ? html`<button class="btn pri" disabled=${!form || busy || localBlocked(local, form?.provider, form?.model) || (!later && reviewerIncomplete(form?.reviewer)) || (later && form?.provider === 'opencode' && !local?.models?.includes(form.model))} onClick=${start}>${busy ? 'Starting…' : later ? 'Start when ready' : blocked ? 'Start anyway' : 'Start'}</button>` : null}</div>
   <//>`;
 }
 

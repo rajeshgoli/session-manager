@@ -29,6 +29,7 @@ class ReviewUiTest {
         assertEquals("codex-fork", reviewModelProvider("codex"))
         assertEquals("claude", reviewModelProvider("claude"))
         assertEquals("agy", reviewModelProvider("agy"))
+        assertEquals("opencode", reviewModelProvider("local"))
         assertEquals(listOf("low", "medium", "high", "xhigh", "max"), REVIEW_EFFORTS["agy"])
         assertEquals(Reviewer("agy", model = "gemini-4-neon-high", effort = "high"), defaultRun("agy"))
         val catalog = listOf("gpt-6.3-astra", "gpt-6.2-sol")
@@ -69,6 +70,14 @@ class ReviewUiTest {
             ),
             agyPaired,
         )
+        val localPaired = reviewFallback(Reviewer("paired", provider = "local", model = "deepseek-v4.1-flash-e312"))
+        assertEquals(
+            listOf(
+                Reviewer("codex", model = "gpt-6-sol", effort = "medium"),
+                Reviewer("claude", model = "opus", effort = "high"),
+            ),
+            localPaired,
+        )
     }
 
     @Test
@@ -78,6 +87,7 @@ class ReviewUiTest {
         assertEquals("Agy run · gemini-4-neon-high · high", reviewerLabel(Reviewer("agy", model = "gemini-4-neon-high", effort = "high")))
         assertEquals("Paired Codex · gpt-6-luna · medium", reviewerLabel(Reviewer("paired", provider = "codex", model = "gpt-6-luna", effort = "medium")))
         assertEquals("Paired Agy · gemini-4-neon-high · high", reviewerLabel(Reviewer("paired", provider = "agy", model = "gemini-4-neon-high", effort = "high")))
+        assertEquals("Paired Local · deepseek-v4.1-flash-e312", reviewerLabel(Reviewer("paired", provider = "local", model = "deepseek-v4.1-flash-e312")))
         assertEquals(
             "If it can't review: Codex run · gpt-6-sol · medium, then Claude run · opus · high",
             fallbackText(reviewFallback(Reviewer())),
@@ -91,6 +101,10 @@ class ReviewUiTest {
         assertEquals(
             """{"kind":"codex","model":"gpt-6-sol","effort":"medium"}""",
             json.encodeToString(defaultRun("codex")),
+        )
+        assertEquals(
+            """{"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312"}""",
+            json.encodeToString(Reviewer("paired", provider = "local", model = "deepseek-v4.1-flash-e312")),
         )
         assertEquals(
             """{"scope":"lane","repo":"o/r","number":7,"reviewer":null}""",

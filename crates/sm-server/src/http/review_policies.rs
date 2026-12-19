@@ -62,6 +62,24 @@ pub(super) async fn check_reviewer_model(
             )));
         }
     }
+    if let Some(model) = crate::review::local_model(reviewer).map(str::to_owned) {
+        let queue_dir = expand_home(&state.config.queue_runner_state_dir().to_string_lossy());
+        let local_host = state.config.local_host.clone();
+        let supported = tokio::task::spawn_blocking(move || {
+            crate::local_model::available_models(&queue_dir, &local_host)
+        })
+        .await
+        .map_err(|error| ApiError::from(anyhow::anyhow!(error)))??;
+        if supported.is_empty() {
+            return Err(bad("No local models are available on this host."));
+        }
+        if !supported.iter().any(|candidate| candidate == &model) {
+            return Err(bad(format!(
+                "Unsupported local model: {model}. Supported models: {}",
+                supported.join(", ")
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -616,6 +634,147 @@ mod tests {
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn local_paired_review_policy_validates_model_against_local_catalog() {
+        let dir = std::env::temp_dir().join(format!(
+            "sm-policy-local-{}-{}",
+            std::process::id(),
+            random_urlsafe_token(8)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("sessions.json");
+        let planner_hash = format!("{:x}", Sha256::digest(b"planner-secret"));
+        std::fs::write(&state_file, serde_json::to_vec(&json!({"sessions":[
+            {"id":"author","name":"aldebaran","working_dir":"/repo","tmux_session":"author","provider":"opencode","status":"running","created_at":"2026-12-18T00:00:00","last_activity":"2026-12-18T00:00:00"},
+            {"id":"planner","name":"planner","working_dir":"/repo","tmux_session":"planner","provider":"claude","status":"running","created_at":"2026-12-18T00:00:00","last_activity":"2026-12-18T00:00:00","session_credential_sha256":planner_hash}
+        ]})).unwrap()).unwrap();
+        let db = dir.join("queue.db");
+        policy::ensure_schema(&db).unwrap();
+
+        let mut config = AppConfig::default();
+        config.paths.state_file = state_file.display().to_string();
+        config.sm_send.db_path = db.display().to_string();
+        config.queue_runner.state_dir = dir.join("queue-runner").display().to_string();
+        config.rust_core.fixture_writes_enabled = true;
+        config.local_host.server = "lmstudio".into();
+        let host = crate::local_model::register_live(&config).unwrap();
+        let app = router(AppState::new(config.clone()));
+
+        let put = |body: Value| {
+            let mut request = Request::builder()
+                .method(Method::PUT)
+                .uri("/review-policies")
+                .header("host", "testserver")
+                .header("content-type", "application/json")
+                .header("x-sm-session", "planner")
+                .header("x-sm-session-credential", "planner-secret")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4200))));
+            request
+        };
+
+        // With lmstudio and no recorded local model, local paired reviewer fails clearly.
+        let empty_resp = app
+            .clone()
+            .oneshot(put(json!({
+                "scope": "agent",
+                "agent": "author",
+                "session_id": "planner",
+                "reviewer": {"kind": "paired", "provider": "local", "model": "deepseek-v4.1-flash-e312"}
+            })))
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(empty_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("No local models are available"),
+            "{body}"
+        );
+
+        // Once a local model is recorded (even when yielded/unloaded), it is accepted on ticket and agent scopes.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO local_model (singleton,key,server,identifier,seats,context,reservation_bytes,measured_peak_bytes,state,desired,state_since,endpoint) \
+             VALUES (1,'deepseek-v4.1-flash-e312','lmstudio','deepseek-v4.1-flash-e312',1,262144,0,0,'yielded',1,'now','http://127.0.0.1:8000')",
+            [],
+        )
+        .unwrap();
+        assert!(host.record().unwrap().is_some());
+
+        for req in [
+            json!({
+                "scope": "ticket",
+                "repo": "example/repo",
+                "number": 2850,
+                "session_id": "planner",
+                "reviewer": {"kind": "paired", "provider": "local", "model": "deepseek-v4.1-flash-e312"}
+            }),
+            json!({
+                "scope": "agent",
+                "agent": "author",
+                "session_id": "planner",
+                "reviewer": {"kind": "paired", "provider": "local", "model": "deepseek-v4.1-flash-e312"}
+            }),
+        ] {
+            let resp = app.clone().oneshot(put(req)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["policy"]["reviewer"]["provider"], "local");
+            assert_eq!(body["policy"]["fallback"][0]["kind"], "codex");
+            assert_eq!(body["policy"]["fallback"][1]["kind"], "claude");
+        }
+
+        // Unlisted local model is rejected with 400.
+        let bad_resp = app
+            .clone()
+            .oneshot(put(json!({
+                "scope": "agent",
+                "agent": "author",
+                "session_id": "planner",
+                "reviewer": {"kind": "paired", "provider": "local", "model": "missing-local-model"}
+            })))
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(bad_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Unsupported local model: missing-local-model"),
+            "{body}"
+        );
+
+        // Effort is rejected for local paired reviewers.
+        let effort_resp = app
+            .clone()
+            .oneshot(put(json!({
+                "scope": "agent",
+                "agent": "author",
+                "session_id": "planner",
+                "reviewer": {"kind": "paired", "provider": "local", "model": "deepseek-v4.1-flash-e312", "effort": "high"}
+            })))
+            .await
+            .unwrap();
+        assert_eq!(effort_resp.status(), StatusCode::BAD_REQUEST);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

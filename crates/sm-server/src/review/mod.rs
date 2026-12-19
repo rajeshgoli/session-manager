@@ -48,6 +48,31 @@ pub fn validate_reviewer(v: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Shape check for a paired local reviewer (`{"kind":"paired","provider":"local","model":"..."}`).
+/// Local agents do not take a reasoning effort.
+pub(crate) fn validate_local_paired_reviewer(v: &Value) -> Result<(), String> {
+    let model = v["model"].as_str().unwrap_or("");
+    let valid_model = (1..=128).contains(&model.len())
+        && !model.starts_with('-')
+        && !model.contains("..")
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-@:+".contains(c));
+    if !valid_model {
+        return Err("reviews.reviewer.model is not supported for this provider".into());
+    }
+    let Some(obj) = v.as_object() else {
+        return Err("reviews.reviewer has unknown fields".into());
+    };
+    if obj.contains_key("effort") {
+        return Err("reviews.reviewer.effort is not supported for this provider".into());
+    }
+    if obj.len() != 3 {
+        return Err("reviews.reviewer has unknown fields".into());
+    }
+    Ok(())
+}
+
 /// A reviewer's Codex model, when it runs on Codex (a Codex run or a paired
 /// Codex reviewer). Writers check it against the live Codex catalog.
 pub fn codex_model(reviewer: &Value) -> Option<&str> {
@@ -68,6 +93,14 @@ pub fn agy_model(reviewer: &Value) -> Option<&str> {
         kind => kind,
     };
     (provider == Some("agy"))
+        .then(|| reviewer["model"].as_str())
+        .flatten()
+}
+
+/// A paired local reviewer's model. Writers check it against the host's known
+/// local models.
+pub fn local_model(reviewer: &Value) -> Option<&str> {
+    (reviewer["kind"].as_str() == Some("paired") && reviewer["provider"].as_str() == Some("local"))
         .then(|| reviewer["model"].as_str())
         .flatten()
 }
@@ -111,14 +144,22 @@ pub fn chain(chosen: &Value) -> Vec<Value> {
             Tier::Mid => run("codex", "gpt-6-sol", "medium"),
         }),
         Some("agy") => result.push(run("claude", "opus", "high")),
-        Some("paired") => {
-            // A run of the same model takes over, then that run's own fallback.
-            result.extend(chain(&run(
-                chosen["provider"].as_str().unwrap_or("codex"),
-                model,
-                chosen["effort"].as_str().unwrap_or(""),
-            )));
-        }
+        Some("paired") => match chosen["provider"].as_str() {
+            Some("local") => {
+                // Local agents have no headless review run; fall back to the
+                // standard two-provider chain.
+                result.push(run("codex", "gpt-6-sol", "medium"));
+                result.push(run("claude", "opus", "high"));
+            }
+            provider => {
+                // A run of the same model takes over, then that run's own fallback.
+                result.extend(chain(&run(
+                    provider.unwrap_or("codex"),
+                    model,
+                    chosen["effort"].as_str().unwrap_or(""),
+                )));
+            }
+        },
         _ => {}
     }
     result
@@ -127,16 +168,19 @@ pub fn chain(chosen: &Value) -> Vec<Value> {
 pub fn label(step: &Value) -> String {
     match step["kind"].as_str() {
         Some("github_codex") => "GitHub Codex".into(),
-        Some("paired") => format!(
-            "Paired {} reviewer ({}, {})",
-            match step["provider"].as_str() {
+        Some("paired") => {
+            let provider = match step["provider"].as_str() {
                 Some("claude") => "Claude",
                 Some("agy") => "Agy",
+                Some("local") => "Local",
                 _ => "Codex",
-            },
-            step["model"].as_str().unwrap_or("?"),
-            step["effort"].as_str().unwrap_or("?")
-        ),
+            };
+            let model = step["model"].as_str().unwrap_or("?");
+            match step["effort"].as_str().filter(|e| !e.is_empty()) {
+                Some(effort) => format!("Paired {provider} reviewer ({model}, {effort})"),
+                None => format!("Paired {provider} reviewer ({model})"),
+            }
+        }
         kind => format!(
             "{} run ({}, {})",
             match kind {
@@ -151,7 +195,7 @@ pub fn label(step: &Value) -> String {
 }
 
 pub fn meter(db: &Path, provider: &str) -> Result<Option<f64>> {
-    if !db.exists() {
+    if provider == "local" || !db.exists() {
         return Ok(None);
     }
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1068,6 +1112,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(meter(&db, "agy").unwrap(), Some(37.5));
+        assert_eq!(meter(&db, "local").unwrap(), None);
+    }
+
+    #[test]
+    fn local_paired_reviewer_validation_fallback_chain_and_labels() {
+        let local_paired =
+            json!({"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312"});
+        assert_eq!(validate_local_paired_reviewer(&local_paired), Ok(()));
+        assert_eq!(local_model(&local_paired), Some("deepseek-v4.1-flash-e312"));
+        assert_eq!(
+            local_model(
+                &json!({"kind":"paired","provider":"codex","model":"gpt-6-sol","effort":"medium"})
+            ),
+            None
+        );
+        // Non-paired local review runs are rejected.
+        assert!(
+            validate_reviewer(&json!({"kind":"local","model":"deepseek-v4.1-flash-e312"})).is_err()
+        );
+        // Effort and unknown fields are rejected for local paired reviewers.
+        assert_eq!(
+            validate_local_paired_reviewer(
+                &json!({"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312","effort":"high"})
+            ),
+            Err("reviews.reviewer.effort is not supported for this provider".into())
+        );
+        assert_eq!(
+            validate_local_paired_reviewer(
+                &json!({"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312","effort":null})
+            ),
+            Err("reviews.reviewer.effort is not supported for this provider".into())
+        );
+        assert_eq!(
+            validate_local_paired_reviewer(
+                &json!({"kind":"paired","provider":"local","model":"deepseek-v4.1-flash-e312","extra":1})
+            ),
+            Err("reviews.reviewer has unknown fields".into())
+        );
+        for bad_model in ["", "-flag", "bad model", "../escape", "a;rm"] {
+            assert!(
+                validate_local_paired_reviewer(
+                    &json!({"kind":"paired","provider":"local","model":bad_model})
+                )
+                .is_err(),
+                "{bad_model}"
+            );
+        }
+        assert_eq!(
+            label(&local_paired),
+            "Paired Local reviewer (deepseek-v4.1-flash-e312)"
+        );
+        // Local has no headless review run; fall back to Codex Sol then Claude Opus.
+        assert_eq!(
+            chain(&local_paired),
+            vec![
+                local_paired,
+                json!({"kind":"codex","model":"gpt-6-sol","effort":"medium"}),
+                json!({"kind":"claude","model":"opus","effort":"high"}),
+            ]
+        );
     }
 
     #[test]

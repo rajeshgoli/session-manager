@@ -19,7 +19,7 @@ const FIRST = {
   claude: { model: 'opus', effort: 'high' },
   agy: { model: 'gemini-4-neon-high', effort: 'high' },
 };
-const PROVIDER_LABEL = { codex: 'Codex', claude: 'Claude', agy: 'Agy' };
+const PROVIDER_LABEL = { codex: 'Codex', claude: 'Claude', agy: 'Agy', local: 'Local' };
 /** A model's tier; Codex models name it last (`gpt-6.3-astra`). Mirrors `review::tier`. */
 export function tier(model) {
   if (model === 'fable' || /-astra$/.test(model || '')) return 'top';
@@ -40,6 +40,7 @@ export function reviewFallback(reviewer) {
   if (kind === 'codex' || kind === 'claude') return [OTHER[kind][tier(model)]];
   if (kind === 'agy') return [run('claude', 'opus', 'high')];
   if (kind === 'paired') {
+    if (reviewer.provider === 'local') return [run('codex', 'gpt-6-sol', 'medium'), run('claude', 'opus', 'high')];
     const provider = reviewer.provider === 'claude' || reviewer.provider === 'agy' ? reviewer.provider : 'codex';
     const same = run(provider, reviewer.model, reviewer.effort);
     return [same, ...reviewFallback(same)];
@@ -50,21 +51,31 @@ export function reviewFallback(reviewer) {
 export function reviewerText(reviewer) {
   if (!reviewer) return 'the default';
   if (reviewer.kind === 'github_codex') return 'GitHub Codex';
-  if (reviewer.kind === 'paired') return `Paired ${PROVIDER_LABEL[reviewer.provider] || 'Codex'} · ${reviewer.model} · ${reviewer.effort}`;
+  if (reviewer.kind === 'paired') {
+    const parts = [`Paired ${PROVIDER_LABEL[reviewer.provider] || 'Codex'}`, reviewer.model];
+    if (reviewer.effort) parts.push(reviewer.effort);
+    return parts.join(' · ');
+  }
   return `${PROVIDER_LABEL[reviewer.kind] || 'Claude'} run · ${reviewer.model} · ${reviewer.effort}`;
 }
 export const fallbackText = (list) => (list || []).map(reviewerText).join(', then ');
 export const setByText = (policy) => (policy ? `Set by ${policy.set_by_name}${policy.set_at ? ` · ${new Date(policy.set_at).toLocaleString()}` : ''}` : '');
+export const reviewerIncomplete = (reviewer) => reviewer?.kind === 'paired' && reviewer.provider === 'local' && !reviewer.model;
 
 /** Changing the reviewer kind keeps model and effort while the provider stays the same. */
 export function switchKind(current, kind) {
   if (kind === 'github_codex') return { kind };
   const was = current?.kind === 'paired' ? current.provider : current?.kind;
-  const provider = kind === 'paired' ? (was === 'claude' || was === 'agy' ? was : 'codex') : kind;
+  const provider = kind === 'paired' ? (['claude', 'agy', 'local'].includes(was) ? was : 'codex') : kind;
+  if (provider === 'local') return { kind: 'paired', provider: 'local', model: current?.model || '' };
   const base = was === provider && current.model ? { model: current.model, effort: current.effort } : FIRST[provider];
   return kind === 'paired' ? { kind, provider, ...base } : { kind, ...base };
 }
-export const setPairedProvider = (provider) => ({ kind: 'paired', provider, ...FIRST[provider] });
+export const setPairedProvider = (provider, localModels = []) => (
+  provider === 'local'
+    ? { kind: 'paired', provider: 'local', model: localModels[0] || '' }
+    : { kind: 'paired', provider, ...FIRST[provider] }
+);
 
 /** The policy a scope would use without its own: the next scope out, as the server resolves it (C3). */
 export function inheritedPolicy(listing, { scope, repo, lanePolicy }) {
@@ -76,13 +87,29 @@ export function inheritedPolicy(listing, { scope, repo, lanePolicy }) {
 }
 
 let modelLists = null;
-/** Model suggestions per provider, fetched once per page load. */
+/** Model suggestions per provider, fetched once per page load (local refreshes on mount). */
 export function useReviewModels() {
-  const [models, setModels] = useState(modelLists || { codex: [], claude: [], agy: [] });
+  const [models, setModels] = useState(modelLists || { codex: [], claude: [], agy: [], local: [] });
   useEffect(() => {
-    if (modelLists) return;
-    Promise.all(['codex-fork', 'claude', 'agy'].map((p) => api(`/client/session-models?provider=${p}`).then((d) => d.models || []).catch(() => [])))
-      .then(([codex, claude, agy]) => { modelLists = { codex, claude, agy }; setModels(modelLists); });
+    let alive = true;
+    const localFetch = api('/client/session-models?provider=opencode')
+      .then((d) => [...new Set([...(d.models || []), ...(d.catalog || [])])])
+      .catch(() => []);
+    if (modelLists) {
+      localFetch.then((local) => {
+        modelLists = { ...modelLists, local };
+        if (alive) setModels(modelLists);
+      });
+      return () => { alive = false; };
+    }
+    Promise.all([
+      ...['codex-fork', 'claude', 'agy'].map((p) => api(`/client/session-models?provider=${p}`).then((d) => d.models || []).catch(() => [])),
+      localFetch,
+    ]).then(([codex, claude, agy, local]) => {
+      modelLists = { codex, claude, agy, local };
+      if (alive) setModels(modelLists);
+    });
+    return () => { alive = false; };
   }, []);
   return models;
 }
@@ -95,20 +122,24 @@ export function ReviewerEditor({ value, onChange, paired = false, kinds, note })
   const models = useReviewModels();
   const options = kinds === null ? null : kinds || [...REVIEWER_KINDS, ...(paired ? [{ value: 'paired', label: 'Paired' }] : [])];
   const provider = value.kind === 'paired' ? value.provider : value.kind;
+  const isLocal = value.kind === 'paired' && provider === 'local';
   const list = models[provider] || [];
   const choices = value.model && !list.includes(value.model) ? [value.model, ...list] : list;
+  useEffect(() => {
+    if (isLocal && !value.model && list.length) onChange({ kind: 'paired', provider: 'local', model: list[0] });
+  }, [isLocal, value.model, list[0]]);
   const fallback = reviewFallback(value);
   return html`<div class="review-editor">
     ${options ? html`<${Seg} label="Reviewer" value=${value.kind} options=${options} onChange=${(kind) => onChange(switchKind(value, kind))} />` : null}
     ${value.kind === 'paired' ? html`<${Seg} label="Paired reviewer provider" value=${value.provider}
-      options=${[{ value: 'codex', label: 'Codex' }, { value: 'claude', label: 'Claude' }, { value: 'agy', label: 'Agy' }]} onChange=${(p) => onChange(setPairedProvider(p))} />` : null}
+      options=${[{ value: 'codex', label: 'Codex' }, { value: 'claude', label: 'Claude' }, { value: 'agy', label: 'Agy' }, { value: 'local', label: 'Local' }]} onChange=${(p) => onChange(setPairedProvider(p, models.local))} />` : null}
     ${value.kind === 'github_codex' ? html`<p class="sub">GitHub Codex chooses its own model · about 0.05% of a Codex week per review</p>`
       : html`<div class="review-pickers">
-        <label><span class="sub">Model</span><select class="inp" value=${value.model} onChange=${(e) => onChange({ ...value, model: e.target.value })}>
-          ${choices.map((model) => html`<option value=${model}>${model}</option>`)}</select></label>
-        <label><span class="sub">Effort</span><select class="inp" value=${value.effort} onChange=${(e) => onChange({ ...value, effort: e.target.value })}>
-          ${(REVIEW_EFFORTS[provider] || []).map((effort) => html`<option value=${effort}>${effort}</option>`)}</select></label>
-        <span class="sub">${tier(value.model)} tier</span></div>`}
+        <label><span class="sub">Model</span><select class="inp" value=${value.model} disabled=${isLocal && !choices.length} onChange=${(e) => onChange({ ...value, model: e.target.value })}>
+          ${choices.length ? choices.map((model) => html`<option value=${model}>${model}</option>`) : isLocal ? html`<option value="">No local models available</option>` : null}</select></label>
+        ${isLocal ? null : html`<label><span class="sub">Effort</span><select class="inp" value=${value.effort} onChange=${(e) => onChange({ ...value, effort: e.target.value })}>
+          ${(REVIEW_EFFORTS[provider] || []).map((effort) => html`<option value=${effort}>${effort}</option>`)}</select></label>`}
+        <span class="sub">${isLocal ? 'local' : tier(value.model)} tier</span></div>`}
     ${note ? html`<p class="sub">${note}</p>` : null}
     <p class="sub">If it can't review: ${fallbackText(fallback)}. Set by sm.</p>
   </div>`;
@@ -154,6 +185,6 @@ export function PolicyPopover({ scope, repo, number, agent, title, policy, laneP
     <p class="sub">Changes apply to the next review request.</p>
     ${error ? html`<p class="err" role="alert">${error}</p>` : null}
     <div class="row"><button class="btn" disabled=${busy} onClick=${onClose}>Cancel</button>
-      <button class="btn pri" disabled=${busy} onClick=${save}>${busy ? 'Saving…' : 'Save'}</button></div>
+      <button class="btn pri" disabled=${busy || (own && reviewerIncomplete(draft))} onClick=${save}>${busy ? 'Saving…' : 'Save'}</button></div>
   <//>`;
 }
