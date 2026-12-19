@@ -5101,10 +5101,20 @@ pub(crate) fn agy_pane_shows_active_work(pane: &str) -> bool {
     })
 }
 
+fn agy_line_starts_with_prompt(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('>') || trimmed.starts_with('›') || trimmed.starts_with('❯')
+}
+
 /// Locate the composer body line index (in `pane.lines()`) enclosed between
 /// the bottom-most pair of horizontal `─` composer rules. Returns `None` if
 /// no bottom composer box is present or if the box spans multiple non-empty
 /// lines (e.g. a multi-line user draft).
+///
+/// While a timer, cron or other background task is armed, `agy` draws a task
+/// tray box (`● [22:43:57] 12m timer running`) directly under the composer,
+/// sharing its bottom rule. A bottom box with no prompt line is that tray, and
+/// the composer is the box above it (#2855).
 fn agy_composer_single_line_index(pane: &str) -> Option<(usize, &str)> {
     let lines: Vec<&str> = pane.lines().collect();
     let end = lines
@@ -5112,15 +5122,21 @@ fn agy_composer_single_line_index(pane: &str) -> Option<(usize, &str)> {
         .rposition(|line| !line.trim().is_empty())
         .map(|idx| idx + 1)
         .unwrap_or(0);
-    let tail_start = end.saturating_sub(24);
+    let tail_start = end.saturating_sub(32);
     let rule_indices: Vec<usize> = (tail_start..end)
         .filter(|&idx| agy_line_is_composer_rule(lines[idx].trim()))
         .collect();
     if rule_indices.len() < 2 {
         return None;
     }
-    let bottom_rule = rule_indices[rule_indices.len() - 1];
-    let top_rule = rule_indices[rule_indices.len() - 2];
+    let mut bottom_pos = rule_indices.len() - 1;
+    let bottom_box_has_prompt = (rule_indices[bottom_pos - 1] + 1..rule_indices[bottom_pos])
+        .any(|idx| agy_line_starts_with_prompt(lines[idx]));
+    if !bottom_box_has_prompt && rule_indices.len() >= 3 {
+        bottom_pos -= 1;
+    }
+    let bottom_rule = rule_indices[bottom_pos];
+    let top_rule = rule_indices[bottom_pos - 1];
     if bottom_rule <= top_rule + 1 || bottom_rule - top_rule > 8 {
         return None;
     }
@@ -5131,8 +5147,7 @@ fn agy_composer_single_line_index(pane: &str) -> Option<(usize, &str)> {
         return None;
     }
     let line_idx = body_indices[0];
-    let trimmed = lines[line_idx].trim_start();
-    if !(trimmed.starts_with('>') || trimmed.starts_with('›') || trimmed.starts_with('❯')) {
+    if !agy_line_starts_with_prompt(lines[line_idx]) {
         return None;
     }
     Some((line_idx, lines[line_idx]))
@@ -8360,6 +8375,71 @@ Gemini 4 Carbon (High) · 0% ctx\n\
         assert!(agy_pane_composer_needs_styled_check(&tall_plain));
         assert!(!agy_pane_composer_is_ready(&tall_plain, None));
         assert!(agy_pane_composer_is_ready(&tall_plain, Some(&tall_styled)));
+    }
+
+    #[test]
+    fn agy_composer_above_background_task_tray_is_ready() {
+        // Real agy frames from seats whose queue completions stalled while a
+        // timer or cron was armed: the task tray box sits under the composer
+        // and shares its bottom rule (#2855).
+        let rule = "─".repeat(146);
+        let timer_frame = format!(
+            "  Rental confirmed. Armed a 12-minute watchdog timer and standing by.\n\
+\n\
+{rule}\n\
+>\n\
+{rule}\n\
+  ● [22:43:57] 12m timer running\n\
+{rule}\n\
+Gemini Neon (High) · 36% ctx\n"
+        );
+        assert!(agy_pane_composer_is_ready(&timer_frame, None));
+        assert!(!agy_pane_composer_needs_styled_check(&timer_frame));
+
+        let two_task_frame = format!(
+            "  Next check in 30 minutes.\n\
+{rule}\n\
+>\n\
+{rule}\n\
+  ● [21:27:03] cron (every 30 minutes) running\n\
+  ● [22:43:57] 12m timer running\n\
+{rule}\n\
+Gemini Neon (High) · 36.1% ctx\n"
+        );
+        assert!(agy_pane_composer_is_ready(&two_task_frame, None));
+
+        // A draft in the composer still blocks delivery with a tray below it.
+        let draft_frame = format!(
+            "{rule}\n\
+> check the failed test\n\
+{rule}\n\
+  ● [22:43:57] 12m timer running\n\
+{rule}\n\
+Gemini Neon (High) · 36% ctx\n"
+        );
+        assert!(agy_pane_composer_needs_styled_check(&draft_frame));
+        assert!(!agy_pane_composer_is_ready(&draft_frame, None));
+
+        // Active work above the composer still blocks delivery.
+        let working_frame = format!(
+            "⣽  Running command... 9s\n\
+{rule}\n\
+>\n\
+{rule}\n\
+  ● [22:43:57] 12m timer running\n\
+{rule}\n\
+Gemini Neon (High) · 36% ctx\n"
+        );
+        assert!(!agy_pane_composer_is_ready(&working_frame, None));
+
+        // A lone box with no prompt line is not a composer.
+        let tray_only = format!(
+            "{rule}\n\
+  ● [22:43:57] 12m timer running\n\
+{rule}\n\
+Gemini Neon (High) · 36% ctx\n"
+        );
+        assert!(!agy_pane_composer_is_ready(&tray_only, None));
     }
 
     #[test]
