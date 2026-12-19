@@ -309,7 +309,8 @@ mod tests {
         // Claude Week/Fable and collapsible warnings & Agy Claude (#2820)
         // add ~4.6 KiB.
         // Installed local model picker and on-demand switching (#2831).
-        const BUDGET: usize = 572 * 1024;
+        // Main at c64b182 uses 587,061 bytes. Muse (#2852) adds 36 bytes.
+        const BUDGET: usize = 574 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",

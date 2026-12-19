@@ -106,6 +106,7 @@ export function matchesAgyPreset(settings, choice) {
 const localLabels = new Map([
   ['qwen3.8-flash-next', 'QFN'], ['inkling-2-mini', 'Mini'],
   ['qwen4-35b-a3b', 'Qwen4'], ['deepseek-v4.1-flash-e312', 'DeepSeek'],
+  ['muse-glimmer-1.5-30b', 'Muse'],
 ]);
 export function localPresets(local, onPick) {
   return localNames(local).map(name => {

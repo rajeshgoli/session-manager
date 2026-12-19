@@ -39,6 +39,15 @@ const PROFILES: &[Profile] = &[
         gb: 155,
         context: 262_144,
     },
+    Profile {
+        key: "muse-glimmer-1.5-30b",
+        engine: "llama.cpp",
+        program: "llama-b13368/llama-server",
+        weights: "models/muse/Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf",
+        marker: "models/muse/.agent-verified",
+        gb: 80,
+        context: 1_048_576,
+    },
 ];
 fn root() -> PathBuf {
     expand_home("~/.local/share/orca-trial")
@@ -49,7 +58,7 @@ pub(super) fn find(key: &str) -> Option<&'static Profile> {
 impl Profile {
     // Older Start clients and saved records replay the initial 32K window.
     pub(super) fn launch_context(&self, requested: u64) -> u64 {
-        if self.engine == "llama.cpp" && requested == 32_768 {
+        if self.key == "deepseek-v4.1-flash-e312" && requested == 32_768 {
             self.context
         } else {
             requested
@@ -59,6 +68,9 @@ impl Profile {
         let weights = dir.join(self.weights);
         if !dir.join(self.marker).is_file() || !dir.join(self.program).is_file() {
             return false;
+        }
+        if self.key == "muse-glimmer-1.5-30b" {
+            return weights.is_file();
         }
         if self.engine == "llama.cpp" {
             return weights

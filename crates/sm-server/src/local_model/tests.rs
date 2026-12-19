@@ -973,5 +973,8 @@ fn deepseek_upgrades_saved_window_only_on_launch() {
     assert_eq!(p.context, 262_144);
     assert_eq!(p.launch_context(32_768), p.context);
     assert_eq!(p.launch_context(123), 123);
+    let muse = profiles::find("muse-glimmer-1.5-30b").unwrap();
+    assert_eq!(muse.context, 1_048_576);
+    assert_eq!(muse.launch_context(32_768), 32_768);
     assert_eq!(profiles::find("inkling-2-mini").unwrap().context, 32_768);
 }

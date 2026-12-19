@@ -56,7 +56,7 @@ async function decide(toolName, toolInput, cwd, sessionID) {
       body: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: toolName,
         tool_input: toolInput, cwd, session_id: sessionID }),
       redirect: "error",
-      signal: AbortSignal.timeout(45000),
+      signal: AbortSignal.timeout(process.env.LOCAL_MODEL_ID === "muse-glimmer-1.5-30b" ? 135000 : 45000),
     })
     if (!res.ok) return [false, UNAVAILABLE]
     const out = (await res.json()).hookSpecificOutput || {}

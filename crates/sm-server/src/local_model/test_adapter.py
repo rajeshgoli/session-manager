@@ -18,6 +18,14 @@ class TestAdapter(unittest.TestCase):
         self.assertNotEqual(args[args.index("--reasoning") + 1], "off")
 
     @patch("adapter.subprocess.Popen")
+    def test_muse_loads_one_gguf(self, spawn):
+        adapter.launch("llama.cpp", "llama-server", adapter.Path("muse.gguf"), 1234, adapter.MUSE, "1048576")
+        args = spawn.call_args.args[0]
+        self.assertEqual(args[args.index("-m") + 1], "muse.gguf")
+        self.assertEqual(args[args.index("-c") + 1], "1048576")
+        self.assertNotIn("--ple", args)
+
+    @patch("adapter.subprocess.Popen")
     def test_mlx_generation_defaults_follow_the_selected_window(self, spawn):
         for engine, window in [("mlx-lm", "262144"), ("mlx-vlm", "32768")]:
             adapter.launch(engine, "mlx", adapter.Path("weights"), 1234, "local", window)
@@ -74,6 +82,19 @@ class TestAdapter(unittest.TestCase):
         agent, judge = [call.args[1] for call in post.call_args_list]
         self.assertEqual(agent["chat_template_kwargs"], dict(thinking_mode="thinking", enable_thinking=True))
         self.assertEqual(judge["chat_template_kwargs"], dict(thinking_mode="chat", enable_thinking=False))
+        self.assertEqual(judge["messages"], [dict(role="system", content="policy"), *messages])
+
+    @patch("adapter.post")
+    def test_muse_judge_uses_fresh_policy_and_low_effort(self, post):
+        self.host.engine = "llama.cpp"
+        self.host.model = self.host.name = adapter.MUSE
+        post.return_value.status = 503
+        messages = [dict(role="user", content="hello")]
+        self.request(dict(model=adapter.MUSE, messages=messages), "/v1/chat/completions")
+        self.request(dict(model="judge", messages=messages, system="policy", temperature=0, max_tokens=200))
+        agent, judge = [call.args[1] for call in post.call_args_list]
+        self.assertEqual(agent["chat_template_kwargs"], dict(reasoning_effort="xhigh"))
+        self.assertEqual(judge["chat_template_kwargs"], dict(reasoning_effort="low"))
         self.assertEqual(judge["messages"], [dict(role="system", content="policy"), *messages])
 
     @patch("adapter.post")

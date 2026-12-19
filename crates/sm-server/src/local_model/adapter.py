@@ -12,15 +12,21 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+MUSE = "muse-glimmer-1.5-30b"
+
+
 def launch(engine, program, weights, port, name, context):
     model = weights.name
     args = [program, "--host", "127.0.0.1", "--port", str(port)]
     if engine == "llama.cpp":
         model = name
-        args += ["-m", str(weights / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-E312-00001-of-00006.gguf"),
-                 "--ple", str(weights / "engram/DeepSeek-V4.1-Flash-1214-engram-Q8_0.gguf_file"),
-                 "-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on",
-                 "-ngl", "99", "-fit", "off", "-fa", "on", "--no-context-shift", "-c", context, "-np", "1",
+        if name == MUSE:
+            args += ["-m", str(weights)]
+        else:
+            args += ["-m", str(weights / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-E312-00001-of-00006.gguf"),
+                     "--ple", str(weights / "engram/DeepSeek-V4.1-Flash-1214-engram-Q8_0.gguf_file"),
+                     "-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on"]
+        args += ["-ngl", "99", "-fit", "off", "-fa", "on", "--no-context-shift", "-c", context, "-np", "1",
                  "-b", "512", "-ub", "512", "-ctk", "q8_0", "-ctv", "q8_0",
                  "--cache-ram", "0", "--reasoning", "auto", "--reasoning-format", "deepseek", "--no-webui", "--jinja", "-a", name]
     else:
@@ -100,7 +106,9 @@ class Handler(BaseHTTPRequestHandler):
                 data = {k: body[k] for k in ("messages", "tools", "tool_choice", "stream",
                         "stream_options", "temperature", "top_p", "stop", "max_tokens") if k in body}
                 data["model"] = self.server.model
-            if self.server.engine == "llama.cpp":
+            if self.server.name == MUSE:
+                data["chat_template_kwargs"] = {"reasoning_effort": "low" if judge else "xhigh"}
+            elif self.server.engine == "llama.cpp":
                 # DeepSeek's template checks thinking_mode before enable_thinking.
                 data["chat_template_kwargs"] = {
                     "thinking_mode": "chat" if judge else "thinking",

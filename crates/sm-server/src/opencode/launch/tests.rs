@@ -328,6 +328,7 @@ fn stage_binds_the_real_durable_owner_and_explicit_provider_environment() {
         sm_upstream: "127.0.0.1:8420".parse().unwrap(),
     };
     let registration = || AgentRegistration {
+        model_id: String::new(),
         id: "local-test".into(),
         name: "local-test".into(),
         ticket: 2079,
