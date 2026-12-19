@@ -228,6 +228,16 @@ fn harness_helpers_are_not_background_jobs() {
         Some(harness),
         &[]
     ));
+    // Claude's git calls leave git's file-watch daemon running (#2848).
+    assert!(is_helper(
+        &row("/bin/sh"),
+        &facts(
+            Some(later),
+            "/bin/sh -c exec 3<&0; \"$@\" & watcher=$!; wait $watcher sh /usr/bin/git -c core.hooksPath=/dev/null fsmonitor--daemon run"
+        ),
+        Some(harness),
+        &[]
+    ));
     // An MCP server starts with its harness.
     assert!(is_helper(
         &row("/bin/node"),

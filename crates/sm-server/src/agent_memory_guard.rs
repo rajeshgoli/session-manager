@@ -55,7 +55,10 @@ const HARNESS_COMMANDS: [&str; 5] = ["claude", "codex", "codex-fork", "opencode"
 /// Harness helpers that are never an agent's background job: Claude keeps the
 /// Mac awake with `caffeinate`; Codex runs its REPL and code-mode hosts.
 const HELPER_COMMANDS: [&str; 3] = ["caffeinate", "codex-code-mode-host", "node_repl"];
-const HELPER_ARGUMENT_MARKERS: [&str; 1] = ["cua-repl"];
+/// Claude's own git calls start git's file-watch daemon under the harness,
+/// wrapped in `sh`, and it never exits: counted as a job, it held the agent
+/// at `waiting` for good and a paired reviewer never got its next round (#2848).
+const HELPER_ARGUMENT_MARKERS: [&str; 2] = ["cua-repl", "fsmonitor--daemon run"];
 /// A command started this soon after its harness is part of the harness's
 /// startup (MCP servers, REPL helpers), not something the agent ran.
 const HELPER_STARTUP_SECONDS: i64 = 10;
