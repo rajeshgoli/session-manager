@@ -99,7 +99,7 @@
 </style>
 
 <h1>2865 — Sharing docs with outside reviewers</h1>
-<p class="sans"><small>Author: Claude Opus 5.5 <code>fed41ebf</code> · Ticket #2865 · Revision 1, 20 Dec 2026</small></p>
+<p class="sans"><small>Author: Claude Opus 5.5 <code>fed41ebf</code> · Ticket #2865 · Revision 2, 20 Dec 2026</small></p>
 
 <h2>Memo</h2>
 
@@ -192,7 +192,7 @@
 <p>Three properties fall out of this shape, and each answers part of your ask:</p>
 <ul>
 <li><b>Verified against email.</b> The link is not a password. If Alice forwards it, the person who receives it hits Cloudflare, types their own address, and is refused, because only <code>alice@…</code> is on the list for that doc. sm checks the verified email again on every request, so a revoke takes effect on the next click.</li>
-<li><b>Only that memo.</b> The share host has no route to anything but shared docs. A reviewer sees the revision you chose and the images that doc uses — not other docs, not the repo, not agents, not your comments, not other reviewers' comments.</li>
+<li><b>Only that memo.</b> The share host has no route to anything but shared docs. A reviewer sees the revision you chose and the files that doc itself links to, such as its images — not other docs, not other files in its folder, not the repo, not agents, not your comments, not other reviewers' comments.</li>
 <li><b>Replies come to you.</b> sm has no channel to a reviewer at all. The agent's revision lands on your Document page as an update, and its replies arrive as a message to you, as they do for your own reviews today<span class="fn">[3]</span>. You decide whether and when Alice sees the result, by pressing <i>Share again</i>.</li>
 </ul>
 
@@ -285,7 +285,7 @@ and publish it as usual. Your replies reach Rajesh, never Alice Chen. Do not try
 <p>When the tickets ship, share a doc with a second address you own, open the link in a private browser window, enter the code, leave two comments and <i>Needs changes</i>. You should get the FYI within a minute, the agent should get the wake, and its new revision should appear on your Document page while the private window still shows the old one. Press <i>Share again</i> and reload the private window to see the new one. Then revoke and reload: the page should say the doc is no longer shared.</p>
 
 <h3>FAQ — what changed since the last revision</h3>
-<p>This is the first revision.</p>
+<p><b>Revision 2.</b> A reviewer can open only the files the shared doc itself links to (its images, say). Revision 1 would have let them open any file in the doc's folder, which for <code>docs/working/</code> means other memos and data.</p>
 
 <h3>Notes</h3>
 <ol class="notes">
@@ -421,7 +421,7 @@ Add <code>Share</code> to <code>CloudflareAccessApplication</code> (<code>crates
 <thead><tr><th style="width:44%">Route</th><th>Purpose</th></tr></thead>
 <tbody>
 <tr><td><code>GET /s/{share_id}/{doc repo path}</code></td><td>Reviewer page for the doc at the share's <code>commit_sha</code>. The trailing path must equal the doc's path; otherwise it is a file request (E4).</td></tr>
-<tr><td><code>GET /s/{share_id}/{other repo path}</code></td><td>A file the doc references (E4).</td></tr>
+<tr><td><code>GET /s/{share_id}/{other repo path}</code></td><td>A file the pinned doc links to (E4).</td></tr>
 <tr><td><code>GET /s/{share_id}/~api/head</code></td><td>Page state (F2).</td></tr>
 <tr><td><code>GET|POST /s/{share_id}/~api/drafts</code>, <code>PUT|DELETE /s/{share_id}/~api/drafts/{draft_id}</code></td><td>The reviewer's drafts; same bodies as the owner's draft routes.</td></tr>
 <tr><td><code>POST /s/{share_id}/~api/review</code></td><td>Send review (G).</td></tr>
@@ -434,7 +434,14 @@ Add <code>Share</code> to <code>CloudflareAccessApplication</code> (<code>crates
 <h4>E3. Pinned revision</h4>
 <p>The page and every file come from the share's <code>commit_sha</code>, ignoring any <code>?version=</code> query and the Referer. There is no route to other revisions, the PR, or revision history.</p>
 <h4>E4. Files</h4>
-<p>A file is served only if <code>OwnerDocStore::file_anchors</code> lists it for this doc and its content type passes <code>doc_file_content_type</code>; bytes come from git at the share's <code>commit_sha</code>. Same headers as <code>doc_file_response</code> (<code>private, no-cache</code>, ETag, nosniff). Anything else is 404.</p>
+<p>The sharing boundary is the doc's own references, not its folder. The owner reader's <code>OwnerDocStore::file_anchors</code> matches any file under the doc's directory, so the share host does not use it. Instead, for the share's <code>commit_sha</code>, sm computes the doc's <b>dependency list</b> and serves a file only if it is on that list:</p>
+<ol>
+<li>Parse the doc's HTML at <code>commit_sha</code> and collect every relative URL in <code>src</code>, <code>href</code>, <code>srcset</code>, <code>poster</code> and <code>data</code> attributes, and in <code>url(…)</code> inside <code>&lt;style&gt;</code> elements and <code>style</code> attributes. Absolute URLs, <code>data:</code> URIs and fragment-only links are ignored.</li>
+<li>For each <code>.css</code> file collected, add the relative <code>url(…)</code> and <code>@import</code> references inside it, one level deep.</li>
+<li>Resolve each against the doc's path, drop the query and fragment, and keep it only if it stays inside the repo and passes <code>validate_repo_path</code> and <code>doc_file_content_type</code>.</li>
+</ol>
+<p>Example: <code>docs/working/a.html</code> holds <code>&lt;img src="a_files/chart.png"&gt;</code> and a link to <code>../specs/b.pdf</code>. The list is <code>docs/working/a_files/chart.png</code> and <code>docs/specs/b.pdf</code>. <code>docs/working/other_memo.html</code> and <code>docs/working/data.csv</code> are 404 even though they sit beside the doc. A file the doc links to explicitly is on the list because the author chose to reference it.</p>
+<p>The list is cached per <code>(doc_id, commit_sha)</code>, since a commit never changes. Bytes come from git at the share's <code>commit_sha</code>, with the same headers as <code>doc_file_response</code> (<code>private, no-cache</code>, ETag, nosniff). Anything else is 404.</p>
 <h4>E5. Owner preview</h4>
 <p>When the assertion's email is the owner's (C2) rather than the share's, the reviewer page renders read-only with a banner "Preview — this is what Alice Chen sees". Draft and review routes return 403 for the owner on the share host. The Share panel's link has a <i>Preview</i> action that opens it.</p>
 <h4>E6. Headers</h4>
@@ -458,7 +465,7 @@ Add <code>Share</code> to <code>CloudflareAccessApplication</code> (<code>crates
   "preview": false }</code></pre>
 <p>A <code>failed</code> status shows to the reviewer as "Sent" — failures are the owner's to handle (G4) — never as an error they must act on.</p>
 <h4>F3. Drafts</h4>
-<p>Same validation and shape as owner drafts, scoped by <code>share_id</code>. A draft's <code>commit_sha</code> must equal the share's current <code>commit_sha</code> at creation. Drafts made on an earlier revision survive a re-share, are listed under "Unsent comments on the earlier revision", and are sent with their own <code>commit_sha</code> like owner drafts on an older revision. Limits: 200 drafts per share, 10,000 characters per draft body, 20,000 for the overall text.</p>
+<p>Same validation and shape as owner drafts, scoped by <code>share_id</code>. A draft's <code>commit_sha</code> must equal the share's current <code>commit_sha</code> at creation. Drafts made on an earlier revision survive a re-share. They are listed read-only under "Unsent comments on the earlier revision", each with its quote and a <i>Delete</i> action, and are not sent with a review of the new revision (G2). Limits: 200 drafts per share, 10,000 characters per draft body, 20,000 for the overall text.</p>
 
 <h3 id="g">G. Reviewer review submission and wake</h3>
 <h4>G1. GitHub body</h4>
@@ -469,9 +476,9 @@ Add <code>Share</code> to <code>CloudflareAccessApplication</code> (<code>crates
 
 &lt;!-- sm-review:&lt;submission_id&gt; --&gt;
 &lt;!-- sm-share:&lt;share_id&gt; --&gt;</code></pre>
-<p>Verdict lines for reviewers: <i>Looks good</i>, <i>Needs changes</i>, <i>Comments only</i> — never "Approved". Passage comments use the existing <code>comment_body</code> (quote then text). The email never appears in anything sent to GitHub. The event is <code>COMMENT</code>, as for the owner.</p>
+<p>The revision in the first line is the submission's <code>sha</code> (G2), shortened to seven characters. Verdict lines for reviewers: <i>Looks good</i>, <i>Needs changes</i>, <i>Comments only</i> — never "Approved". Passage comments use the existing <code>comment_body</code> (quote then text). The email never appears in anything sent to GitHub. The event is <code>COMMENT</code>, as for the owner.</p>
 <h4>G2. Pipeline</h4>
-<p><code>POST /s/{share_id}/~api/review</code> takes <code>{submission_id, verdict, body}</code> and behaves as the owner's <code>POST /docs/{id}/review</code> does (<code>review.rs</code>): validate, save the row as <code>queued</code> with <code>share_id</code> set, answer 202; the same background worker posts it, with the same idempotency marker, retry schedule, older-revision placement, and target resolution for closed or merged PRs (<code>reopen.rs</code>). Differences: drafts consumed are this share's only; no merge-hold option exists; the owner's pending review request and <code>OwnerDocState</code> are untouched; a reviewer review never sets <code>review_dismissed_at</code>. One unsent submission at a time per share (a second while one is <code>queued</code> or <code>submitting</code> is 409).</p>
+<p><code>POST /s/{share_id}/~api/review</code> takes <code>{submission_id, sha, verdict, body}</code>, where <code>sha</code> is the revision on the reviewer's screen, as the owner's submission does, and behaves as the owner's <code>POST /docs/{id}/review</code> does (<code>review.rs</code>): validate, save the row as <code>queued</code> with <code>share_id</code> set, answer 202; the same background worker posts it, with the same idempotency marker, retry schedule, older-revision placement, and target resolution for closed or merged PRs (<code>reopen.rs</code>). <code>sha</code> must be a revision this share has been shared at (a row in <code>owner_doc_share_rounds</code>), else 422. A stale <code>sha</code> is accepted: if you re-share while the reviewer still has the old revision open, their review is of the old revision, so it is posted at that <code>sha</code>, its GitHub header names that revision (G1), and it consumes only this share's drafts whose <code>commit_sha</code> equals <code>sha</code>. Drafts on other revisions stay as they are. Differences from the owner flow: drafts consumed are this share's only; no merge-hold option exists; the owner's pending review request and <code>OwnerDocState</code> are untouched; a reviewer review never sets <code>review_dismissed_at</code>. One unsent submission at a time per share (a second while one is <code>queued</code> or <code>submitting</code> is 409).</p>
 <h4>G3. Wake</h4>
 <p>Sent to <code>review_wake_recipient</code> in the same transaction that marks the row posted, exactly once:</p>
 <pre><code>[sm review] &lt;Name&gt; (shared reviewer, not &lt;Owner&gt;) reviewed "&lt;title&gt;" (PR #&lt;n&gt; @ &lt;sha7&gt;): &lt;review url&gt;
@@ -523,8 +530,8 @@ and publish it as usual. Your replies reach &lt;Owner&gt;, never &lt;Name&gt;. D
 <thead><tr><th style="width:5%">#</th><th style="width:30%">Files</th><th>Tests (behaviour that must be pinned)</th></tr></thead>
 <tbody>
 <tr><td>1</td><td><code>owner_docs.rs</code> (tables, store methods), new <code>doc_shares.rs</code> (Cloudflare sync, reconciler), <code>config.rs</code>, <code>cloudflare_access.rs</code>, <code>http/docs.rs</code> (D routes)</td><td>Store: upsert, expiry, revoke-then-new-row, active filter, owner queries ignore <code>share_id</code> rows. Sync against a fake Cloudflare (pattern of <code>mobile_devices.rs</code> tests): create fails closed, revoke commits first, reconciler converges, owner email always present, non-email include is an error. HTTP (<code>tests/owner_doc_share_http.rs</code>): owner origin required; loopback, agent and <code>smdt_</code> refused; D2 validation and all-or-nothing.</td></tr>
-<tr><td>2</td><td><code>http.rs</code> (host classification), new <code>http/docs/share_host.rs</code>, <code>doc_client.js</code> reviewer mode, reviewer page template, <code>~share-assets</code></td><td>Every non-allowlisted path on the share host 404s (table-driven, including <code>/</code>, <code>/docs</code>, <code>/client/…</code>, <code>/read/…</code>, <code>/health</code>); share assertion refused on browser and app hosts; E2 matrix (wrong email, revoked, expired, retracted, unknown id → identical 403); pinned revision ignores <code>?version=</code>; files limited to anchors; owner preview read-only; no <code>smdt_</code> in page. Web test <code>tests/web/doc-share-reviewer.test.mjs</code>: comment, draft persistence, verdict gating.</td></tr>
-<tr><td>3</td><td><code>http/docs/review.rs</code>, <code>review_replies.rs</code>, <code>owner_docs.rs</code> (review rows)</td><td>GitHub body exact text (G1) with no email; wake exact text (G3) and once-only; owner state and merge hold untouched; FYI on posted and on failed; reply forwarding title; 409 on concurrent submission; drafts consumed are the share's only.</td></tr>
+<tr><td>2</td><td><code>http.rs</code> (host classification), new <code>http/docs/share_host.rs</code>, <code>doc_client.js</code> reviewer mode, reviewer page template, <code>~share-assets</code></td><td>Every non-allowlisted path on the share host 404s (table-driven, including <code>/</code>, <code>/docs</code>, <code>/client/…</code>, <code>/read/…</code>, <code>/health</code>); share assertion refused on browser and app hosts; E2 matrix (wrong email, revoked, expired, retracted, unknown id → identical 403); pinned revision ignores <code>?version=</code>; files limited to the dependency list (a sibling memo and a sibling CSV in the same folder are 404, a linked image and an explicitly linked file outside the folder are served); owner preview read-only; no <code>smdt_</code> in page. Web test <code>tests/web/doc-share-reviewer.test.mjs</code>: comment, draft persistence, verdict gating.</td></tr>
+<tr><td>3</td><td><code>http/docs/review.rs</code>, <code>review_replies.rs</code>, <code>owner_docs.rs</code> (review rows)</td><td>GitHub body exact text (G1) with no email; wake exact text (G3) and once-only; owner state and merge hold untouched; FYI on posted and on failed; reply forwarding title; 409 on concurrent submission; drafts consumed are the share's only; <code>sha</code> outside the share's rounds is 422; a stale <code>sha</code> after a re-share posts at that revision with only that revision's drafts.</td></tr>
 <tr><td>4</td><td>Web Document page JS/CSS, <code>android-app/…/ui/watch/</code> doc page</td><td>Web test <code>tests/web/doc-share-panel.test.mjs</code>: add, re-share preselects stale reviewers, revoke confirm, mailto body; Android unit test for the panel's API calls and mailto intent.</td></tr>
 </tbody>
 </table>
