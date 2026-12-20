@@ -3,6 +3,11 @@ use crate::opencode::tests::{free_port_run, ScratchDir, Stub};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 type Hook = Box<dyn FnOnce(&SessionRecord) + Send>;
+/// How long a test waits for a worker thread to reach a held hook. Only a hang
+/// should exhaust it: under a full parallel run with concurrent builds, a
+/// debug-build delivery has taken longer than 2 s to reach its first request.
+/// Windows that assert a worker is still blocked stay short.
+const HOOK_REACHED: Duration = Duration::from_secs(30);
 #[path = "clear_tests.rs"]
 mod clear_tests;
 #[path = "handoff_tests.rs"]
@@ -929,7 +934,7 @@ fn opencode_retirement_waits_for_in_flight_brief_without_holding_registry_lock()
             &runtime,
         )
     });
-    pause.recv_timeout(Duration::from_secs(5)).unwrap();
+    pause.recv_timeout(HOOK_REACHED).unwrap();
     let store = f.store.clone();
     let (entered, entry) = std::sync::mpsc::channel();
     let (done, completion) = std::sync::mpsc::channel();
@@ -938,7 +943,7 @@ fn opencode_retirement_waits_for_in_flight_brief_without_holding_registry_lock()
         let result = store.retire_core_session("local1", None);
         done.send(result).unwrap();
     });
-    entry.recv_timeout(Duration::from_secs(5)).unwrap();
+    entry.recv_timeout(HOOK_REACHED).unwrap();
     let prematurely_finished = completion.recv_timeout(Duration::from_millis(200)).is_ok();
     // This takes the registry lock while retirement is waiting on submission.
     f.change(
@@ -1005,7 +1010,7 @@ fn opencode_provisional_seat_blocks_concurrent_create_and_recovery_waits_for_cre
             &runtime,
         )
     });
-    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    waiting.recv_timeout(HOOK_REACHED).unwrap();
     assert!(f
         .create("local2", None)
         .unwrap_err()

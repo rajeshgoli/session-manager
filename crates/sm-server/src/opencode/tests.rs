@@ -171,10 +171,23 @@ impl Stub {
 
 impl Drop for Stub {
     fn drop(&mut self) {
+        // A failing test can poison the stub state, e.g. a hook that panics
+        // while handle() holds it. Panicking again here would abort the whole
+        // test binary and hide every other result, so stay best-effort then.
+        let failing = thread::panicking();
         self.stopped.store(true, Ordering::Release);
-        let wake = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        wake.shutdown(std::net::Shutdown::Write).unwrap();
-        self.worker.take().unwrap().join().unwrap();
+        let woken = TcpStream::connect(("127.0.0.1", self.port))
+            .and_then(|wake| wake.shutdown(std::net::Shutdown::Write));
+        let joined = match (&woken, self.worker.take()) {
+            (Ok(()), Some(worker)) => worker.join().map_err(|_| "stub worker panicked"),
+            (Ok(()), None) => Ok(()),
+            (Err(_), _) => Err("could not wake stub worker"),
+        };
+        if failing {
+            return;
+        }
+        woken.unwrap();
+        joined.unwrap();
         if self.fixed_port {
             #[cfg(target_os = "macos")]
             wait_until_port_free(self.port);
@@ -316,6 +329,18 @@ fn handle(mut stream: TcpStream, state: &Mutex<StubState>) {
 
 #[test]
 fn stub_leaves_connection_close_to_client_and_port_is_rebindable() {
+    // The OS can hand an assigned port to another test's outgoing connection,
+    // which then blocks the rebind below. Use a locked fixture port below the
+    // ephemeral range, and keep Drop's immediate release so the rebind still
+    // proves the stub left the close to the client.
+    #[cfg(target_os = "macos")]
+    let (_lease, stub) = {
+        let lease = free_port_run(1);
+        let mut stub = Stub::new_on_port(lease.first);
+        stub.fixed_port = false;
+        (lease, stub)
+    };
+    #[cfg(not(target_os = "macos"))]
     let stub = Stub::new();
     let port = stub.port;
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -350,6 +375,20 @@ fn stub_leaves_connection_close_to_client_and_port_is_rebindable() {
     drop(stream);
     drop(stub);
     let _rebound = TcpListener::bind(("127.0.0.1", port)).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "test failed while its stub was poisoned")]
+fn failing_test_with_poisoned_stub_fails_without_aborting_the_binary() {
+    let stub = Stub::new();
+    stub.before_lookup(Box::new(|| panic!("hook failed while holding stub state")));
+    let binding = MessageBinding::new("ses_test").unwrap();
+    assert!(stub
+        .client()
+        .attempt_delivery(&binding, "poison", Duration::from_secs(1))
+        .is_err());
+    // Before Drop stayed best-effort, this second panic aborted the process.
+    panic!("test failed while its stub was poisoned");
 }
 
 #[test]

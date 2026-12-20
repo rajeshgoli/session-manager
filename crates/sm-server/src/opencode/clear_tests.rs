@@ -428,7 +428,7 @@ fn opencode_clear_serializes_retirement_without_blocking_unrelated_registry_work
             )
             .unwrap()
     });
-    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    started_rx.recv_timeout(HOOK_REACHED).unwrap();
     f.change(
         "local1",
         "current_task",

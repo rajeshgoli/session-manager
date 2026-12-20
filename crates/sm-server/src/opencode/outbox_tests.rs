@@ -450,7 +450,7 @@ fn opencode_outbox_http_wait_does_not_hold_registry_and_handoff_waits_for_submis
             .unwrap()
             .unwrap()
     });
-    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    started_rx.recv_timeout(HOOK_REACHED).unwrap();
     f.change("local1", "current_task", json!("registry remains writable"));
     let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
     let store = f.store.clone();

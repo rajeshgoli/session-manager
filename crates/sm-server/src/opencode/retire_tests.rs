@@ -180,7 +180,7 @@ fn opencode_retire_host_wait_keeps_registry_available_and_publishes_intent_first
             )
             .unwrap()
     });
-    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    started_rx.recv_timeout(HOOK_REACHED).unwrap();
     f.change(
         "local1",
         "current_task",
