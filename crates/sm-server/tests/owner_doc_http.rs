@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use sm_server::{
     config::{AppConfig, PathsConfig, SmSendConfig},
     http::{
-        router, AppState, DocFetchError, DocPullRequest, DocReviewOnGitHub, OwnerDocSource,
-        SubmittedDocReview,
+        router, AppState, DocFetchError, DocPullRequest, DocReviewComment, DocReviewOnGitHub,
+        OwnerDocSource, SubmittedDocReview,
     },
     owner_docs::{
         git_blob_sha, OwnerDocStore, OwnerDocVerdict, PostedOwnerDocReview, ShareRecipient,
@@ -56,6 +56,7 @@ fn temp_dir() -> PathBuf {
 struct Source {
     files: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     fail_submit: Mutex<bool>,
+    comments: Mutex<Vec<DocReviewComment>>,
 }
 
 impl OwnerDocSource for Source {
@@ -126,6 +127,10 @@ impl OwnerDocSource for Source {
         _pr_number: i64,
     ) -> Result<Vec<DocReviewOnGitHub>, String> {
         Ok(Vec::new())
+    }
+
+    fn review_comments(&self, _repo: &str, _pr: i64) -> Result<Vec<DocReviewComment>, String> {
+        Ok(self.comments.lock().unwrap().clone())
     }
 }
 
@@ -1366,4 +1371,90 @@ async fn doc_review_submit_clears_blocked_and_prior_messages() {
     let later = watch_author(f.app.clone()).await;
     assert_eq!(later["facts"]["you"]["kind"], "blocked", "{later}");
     fs::remove_dir_all(f.dir).unwrap();
+}
+
+/// sm#2876: the owner's review history carries a shared reviewer's posted
+/// review with `reviewer_name`; the owner's own entry is unchanged and still
+/// alone feeds `review` and `threads`.
+#[tokio::test]
+async fn review_replies_history_includes_shared_reviews_with_the_reviewer_name() {
+    let f = fixture();
+    let doc = publish(&f, "author01", "a", false, None).await;
+    let id = doc["id"].as_str().unwrap().to_owned();
+    post_review(&f, &id, "owner-review-1", None);
+    let store = OwnerDocStore::new(f.dir.join("message_queue.db"));
+    let share = store
+        .upsert_shares(
+            &id,
+            &"a".repeat(40),
+            None,
+            &[ShareRecipient {
+                name: "Alice Chen".into(),
+                email: "alice@example.com".into(),
+            }],
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap()
+        .remove(0);
+    store
+        .queue_share_review(
+            "share-review-1",
+            &id,
+            &share.id,
+            &"a".repeat(40),
+            OwnerDocVerdict::Comment,
+            Some("Section 3 is unclear."),
+            &[],
+            0,
+        )
+        .unwrap();
+    store
+        .start_review("share-review-1", &git_blob_sha(MEMO), None)
+        .unwrap();
+    store
+        .finish_review(
+            "share-review-1",
+            &PostedOwnerDocReview {
+                github_review_id: Some(8),
+                github_review_url: "https://github.com/acme/widgets/pull/12#pullrequestreview-8"
+                    .into(),
+                posted_at: None,
+                line_comment_count: 0,
+                file_comment_count: 0,
+                draft_ids: Vec::new(),
+                wake: None,
+            },
+        )
+        .unwrap();
+    let comment = |id: i64, review: i64, body: &str| DocReviewComment {
+        id,
+        review_id: Some(review),
+        in_reply_to: None,
+        body: body.into(),
+        url: format!("https://github.com/acme/widgets/pull/12#discussion_r{id}"),
+    };
+    *f.source.comments.lock().unwrap() = vec![
+        comment(401, 7, "Owner note."),
+        comment(402, 8, "Alice's note."),
+    ];
+
+    let (status, body) = request(&f.app, "GET", &format!("/docs/{id}/review-replies"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let history = body["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{body}");
+    // The owner's entry has no reviewer fields, exactly as before.
+    assert_eq!(history[0]["verdict"], "changes_requested");
+    assert_eq!(history[0]["comments"][0]["comment"], "Owner note.");
+    assert!(history[0].get("reviewer_name").is_none(), "{body}");
+    assert!(history[0].get("share_id").is_none(), "{body}");
+    assert_eq!(history[1]["verdict"], "comment");
+    assert_eq!(history[1]["body"], "Section 3 is unclear.");
+    assert_eq!(history[1]["reviewer_name"], "Alice Chen");
+    assert_eq!(history[1]["share_id"], share.id.as_str());
+    assert_eq!(history[1]["comments"][0]["comment"], "Alice's note.");
+    // `review` still names the owner's review, not the later shared one.
+    assert_eq!(
+        body["review"]["url"],
+        "https://github.com/acme/widgets/pull/12#pullrequestreview-7"
+    );
 }
