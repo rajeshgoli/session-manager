@@ -2105,6 +2105,7 @@ dependencies = [
  "globset",
  "hmac",
  "htmd",
+ "html5ever",
  "http-body-util",
  "hyper",
  "hyper-util",

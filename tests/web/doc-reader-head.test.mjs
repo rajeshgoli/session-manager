@@ -11,6 +11,7 @@ test('doc reader marks each head check as background without marking other reque
   const context = {
     CONFIG: {docId: '0123abcd', sha: 'abc123'},
     MSG: false,
+    SHARE: false,
     document: {visibilityState: 'visible'},
     S: {},
     agentPanel: {hidden: true},

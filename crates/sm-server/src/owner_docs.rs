@@ -18,6 +18,7 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+mod share_drafts;
 mod shares;
 pub use shares::*;
 

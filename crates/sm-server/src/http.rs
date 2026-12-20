@@ -2706,19 +2706,11 @@ async fn require_access_assertion(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
-    // The share host answers nothing until its reviewer routes ship (sm#2868):
-    // no request on it reaches any handler.
-    if request_hostname(request.headers()).is_some_and(|host| {
-        state
-            .config
-            .cloudflare_access
-            .share
-            .hostname
-            .as_deref()
-            .map(|configured| configured.trim().to_ascii_lowercase())
-            .is_some_and(|configured| !configured.is_empty() && configured == host)
-    }) {
-        return StatusCode::NOT_FOUND.into_response();
+    // The share host serves outside reviewers their few routes and nothing
+    // else (sm#2865 E1): no other handler ever sees its requests, and its
+    // own check runs before any local bypass.
+    if docs::is_share_host(&state.config, request.headers()) {
+        return docs::serve_share_host(state, request).await;
     }
     let path = request.uri().path();
     // Android verifies App Links without signing in (#2594); the email worker

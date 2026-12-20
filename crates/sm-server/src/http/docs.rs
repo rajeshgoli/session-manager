@@ -102,6 +102,7 @@ pub(super) async fn get_handoff_doc(
 mod reopen;
 mod review;
 mod review_replies;
+mod share_host;
 mod shares;
 pub(super) use review::review_wake_recipient;
 #[cfg(test)]
@@ -109,6 +110,7 @@ pub(super) use review::review_wake_target;
 pub(super) use review::spawn_owner_doc_review_worker;
 pub use review::ReviewRetryPolicy;
 pub(super) use review_replies::forward_review_replies;
+pub(super) use share_host::{is_share_host, serve_share_host};
 pub(super) use shares::spawn_doc_share_sync;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1768,6 +1770,12 @@ async fn doc_file_response(
         return Ok(None);
     };
     let bytes = load_repo_file_async(state, &repo, path, &commit_sha).await?;
+    Ok(Some(file_bytes_response(headers, content_type, bytes)))
+}
+
+/// A doc's file, revalidated by its blob SHA: `private, no-cache`, an
+/// ETag, and `nosniff`. A matching `If-None-Match` answers 304.
+fn file_bytes_response(headers: &HeaderMap, content_type: &str, bytes: Vec<u8>) -> Response {
     let etag = format!("\"{}\"", git_blob_sha(&bytes));
     let fresh = header_text(headers, "if-none-match").is_some_and(|tags| {
         tags.split(',')
@@ -1783,19 +1791,17 @@ async fn doc_file_response(
     } else {
         Body::from(bytes)
     };
-    Ok(Some(
-        (
-            status,
-            [
-                (CONTENT_TYPE, content_type.to_owned()),
-                (CACHE_CONTROL, "private, no-cache".to_owned()),
-                (ETAG, etag),
-                (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
-            ],
-            body,
-        )
-            .into_response(),
-    ))
+    (
+        status,
+        [
+            (CONTENT_TYPE, content_type.to_owned()),
+            (CACHE_CONTROL, "private, no-cache".to_owned()),
+            (ETAG, etag),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// The reader page a request came from, as `(doc path, ?version=)`, when the

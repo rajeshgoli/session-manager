@@ -1,0 +1,2 @@
+/* The reviewer page (sm#2865): the page's own parts stay out of print but the header. */
+@media print{sm-doc-bubble[data-kind=share-sent]{display:none!important}}

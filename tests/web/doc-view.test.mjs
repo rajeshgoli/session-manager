@@ -174,7 +174,7 @@ test('inside the app the review client draws no toolbar or pill and hands its st
   const layout = slice(source, '  function layout() {', '  // Fixed elements are placed');
   const run = framed => {
     const classes = new Set(['sm-doc-bar-open']);
-    const context = {framed, collapsed: true, bar: {hidden: false, offsetHeight: 40}, pill: {hidden: false}, banner: {style: {}},
+    const context = {framed, SHARE: false, collapsed: true, bar: {hidden: false, offsetHeight: 40}, pill: {hidden: false}, banner: {style: {}},
       document: {documentElement: {style: {setProperty() {}}, classList: {remove: c => classes.delete(c), toggle: (c, on) => on ? classes.add(c) : classes.delete(c)}}}};
     vm.runInNewContext(`${layout}\nlayout();`, context);
     return {bar: context.bar.hidden, pill: context.pill.hidden, open: classes.has('sm-doc-bar-open')};
@@ -187,7 +187,7 @@ test('inside the app the review client draws no toolbar or pill and hands its st
   const posting = source.match(/  function posting\(sub\) \{[^\n]*\n/)[0];
   const posts = [];
   const make = S => {
-    const context = {S, MSG: false, CONFIG: {prNumber: 7, prUrl: 'https://github.com/o/r/pull/7', revisions: [{sha: 'b'}, {sha: 'a'}]},
+    const context = {S, MSG: false, SHARE: false, CONFIG: {prNumber: 7, prUrl: 'https://github.com/o/r/pull/7', revisions: [{sha: 'b'}, {sha: 'a'}]},
       currentDrafts: () => [{}, {}], historyCount: () => 3, location: {origin}, window: {parent: {postMessage: (...args) => posts.push(args)}}, Date};
     vm.runInNewContext(`${posting}${state}\nthis.barState = barState; this.postBar = postBar;`, context);
     return context;
@@ -245,6 +245,7 @@ test('drafts on an older revision move to this one only while their passage is u
   const context = {
     CONFIG: {sha: 'c3', revisions: [{sha: 'c3'}, {sha: 'c2'}, {sha: 'c1'}]},
     MSG: false,
+    SHARE: false,
     S: {drafts: [
       {id: 'kept', commit_sha: 'c1', line: 4, quote: 'Sell the rip.', body: 'x'},
       {id: 'line', commit_sha: 'c2', line: 9, quote: 'Size it at one percent.', body: 'x'},

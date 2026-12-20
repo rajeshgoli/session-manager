@@ -5,10 +5,13 @@
   // are untouched.
   if (window.__smDoc) return;
   // Mode "review" (docs, the default), "reply" (a message with an agent to
-  // answer) or "read" (a message nobody is left to answer) (sm#1580).
+  // answer), "read" (a message nobody is left to answer) (sm#1580), or
+  // "share" (an outside reviewer on the share host, sm#2865: no bar, no
+  // revisions, PR or replies; doc_share_client.js draws that page's parts).
   var MODE = CONFIG.mode || 'review';
   var framed = window.top !== window;
-  var MSG = MODE !== 'review';
+  var MSG = MODE === 'reply' || MODE === 'read';
+  var SHARE = MODE === 'share';
   var S = window.__smDoc = {
     config: CONFIG,
     drafts: (CONFIG.drafts || []).slice(),
@@ -17,6 +20,9 @@
     agent: CONFIG.agent || null,
     mergeHold: CONFIG.mergeHold || null,
     canComment: MSG ? MODE === 'reply' : !!CONFIG.canComment,
+    // Share mode: the reviewer page's own parts (doc_share_client.js).
+    onChange: null,
+    bottomInset: null,
     prState: CONFIG.prState,
     // A reloaded page resumes the server's unfinished submission.
     attempt: CONFIG.unfinishedReview || null,
@@ -183,6 +189,11 @@
   ].join('\n') }));
   var ui = el('div', { class: coarse ? 'touch' : '' });
   root.appendChild(ui);
+  // The reviewer page puts its footer here, in the visible area (sm#2865).
+  S.ui = ui;
+  S.api = api;
+  S.newId = newId;
+  S.refresh = function () { markers(); renderBar(); };
   (document.body || document.documentElement).appendChild(host);
 
   var collapsed = store('sm-doc-bar-collapsed') === '1';
@@ -200,8 +211,9 @@
     layout();
   }
   function layout() {
-    // Inside the web app its document bar carries all of this (sm#2568).
-    if (framed) {
+    // Inside the web app its document bar carries all of this (sm#2568);
+    // the reviewer page has its own header and footer.
+    if (framed || SHARE) {
       bar.hidden = pill.hidden = true;
       document.documentElement.classList.remove('sm-doc-bar-open');
       banner.style.top = '0px';
@@ -301,6 +313,7 @@
   function renderBar() {
     clear(bar);
     if (framed) { layout(); postBar(); return; }
+    if (SHARE) { layout(); if (S.onChange) S.onChange(); return; }
     if (MSG) {
       var ms = stateText();
       [el('span', { class: 't', title: CONFIG.title, text: CONFIG.title }),
@@ -497,7 +510,7 @@
         el('button', { class: 'lk', text: 'OK', onclick: function () { S.carried = null; renderBanner(); } })]);
     }
     var other = {};
-    if (!MSG) S.drafts.forEach(function (d) { if (d.commit_sha !== CONFIG.sha) (other[d.commit_sha] = other[d.commit_sha] || []).push(d); });
+    if (!MSG && !SHARE) S.drafts.forEach(function (d) { if (d.commit_sha !== CONFIG.sha) (other[d.commit_sha] = other[d.commit_sha] || []).push(d); });
     Object.keys(other).forEach(function (sha) {
       var list = other[sha];
       var path = pathFor(sha);
@@ -536,7 +549,7 @@
   }
 
   function pollHead() {
-    if (MSG || document.visibilityState === 'hidden') return;
+    if (MSG || SHARE || document.visibilityState === 'hidden') return;
     api('GET', '/head?sha=' + CONFIG.sha, undefined, true).then(function (head) {
       S.head = head;
       if (head.pr_number) {CONFIG.prNumber = head.pr_number; CONFIG.prUrl = head.pr_url;}
@@ -616,11 +629,16 @@
     var r = h.getBoundingClientRect();
     // Page coordinates of the visible area, below the bar.
     var top = (collapsed ? (vv ? vv.offsetTop : 0) : bar.getBoundingClientRect().bottom) + 8;
-    var bottom = (vv ? vv.height + vv.offsetTop : window.innerHeight) - 8;
+    var bottom = (vv ? vv.height + vv.offsetTop : window.innerHeight) - 8 - bottomInset();
     // The buttons are at the bottom: if the bubble is taller than the
     // visible space, keep its bottom in view and let the quote go under the bar.
     if (r.bottom > bottom) window.scrollBy(0, r.bottom - bottom);
     else if (r.top < top) window.scrollBy(0, Math.max(r.top - top, r.bottom - bottom));
+  }
+  // What covers the bottom of the visible area: the reply box, or the
+  // reviewer page's footer.
+  function bottomInset() {
+    return (MSG && replyPanel.isConnected ? replyPanel.offsetHeight : 0) + (S.bottomInset ? S.bottomInset() : 0);
   }
   var composer = null; // {host, draftId, block}
   function keepComposerVisible() { if (composer) ensureVisible(composer.host); }
@@ -745,7 +763,7 @@
     renderBanner();
   }
   function loadThreads() {
-    if (MSG) return;
+    if (MSG || SHARE) return;
     api('GET', '/review-replies').then(function (res) {
       S.threads = (res && res.threads) || [];
       S.threadsReview = (res && res.review) || null;
@@ -768,7 +786,7 @@
   function placeChip() {
     if (!anchor) return;
     var r = anchor.rect();
-    if (coarse) { chip.style.left = '50%'; chip.style.transform = 'translateX(-50%)'; chip.style.top = ''; chip.style.bottom = ((MSG && replyPanel.isConnected ? replyPanel.offsetHeight : 0) + 16) + 'px'; }
+    if (coarse) { chip.style.left = '50%'; chip.style.transform = 'translateX(-50%)'; chip.style.top = ''; chip.style.bottom = (bottomInset() + 16) + 'px'; }
     else {
       // Page coordinates to `ui` coordinates (visible area, unzoomed).
       var scale = vv ? vv.scale || 1 : 1;
@@ -846,7 +864,7 @@
   }
   function saveDraft(a, draft, body) {
     return draft
-      ? api('PATCH', '/drafts/' + draft.id, { body: body }).then(function (d) { S.drafts = S.drafts.map(function (x) { return x.id === d.id ? d : x; }); })
+      ? api(SHARE ? 'PUT' : 'PATCH', '/drafts/' + draft.id, { body: body }).then(function (d) { S.drafts = S.drafts.map(function (x) { return x.id === d.id ? d : x; }); })
       : api('POST', '/drafts', MSG ? { line: a.line, quote: a.quote, body: body } : { sha: CONFIG.sha, line: a.line, quote: a.quote, body: body })
         .then(function (d) { S.drafts.push(d); if (MSG) renderReply(); });
   }
@@ -955,7 +973,7 @@
   function carryDrafts() {
     var here = revisionIndex(CONFIG.sha);
     if (carrying) return carrying;
-    if (MSG || here < 0) return Promise.resolve();
+    if (MSG || SHARE || here < 0) return Promise.resolve();
     var moves = [];
     S.drafts.forEach(function (d) {
       if (carryTried[d.id] || revisionIndex(d.commit_sha) <= here) return;

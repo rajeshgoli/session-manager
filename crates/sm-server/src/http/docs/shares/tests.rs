@@ -521,7 +521,8 @@ async fn share_routes_answer_404_while_sharing_is_off() {
 }
 
 #[tokio::test]
-async fn the_share_host_answers_nothing_yet() {
+/// The share host serves only reviewer routes (sm#2868): never the owner API.
+async fn the_share_host_never_serves_owner_routes() {
     let app = app();
     for path in [
         "/",
