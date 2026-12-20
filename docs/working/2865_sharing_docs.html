@@ -99,7 +99,7 @@
 </style>
 
 <h1>2865 — Sharing docs with outside reviewers</h1>
-<p class="sans"><small>Author: Claude Opus 5.5 <code>fed41ebf</code> · Ticket #2865 · Revision 3, 20 Dec 2026</small></p>
+<p class="sans"><small>Author: Claude Opus 5.5 <code>fed41ebf</code> · Ticket #2865 · Revision 4, 20 Dec 2026</small></p>
 
 <h2>Memo</h2>
 
@@ -245,7 +245,7 @@ and publish it as usual. Your replies reach Rajesh, never Alice Chen. Do not try
 <tr><td>A reviewer's mailbox is compromised</td><td>The attacker can read that one doc revision and send a review in their name until you revoke. The wake already tells the agent a reviewer's review is input, not instruction.</td></tr>
 <tr><td>A reviewer tries other paths on the share host</td><td>sm answers "not found" for everything but share pages, and checks the doc-email pair on each request. Your control plane is not reachable from that address.</td></tr>
 <tr><td>An agent tries to share a doc</td><td>Refused. Shares are made only from your logged-in browser or your enrolled phone, the same rule that guards your phone-device settings; agents have no share command.</td></tr>
-<tr><td>Cloudflare's allowlist update fails</td><td>Sharing fails with a visible error and nothing is shared. A failed removal is retried every 10 minutes, and sm's own check has already locked the person out.</td></tr>
+<tr><td>Cloudflare's allowlist update fails</td><td>Sharing fails with a visible error and nothing is shared. A failed removal is retried with backoff, and sm's own check has already locked the person out.</td></tr>
 </tbody>
 </table>
 
@@ -263,7 +263,7 @@ and publish it as usual. Your replies reach Rajesh, never Alice Chen. Do not try
 <tr><td>6. Do reviewers see each other's comments?</td><td><b>No.</b> Each sees only the doc and their own comments.</td><td>Independent opinions, and your discussion with agents stays private.</td></tr>
 <tr><td>7. What attribution goes on GitHub?</td><td><b>Name only</b> ("Shared reviewer: Alice Chen"), never the email.</td><td>Some doc repos are public; an email on a public PR is a privacy leak.</td></tr>
 <tr><td>8. Who sends the invitation email?</td><td><b>You</b>, from your own mail, via the <i>Email</i> button. sm sends no mail.</td><td>It reads as coming from you, and sm needs no mail service or new password.</td></tr>
-<tr><td>9. How long does a share last?</td><td><b>30 days after the latest share of that doc to that person</b>; <i>Share again</i> renews it; <i>Revoke</i> ends it at once.</td><td>Forgotten shares close themselves; active ones never lapse mid-review.</td></tr>
+<tr><td>9. How long does a share last?</td><td><b>30 days with no activity</b> on that share — no share or re-share from you, and no visit, draft or review from them. <i>Revoke</i> ends it at once; you can re-share after it lapses.</td><td>Forgotten shares close themselves; a reviewer still working never lapses.</td></tr>
 <tr><td>10. Who does the Cloudflare setup?</td><td><b>The implementing agent</b>, through the Cloudflare API, if the stored token allows it; otherwise a 10-minute checklist for you.</td><td>One-time work: an address, a tunnel route, and a login-wall app for it.</td></tr>
 </tbody>
 </table>
@@ -279,12 +279,13 @@ and publish it as usual. Your replies reach Rajesh, never Alice Chen. Do not try
 <tr><td>4</td><td>Your Share panel</td><td>The Share button, panel, Copy/Email, Share again and Revoke, on web and phone.</td></tr>
 </tbody>
 </table>
-<p>One limit to know: Cloudflare's free Zero Trust plan counts each person who logs in through its wall as a seat, up to 50 across your account. A share ends on a date, not on an event in the PR: when you press <i>Revoke</i>, or 30 days after you last shared that doc with that person (the Share panel shows the date), or if the doc is retracted. Merging the PR does not end it, because docs often merge before outside review is done. sm checks every 10 minutes and releases a person's seat once their last share has ended, so the ceiling is 50 people with a live share, which I do not expect you to approach.</p>
+<p>One limit to know: Cloudflare's free Zero Trust plan counts each person who logs in through its wall as a seat, up to 50 across your account. A share ends on a date, not on an event in the PR: when you press <i>Revoke</i>, or after 30 days with no activity on the share (no re-share from you, no visit, draft or review from them; the Share panel shows the date), or if the doc is retracted. Merging the PR does not end it, because docs often merge before outside review is done. sm does not poll for this: it knows each share's end date in advance and acts at that moment, and on <i>Revoke</i> it acts at once, releasing the person's seat when their last share ends. So the ceiling is 50 people with a live share, which I do not expect you to approach.</p>
 
 <h3>How you will test it</h3>
 <p>When the tickets ship, share a doc with a second address you own, open the link in a private browser window, enter the code, leave two comments and <i>Needs changes</i>. You should get the FYI within a minute, the agent should get the wake, and its new revision should appear on your Document page while the private window still shows the old one. Press <i>Share again</i> and reload the private window to see the new one. Then revoke and reload: the page should say the doc is no longer shared.</p>
 
 <h3>FAQ — what changed since the last revision</h3>
+<p><b>Revision 4.</b> A share now lapses after 30 days with no activity (your re-share, or their visit, draft or review), instead of 30 days after you last shared it (decision 9). sm acts at each share's known end date rather than checking every 10 minutes; a once-a-day pass only catches edits made by hand in Cloudflare.</p>
 <p><b>Revision 3.</b> The Cost section now says when a share ends: on <i>Revoke</i>, 30 days after the latest share, or on retraction — never on PR merge. Nothing about the design changed.</p>
 <p><b>Revision 2.</b> A reviewer can open only the files the shared doc itself links to (its images, say). Revision 1 would have let them open any file in the doc's folder, which for <code>docs/working/</code> means other memos and data.</p>
 
@@ -340,7 +341,8 @@ and publish it as usual. Your replies reach Rajesh, never Alice Chen. Do not try
   note          TEXT,                  -- latest note from the owner, &lt;= 2000 chars
   created_at    TEXT NOT NULL,         -- RFC 3339 UTC
   shared_at     TEXT NOT NULL,         -- latest share/re-share
-  expires_at    TEXT NOT NULL,         -- shared_at + 30 days
+  last_activity_at TEXT NOT NULL,      -- latest share/re-share, visit, draft write or review send
+  expires_at    TEXT NOT NULL,         -- last_activity_at + 30 days
   revoked_at    TEXT,
   seat_released_at TEXT                -- set when the Cloudflare seat was released (C4)
 );
@@ -359,7 +361,8 @@ ALTER TABLE owner_doc_drafts  ADD COLUMN share_id TEXT;  -- NULL = the owner's d
 ALTER TABLE owner_doc_reviews ADD COLUMN share_id TEXT;  -- NULL = the owner's review</code></pre>
 <p><b>Active share</b>: <code>revoked_at IS NULL AND expires_at &gt; now</code> and the doc is not retracted. An expired share is not deleted; it is inactive and can be renewed by re-sharing to the same email (which updates the same row: new <code>commit_sha</code>, <code>shared_at</code>, <code>expires_at</code>). A revoked share is never revived; sharing again to that email creates a new row with a new id, so an old link stays dead.</p>
 <p><b>Owner queries are unchanged in behaviour</b>: every existing read or write of drafts and reviews adds <code>share_id IS NULL</code>. A reviewer's draft or review never appears in the owner's draft list, never freezes the owner's drafts, and never changes <code>OwnerDocState</code>.</p>
-<p>Example. You share <i>Board letter</i> at revision <code>a601a5e</code> with Alice on 20 Dec: one share row (<code>expires_at</code> 19 Jan) and one round row. The agent publishes <code>c93d10b</code> on 22 Dec; Alice still sees <code>a601a5e</code>. You press <i>Share again</i> on 23 Dec: the share row moves to <code>c93d10b</code>, <code>expires_at</code> 22 Jan, and a second round row records it.</p>
+<p><b>Activity</b> moves <code>last_activity_at</code> to now and <code>expires_at</code> to now + 30 days. Activity is: the owner's share or re-share (D2); and, from the reviewer, loading the reviewer page, creating, editing or deleting a draft, or sending a review. Reviewer activity writes at most once an hour per share, so a busy reviewer does not write on every request. Owner preview (E5) and failed requests are not activity. Activity never revives a revoked or already-expired share; only a re-share renews an expired one.</p>
+<p>Example. You share <i>Board letter</i> at revision <code>a601a5e</code> with Alice on 20 Dec: one share row (<code>expires_at</code> 19 Jan) and one round row. The agent publishes <code>c93d10b</code> on 22 Dec; Alice still sees <code>a601a5e</code>; they open it on 24 Dec, so <code>expires_at</code> moves to 23 Jan. You press <i>Share again</i> on 26 Dec: the share row moves to <code>c93d10b</code>, <code>expires_at</code> 25 Jan, and a second round row records it. If neither of you touches it again, it lapses on 25 Jan.</p>
 
 <h3 id="c">C. Cloudflare setup and allowlist sync</h3>
 <h4>C1. One-time setup</h4>
@@ -387,13 +390,14 @@ Add <code>Share</code> to <code>CloudflareAccessApplication</code> (<code>crates
 <tbody>
 <tr><td>Create or renew a share (new email enters the set)</td><td>Write Cloudflare policy with the new desired set first, then commit the share row.</td><td>Fail closed: return 502 with "Cloudflare did not accept the new reviewer; nothing was shared". No row.</td></tr>
 <tr><td>Re-share to an email already in the set</td><td>Commit only; no Cloudflare call.</td><td>—</td></tr>
-<tr><td>Revoke</td><td>Commit <code>revoked_at</code> first (origin denies at once), then write Cloudflare.</td><td>Return success with a <code>cloudflare_pending: true</code> flag; the reconciler retries.</td></tr>
-<tr><td>Reconciler, every 10 minutes and at server start</td><td>Read the policy; if its email set differs from desired, write desired. Then release seats (C4).</td><td>Log and retry next tick.</td></tr>
+<tr><td>Revoke</td><td>Commit <code>revoked_at</code> first (origin denies at once), then write Cloudflare.</td><td>Return success with a <code>cloudflare_pending: true</code> flag; retry with backoff (1, 5, 15, 60 minutes, then hourly) until it succeeds.</td></tr>
+<tr><td>Expiry, at the soonest <code>expires_at</code> of any active share</td><td>sm keeps one timer armed for the earliest end date, re-armed whenever a share is created, renewed, revoked or its activity moves the date, and at server start (a date already passed fires at once). When it fires: write desired, release seats (C4), re-arm.</td><td>Retry with the same backoff.</td></tr>
+<tr><td>Drift check, once a day and at server start</td><td>Read the policy; if its email set differs from desired (for example after a hand edit in the Cloudflare dashboard), write desired, then release seats (C4).</td><td>Retry with the same backoff.</td></tr>
 </tbody>
 </table>
 <p>Writes replace the whole include list with the desired set, using GET-modify-PUT like <code>mutate_policy_common_name_allowlist</code> and <code>policy_update_payload</code> in <code>mobile_devices.rs</code>; non-email include entries are an error (the policy is sm-owned). A per-process mutex serializes policy writes.</p>
 <h4>C4. Seats</h4>
-<p>For each share whose email has left the desired set and whose <code>seat_released_at</code> is null, the reconciler finds the Access user with that email and removes their seat (Cloudflare Access users/seats API), then sets <code>seat_released_at</code>. If the API refuses because the token lacks the scope, log once per day and leave it; the share is still dead at the origin. The implementing agent verifies the exact endpoint against Cloudflare's current API docs and records it in a code comment.</p>
+<p>For each share whose email has left the desired set and whose <code>seat_released_at</code> is null, sm (at revoke, expiry or drift check) finds the Access user with that email and removes their seat (Cloudflare Access users/seats API), then sets <code>seat_released_at</code>. If the API refuses because the token lacks the scope, log once per day and leave it; the share is still dead at the origin. The implementing agent verifies the exact endpoint against Cloudflare's current API docs and records it in a code comment.</p>
 
 <h3 id="d">D. Owner API</h3>
 <p>All routes require <b>owner origin</b>: a verified Cloudflare browser assertion whose email is on the owner allowlist, or the owner's enrolled phone with its device bearer token — the same requirement the phone-device settings routes enforce (covered by <code>settings_browser_controls_require_owner_origin_and_keep_phone_guard</code>). Loopback requests, agent sessions, and doc page tokens (<code>smdt_</code>) are refused with 403. All require <code>share.enabled</code> and core writes enabled.</p>
@@ -530,7 +534,7 @@ and publish it as usual. Your replies reach &lt;Owner&gt;, never &lt;Name&gt;. D
 <table>
 <thead><tr><th style="width:5%">#</th><th style="width:30%">Files</th><th>Tests (behaviour that must be pinned)</th></tr></thead>
 <tbody>
-<tr><td>1</td><td><code>owner_docs.rs</code> (tables, store methods), new <code>doc_shares.rs</code> (Cloudflare sync, reconciler), <code>config.rs</code>, <code>cloudflare_access.rs</code>, <code>http/docs.rs</code> (D routes)</td><td>Store: upsert, expiry, revoke-then-new-row, active filter, owner queries ignore <code>share_id</code> rows. Sync against a fake Cloudflare (pattern of <code>mobile_devices.rs</code> tests): create fails closed, revoke commits first, reconciler converges, owner email always present, non-email include is an error. HTTP (<code>tests/owner_doc_share_http.rs</code>): owner origin required; loopback, agent and <code>smdt_</code> refused; D2 validation and all-or-nothing.</td></tr>
+<tr><td>1</td><td><code>owner_docs.rs</code> (tables, store methods), new <code>doc_shares.rs</code> (Cloudflare sync, expiry timer, retries, drift check), <code>config.rs</code>, <code>cloudflare_access.rs</code>, <code>http/docs.rs</code> (D routes)</td><td>Store: upsert, activity moves expiry (throttled hourly; preview and failed requests do not count; never revives revoked or expired), revoke-then-new-row, active filter, owner queries ignore <code>share_id</code> rows. Sync against a fake Cloudflare (pattern of <code>mobile_devices.rs</code> tests): create fails closed, revoke commits first, expiry timer fires at the earliest end date and re-arms on every change and at start, retries back off, drift check restores a hand-edited policy, owner email always present, non-email include is an error. HTTP (<code>tests/owner_doc_share_http.rs</code>): owner origin required; loopback, agent and <code>smdt_</code> refused; D2 validation and all-or-nothing.</td></tr>
 <tr><td>2</td><td><code>http.rs</code> (host classification), new <code>http/docs/share_host.rs</code>, <code>doc_client.js</code> reviewer mode, reviewer page template, <code>~share-assets</code></td><td>Every non-allowlisted path on the share host 404s (table-driven, including <code>/</code>, <code>/docs</code>, <code>/client/…</code>, <code>/read/…</code>, <code>/health</code>); share assertion refused on browser and app hosts; E2 matrix (wrong email, revoked, expired, retracted, unknown id → identical 403); pinned revision ignores <code>?version=</code>; files limited to the dependency list (a sibling memo and a sibling CSV in the same folder are 404, a linked image and an explicitly linked file outside the folder are served); owner preview read-only; no <code>smdt_</code> in page. Web test <code>tests/web/doc-share-reviewer.test.mjs</code>: comment, draft persistence, verdict gating.</td></tr>
 <tr><td>3</td><td><code>http/docs/review.rs</code>, <code>review_replies.rs</code>, <code>owner_docs.rs</code> (review rows)</td><td>GitHub body exact text (G1) with no email; wake exact text (G3) and once-only; owner state and merge hold untouched; FYI on posted and on failed; reply forwarding title; 409 on concurrent submission; drafts consumed are the share's only; <code>sha</code> outside the share's rounds is 422; a stale <code>sha</code> after a re-share posts at that revision with only that revision's drafts.</td></tr>
 <tr><td>4</td><td>Web Document page JS/CSS, <code>android-app/…/ui/watch/</code> doc page</td><td>Web test <code>tests/web/doc-share-panel.test.mjs</code>: add, re-share preselects stale reviewers, revoke confirm, mailto body; Android unit test for the panel's API calls and mailto intent.</td></tr>
