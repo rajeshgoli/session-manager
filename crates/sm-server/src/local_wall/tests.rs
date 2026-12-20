@@ -30,9 +30,44 @@ impl Drop for Fixture {
     }
 }
 
+/// Agent control ports for the fixture, in a band no production allocator
+/// uses: live OpenCode agents bind 18500-18599 while tests run, and gateway
+/// and egress own 18600-18799. Each port stays held by a listener until the
+/// registration that binds it is built. The caller holds `service_ports`, so
+/// concurrent runs in other worktrees cannot race for the same band.
+struct ControlPorts {
+    first: u16,
+    held: Vec<Option<TcpListener>>,
+}
+impl ControlPorts {
+    const COUNT: u16 = 7;
+    fn reserve() -> Self {
+        for first in (18800..=18999 - (Self::COUNT - 1)).step_by(Self::COUNT.into()) {
+            let held: Option<Vec<_>> = (first..first + Self::COUNT)
+                .map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+                .collect();
+            if let Some(held) = held {
+                return Self {
+                    first,
+                    held: held.into_iter().map(Some).collect(),
+                };
+            }
+        }
+        panic!("no free block of agent control ports in 18800-18999");
+    }
+    fn range(&self) -> std::ops::RangeInclusive<u16> {
+        self.first..=self.first + Self::COUNT - 1
+    }
+    fn release(&mut self, index: u16) -> u16 {
+        self.held[usize::from(index)].take();
+        self.first + index
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
     let _ports = crate::local_egress::tests::service_ports().await;
+    let mut control_ports = ControlPorts::reserve();
     let root = PathBuf::from(format!(
         "/private/tmp/wh-{}-{}",
         std::process::id(),
@@ -145,7 +180,7 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
             python,
             read_only_roots: vec![rust_root.clone(), PathBuf::from("/opt/homebrew")],
             executable_roots: vec![rust_root, PathBuf::from("/opt/homebrew")],
-            control_ports: 18500..=18599,
+            control_ports: control_ports.range(),
             model_port,
             sm_upstream: upstream_address,
         },
@@ -185,7 +220,7 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
             }],
         }
     };
-    let mut a_request = registration("wall-a", 18500);
+    let mut a_request = registration("wall-a", control_ports.release(0));
     a_request.tools.extend(validation_tools);
     a_request.tools.push(StageTool {
         name: "validation-shell".into(),
@@ -195,7 +230,7 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
         name: "wall-withdrawn".into(),
         source: tool_source.clone(),
     });
-    let b_request = registration("wall-b", 18501);
+    let b_request = registration("wall-b", control_ports.release(1));
     let a = host.prepare(&a_request).unwrap();
     let b = host.prepare(&b_request).unwrap();
     // Newly signed tool copies can need macOS first-launch loader work. Warm
@@ -267,7 +302,7 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
             assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), expected);
         }
     }
-    let aliased = registration("wall-git-alias", 18506);
+    let aliased = registration("wall-git-alias", control_ports.release(6));
     let alias_target = root.join("host-git-config");
     fs::write(&alias_target, b"[user]\nname = host\n").unwrap();
     fs::remove_file(aliased.checkout.join(".git/config")).unwrap();
@@ -433,7 +468,7 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
     // but source regeneration is still checked through a restored launch.
     assert!(!old_adapter.is_empty());
     run(&restored, &b_registration);
-    let mut invalid = registration("wall-invalid", 18502);
+    let mut invalid = registration("wall-invalid", control_ports.release(2));
     invalid.tools[0].source = home.join("missing-tool");
     assert!(host.prepare(&invalid).is_err());
     assert!(!egress.registration("wall-invalid").unwrap().unwrap().active);
@@ -451,8 +486,8 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
     drop(restored);
     drop(b);
     let queue_state = root.join("queue-service");
-    let mut c_registration = registration("wall-c", 18502);
-    let d_registration = registration("wall-d", 18503);
+    let mut c_registration = registration("wall-c", control_ports.release(2));
+    let d_registration = registration("wall-d", control_ports.release(3));
     let c = host
         .prepare_for_queue(&c_registration, &queue_state)
         .unwrap();
@@ -460,7 +495,7 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
         .prepare_for_queue(&d_registration, &queue_state)
         .unwrap();
     // Refuse manifest publication after authority has persisted, then retry.
-    let publication = registration("wall-publication", 18505);
+    let publication = registration("wall-publication", control_ports.release(5));
     let registry = queue_state.join("local-walls");
     fs::set_permissions(&registry, fs::Permissions::from_mode(0o500)).unwrap();
     let interrupted = host.prepare_for_queue(&publication, &queue_state);
@@ -732,7 +767,8 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
     drop(unrelated);
     // A host tmux launcher outlives two sm generations, retaining the actual
     // provider root, control listener, test lease and immutable queue manifest.
-    let mut durable = registration("wall-durable", 18504);
+    let mut durable = registration("wall-durable", control_ports.release(4));
+    let durable_port = durable.control_port;
     durable.tools.push(StageTool {
         name: "python3".into(),
         source: a_request
@@ -838,7 +874,10 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
         crate::local_sockets::identity::ProcessIdentity::capture(fields[2].parse().unwrap())
             .unwrap();
     let verify_provider = || {
-        for (port, expected) in [(18504, &b"provider"[..]), (test_port, &b"socket"[..])] {
+        for (port, expected) in [
+            (durable_port, &b"provider"[..]),
+            (test_port, &b"socket"[..]),
+        ] {
             let mut stream = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1018,7 +1057,7 @@ async fn host_preparation_two_agents_restore_and_failed_launch_are_confined() {
     )
     .unwrap();
     assert!(uncertain_host
-        .prepare(&registration("wall-uncertain", 18504))
+        .prepare(&registration("wall-uncertain", control_ports.release(4),))
         .is_err());
     daemon.join().unwrap();
     assert_eq!(fs::read_to_string(record_path).unwrap(), "false");
