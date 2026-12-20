@@ -6,6 +6,7 @@ import { markBadgeSeen, readingReview } from './waiting.js';
 import { openRemoteControl, remoteControlInfo, SECTION_TONE } from './agents.js';
 import { BugButton } from './bug.js';
 import { followReaderTheme } from './reader-theme.js';
+import { ShareButton } from './doc-share.js';
 
 /**
  * The reader path a `/read/…` address shows: the address minus `/read`, its query
@@ -211,6 +212,7 @@ export function Reader({ id, watch, moon = null }) {
       ${review?.reviewRequested ? html`<button type="button" class="btn sm" onClick=${() => client('dismissReview')}>No review needed</button>` : null}
       ${review?.comments ? html`<button type="button" class="btn sm" title="Your posted comments and the agent's replies"
           onClick=${() => client('showHistory')}>${commentsLabel(review.comments)}</button>` : null}
+      ${doc?.docId ? html`<${ShareButton} docId=${doc.docId} title=${doc.title} sha=${info?.sha} revisions=${info?.revisions} />` : null}
       ${canReview ? html`<button type="button" class="btn pri" onClick=${() => client('openReview')}>${reviewLabel(review?.drafts)}</button>` : null}
     </header>
     ${error ? html`<p role="alert">${error}</p>` : null}

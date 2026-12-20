@@ -76,6 +76,8 @@ const ASSETS: &[Asset] = &[
     asset!("reviews.js", JS),
     asset!("inbox.js", JS),
     asset!("reader.js", JS),
+    asset!("doc-share.js", JS),
+    asset!("doc-share-model.js", JS),
     asset!("reader-theme.js", JS),
     asset!("history.js", JS),
     asset!("guestbook.js", JS),

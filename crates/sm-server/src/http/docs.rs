@@ -2647,6 +2647,7 @@ pub(super) fn obligation_doc_entry(summary: &OwnerDocSummary, browser_base: Opti
         "name": doc_name(&summary.doc.repo, &summary.doc.path),
         "reader_path": doc_reader_path(summary),
         "review_undelivered": summary.review_undelivered,
+        "shared_with": summary.shared_with,
     });
     if let Some(base) = browser_base {
         entry["browser_url"] = json!(format!("{base}{}", doc_reader_path(summary)));
