@@ -99,7 +99,7 @@
 </style>
 
 <h1>2865 — Sharing docs with outside reviewers</h1>
-<p class="sans"><small>Author: Claude Opus 5.5 <code>fed41ebf</code> · Ticket #2865 · Revision 2, 20 Dec 2026</small></p>
+<p class="sans"><small>Author: Claude Opus 5.5 <code>fed41ebf</code> · Ticket #2865 · Revision 3, 20 Dec 2026</small></p>
 
 <h2>Memo</h2>
 
@@ -279,12 +279,13 @@ and publish it as usual. Your replies reach Rajesh, never Alice Chen. Do not try
 <tr><td>4</td><td>Your Share panel</td><td>The Share button, panel, Copy/Email, Share again and Revoke, on web and phone.</td></tr>
 </tbody>
 </table>
-<p>One limit to know: Cloudflare's free Zero Trust plan counts each person who logs in through its wall as a seat, up to 50 across your account. sm releases a reviewer's seat when their last share ends, so the ceiling is 50 <i>active</i> reviewers, which I do not expect you to approach.</p>
+<p>One limit to know: Cloudflare's free Zero Trust plan counts each person who logs in through its wall as a seat, up to 50 across your account. A share ends on a date, not on an event in the PR: when you press <i>Revoke</i>, or 30 days after you last shared that doc with that person (the Share panel shows the date), or if the doc is retracted. Merging the PR does not end it, because docs often merge before outside review is done. sm checks every 10 minutes and releases a person's seat once their last share has ended, so the ceiling is 50 people with a live share, which I do not expect you to approach.</p>
 
 <h3>How you will test it</h3>
 <p>When the tickets ship, share a doc with a second address you own, open the link in a private browser window, enter the code, leave two comments and <i>Needs changes</i>. You should get the FYI within a minute, the agent should get the wake, and its new revision should appear on your Document page while the private window still shows the old one. Press <i>Share again</i> and reload the private window to see the new one. Then revoke and reload: the page should say the doc is no longer shared.</p>
 
 <h3>FAQ — what changed since the last revision</h3>
+<p><b>Revision 3.</b> The Cost section now says when a share ends: on <i>Revoke</i>, 30 days after the latest share, or on retraction — never on PR merge. Nothing about the design changed.</p>
 <p><b>Revision 2.</b> A reviewer can open only the files the shared doc itself links to (its images, say). Revision 1 would have let them open any file in the doc's folder, which for <code>docs/working/</code> means other memos and data.</p>
 
 <h3>Notes</h3>
