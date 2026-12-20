@@ -1012,6 +1012,15 @@ pub struct CloudflareAccessConfig {
     pub node_fallback: CloudflareAccessApplicationConfig,
     #[serde(default)]
     pub email_worker: CloudflareAccessApplicationConfig,
+    /// The `sm-share` app in front of the share host, e.g. `review.<domain>` (sm#2865): outside
+    /// reviewers sign in with a one-time PIN. `enabled: false` (the default)
+    /// turns doc sharing off: every share route answers 404.
+    #[serde(default)]
+    pub share: CloudflareAccessApplicationConfig,
+    /// The `sm-share reviewers` Allow policy whose email include list sm
+    /// keeps equal to the active shares' emails plus the owner's.
+    #[serde(default)]
+    pub share_policy_id: Option<String>,
     #[serde(default)]
     pub mobile_device_policy_id: Option<String>,
     #[serde(default)]

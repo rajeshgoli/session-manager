@@ -18,6 +18,9 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+mod shares;
+pub use shares::*;
+
 /// Unused cache entries older than this are pruned.
 pub const DOC_CACHE_MAX_IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -96,6 +99,8 @@ pub struct OwnerDocSummary {
     /// The latest posted review reached no session (its author was retired
     /// with no parent to take it) and no revision was published after it.
     pub review_undelivered: bool,
+    /// Active shares with outside reviewers (sm#2865 D4).
+    pub shared_with: usize,
 }
 
 /// What the Inbox needs about a doc beyond its summary.
@@ -442,7 +447,7 @@ pub fn doc_name(repo: &str, path: &str) -> String {
 pub fn doc_readable_path(repo: &str, path: &str, commit_sha: &str) -> String {
     let encoded = std::iter::once(repo_name(repo))
         .chain(path.split('/'))
-        .map(percent_encode_segment)
+        .map(percent_encode_path_segment)
         .collect::<Vec<_>>()
         .join("/");
     let version = &commit_sha[..commit_sha.len().min(DOC_VERSION_LEN)];
@@ -459,17 +464,17 @@ pub fn doc_dir_prefix(path: &str) -> &str {
 /// encoded as `doc_readable_path` encodes it.
 pub fn doc_dir_reader_prefix(repo: &str, path: &str) -> String {
     let dir = doc_dir_prefix(path).trim_end_matches('/');
-    let mut prefix = format!("/docs/{}/", percent_encode_segment(repo_name(repo)));
+    let mut prefix = format!("/docs/{}/", percent_encode_path_segment(repo_name(repo)));
     if !dir.is_empty() {
         for segment in dir.split('/') {
-            prefix.push_str(&percent_encode_segment(segment));
+            prefix.push_str(&percent_encode_path_segment(segment));
             prefix.push('/');
         }
     }
     prefix
 }
 
-fn percent_encode_segment(segment: &str) -> String {
+pub fn percent_encode_path_segment(segment: &str) -> String {
     segment
         .bytes()
         .map(|byte| match byte {
@@ -632,6 +637,9 @@ pub fn init_owner_docs_schema(conn: &Connection) -> Result<()> {
         ),
         ("owner_doc_reviews", "next_attempt_ms", "INTEGER"),
         ("owner_doc_publishes", "pr_number", "INTEGER"),
+        // NULL is the owner's; set rows belong to a reviewer's share (sm#2865).
+        ("owner_doc_drafts", "share_id", "TEXT"),
+        ("owner_doc_reviews", "share_id", "TEXT"),
     ] {
         if !conn
             .prepare(&format!(
@@ -666,6 +674,7 @@ pub fn init_owner_docs_schema(conn: &Connection) -> Result<()> {
              forwarded_at TEXT NOT NULL
          );",
     )?;
+    shares::init_schema(conn)?;
     if let Some(tx) = tx {
         tx.commit()?;
     }
@@ -884,6 +893,7 @@ impl OwnerDocStore {
                    AND NOT EXISTS (
                      SELECT 1 FROM owner_doc_reviews r
                       WHERE r.doc_id = owner_docs.id AND r.status = 'posted'
+                        AND r.share_id IS NULL
                         AND r.submitted_at > p.published_at))",
             params![predecessor_id, successor_id, successor_name],
         )?;
@@ -955,7 +965,7 @@ impl OwnerDocStore {
             return Ok(None);
         };
         Ok(conn.query_row("SELECT r.assigned_session_id FROM owner_doc_reviews r JOIN owner_docs d ON d.id = r.doc_id
-            WHERE r.doc_id = ?1 AND r.assigned_session_id IS NOT NULL AND r.assigned_pr_number IS d.pr_number
+            WHERE r.doc_id = ?1 AND r.share_id IS NULL AND r.assigned_session_id IS NOT NULL AND r.assigned_pr_number IS d.pr_number
             ORDER BY r.submitted_at DESC, r.rowid DESC LIMIT 1", params![doc_id], |r|r.get(0)).optional()?)
     }
 
@@ -1118,7 +1128,8 @@ impl OwnerDocStore {
         };
         let mut statement = conn.prepare(
             "SELECT blob_sha, submitted_at FROM owner_doc_reviews
-             WHERE doc_id = ?1 AND status = 'posted' ORDER BY submitted_at, rowid",
+             WHERE doc_id = ?1 AND status = 'posted' AND share_id IS NULL
+             ORDER BY submitted_at, rowid",
         )?;
         let rows = statement
             .query_map(params![doc_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -1220,6 +1231,9 @@ impl OwnerDocStore {
              WHERE id = ?1",
             params![doc_id, now],
         )?;
+        // A retracted doc's shares end and stay ended if it is republished,
+        // until the owner shares again (sm#2865 appendix I).
+        shares::expire_doc_shares(&conn, doc_id)?;
         get_doc_conn(&conn, doc_id)
     }
 
@@ -1298,7 +1312,7 @@ impl OwnerDocStore {
             let mut statement = conn.prepare(
                 "SELECT doc_id, blob_sha, submitted_at, delivered_to_session_id,
                         COALESCE(posted_at, submitted_at)
-                 FROM owner_doc_reviews WHERE status = 'posted'
+                 FROM owner_doc_reviews WHERE status = 'posted' AND share_id IS NULL
                  ORDER BY submitted_at, rowid",
             )?;
             for row in statement.query_map([], |row| {
@@ -1318,6 +1332,7 @@ impl OwnerDocStore {
                     .push((blob, submitted_at));
             }
         }
+        let shared_with = shares::active_share_counts_for(&conn)?;
         let empty_views = BTreeSet::new();
         let mut summaries = Vec::new();
         for doc in docs {
@@ -1358,6 +1373,7 @@ impl OwnerDocStore {
                 published_at: latest.published_at.clone(),
                 publish_count: doc_publishes.len(),
                 publisher_ids: doc_publishes.iter().map(|p| p.session_id.clone()).collect(),
+                shared_with: shared_with.get(&doc.id).copied().unwrap_or(0),
                 review_undelivered: latest_review.get(&doc.id).is_some_and(
                     |(delivered, posted_at)| {
                         review_awaits_agent(*delivered, posted_at, Some(&latest.published_at))
@@ -1521,7 +1537,7 @@ impl OwnerDocStore {
         let conn = self.open_write()?;
         conn.execute(
             "UPDATE owner_doc_drafts SET body = ?3, updated_at = ?4
-             WHERE doc_id = ?1 AND id = ?2",
+             WHERE doc_id = ?1 AND id = ?2 AND share_id IS NULL",
             params![doc_id, draft_id, body, now_rfc3339()],
         )?;
         get_draft_conn(&conn, doc_id, draft_id)
@@ -1538,7 +1554,7 @@ impl OwnerDocStore {
         let conn = self.open_write()?;
         conn.execute(
             "UPDATE owner_doc_drafts SET commit_sha = ?3, line = ?4, updated_at = ?5
-             WHERE doc_id = ?1 AND id = ?2",
+             WHERE doc_id = ?1 AND id = ?2 AND share_id IS NULL",
             params![doc_id, draft_id, commit_sha, line, now_rfc3339()],
         )?;
         get_draft_conn(&conn, doc_id, draft_id)
@@ -1554,7 +1570,7 @@ impl OwnerDocStore {
     pub fn delete_draft(&self, doc_id: &str, draft_id: &str) -> Result<bool> {
         let conn = self.open_write()?;
         Ok(conn.execute(
-            "DELETE FROM owner_doc_drafts WHERE doc_id = ?1 AND id = ?2",
+            "DELETE FROM owner_doc_drafts WHERE doc_id = ?1 AND id = ?2 AND share_id IS NULL",
             params![doc_id, draft_id],
         )? > 0)
     }
@@ -1583,7 +1599,7 @@ impl OwnerDocStore {
         }
         let mut statement = conn.prepare(
             "SELECT doc_id, verdict, COALESCE(posted_at, submitted_at) FROM owner_doc_reviews
-             WHERE status = 'posted' ORDER BY submitted_at, rowid",
+             WHERE status = 'posted' AND share_id IS NULL ORDER BY submitted_at, rowid",
         )?;
         for row in statement.query_map([], |row| {
             Ok((
@@ -1609,7 +1625,8 @@ impl OwnerDocStore {
         };
         let mut statement = conn.prepare(
             "SELECT delivered_to_session_id, submitted_at, posted_at FROM owner_doc_reviews
-             WHERE status = 'posted' AND delivered_to_session_id IS NOT NULL",
+             WHERE status = 'posted' AND delivered_to_session_id IS NOT NULL
+               AND share_id IS NULL",
         )?;
         let mut latest = BTreeMap::<String, i64>::new();
         for row in statement.query_map([], |row| {
@@ -1652,7 +1669,8 @@ impl OwnerDocStore {
         };
         let mut statement = conn.prepare(&format!(
             "SELECT {REVIEW_COLUMNS} FROM owner_doc_reviews
-             WHERE doc_id IN (SELECT value FROM json_each(?1)) ORDER BY doc_id, submitted_at, rowid"
+             WHERE doc_id IN (SELECT value FROM json_each(?1)) AND share_id IS NULL
+             ORDER BY doc_id, submitted_at, rowid"
         ))?;
         for row in statement.query_map(params![serde_json::to_string(doc_ids)?], review_from_row)? {
             let row = row?;
@@ -1667,6 +1685,7 @@ impl OwnerDocStore {
         };
         let mut statement = conn.prepare(&format!(
             "SELECT {REVIEW_COLUMNS} FROM owner_doc_reviews WHERE doc_id = ?1
+               AND share_id IS NULL
              ORDER BY submitted_at, rowid"
         ))?;
         let rows = statement
@@ -1829,6 +1848,7 @@ impl OwnerDocStore {
                AND NOT EXISTS (
                  SELECT 1 FROM owner_doc_reviews AS newer
                  WHERE newer.doc_id = owner_doc_reviews.doc_id
+                   AND newer.share_id IS owner_doc_reviews.share_id
                    AND newer.commit_sha = owner_doc_reviews.commit_sha
                    AND newer.rowid > owner_doc_reviews.rowid)",
             params![submission_id, now_rfc3339(), now_ms],
@@ -1839,7 +1859,8 @@ impl OwnerDocStore {
     /// Discard on a failed submission: the row goes, its drafts stay.
     pub fn discard_review(&self, doc_id: &str, submission_id: &str) -> Result<bool> {
         Ok(self.open_write()?.execute(
-            "DELETE FROM owner_doc_reviews WHERE id = ?1 AND doc_id = ?2 AND status = 'failed'",
+            "DELETE FROM owner_doc_reviews WHERE id = ?1 AND doc_id = ?2 AND status = 'failed'
+               AND share_id IS NULL",
             params![submission_id, doc_id],
         )? > 0)
     }
@@ -1954,7 +1975,7 @@ impl OwnerDocStore {
             .query_row(
                 &format!(
                     "SELECT {REVIEW_COLUMNS} FROM owner_doc_reviews
-                     WHERE doc_id = ?1 AND commit_sha = ?2
+                     WHERE doc_id = ?1 AND commit_sha = ?2 AND share_id IS NULL
                        AND status IN ('queued', 'submitting')
                      ORDER BY submitted_at DESC, rowid DESC LIMIT 1"
                 ),
@@ -2176,7 +2197,7 @@ fn draft_from_row(row: &Row<'_>) -> rusqlite::Result<OwnerDocDraft> {
 
 fn drafts_conn(conn: &Connection, doc_id: &str) -> Result<Vec<OwnerDocDraft>> {
     let mut statement = conn.prepare(&format!(
-        "SELECT {DRAFT_COLUMNS} FROM owner_doc_drafts WHERE doc_id = ?1
+        "SELECT {DRAFT_COLUMNS} FROM owner_doc_drafts WHERE doc_id = ?1 AND share_id IS NULL
          ORDER BY created_at, rowid"
     ))?;
     let rows = statement
@@ -2192,7 +2213,10 @@ fn get_draft_conn(
 ) -> Result<Option<OwnerDocDraft>> {
     Ok(conn
         .query_row(
-            &format!("SELECT {DRAFT_COLUMNS} FROM owner_doc_drafts WHERE doc_id = ?1 AND id = ?2"),
+            &format!(
+                "SELECT {DRAFT_COLUMNS} FROM owner_doc_drafts
+                 WHERE doc_id = ?1 AND id = ?2 AND share_id IS NULL"
+            ),
             params![doc_id, draft_id],
             draft_from_row,
         )

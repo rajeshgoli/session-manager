@@ -1637,7 +1637,7 @@ fn common_name_from_rule(rule: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-fn policy_update_payload(policy: Value) -> Result<Value> {
+pub(crate) fn policy_update_payload(policy: Value) -> Result<Value> {
     let object = policy
         .as_object()
         .context("Cloudflare Access policy result must be an object")?;

@@ -102,12 +102,14 @@ pub(super) async fn get_handoff_doc(
 mod reopen;
 mod review;
 mod review_replies;
+mod shares;
 pub(super) use review::review_wake_recipient;
 #[cfg(test)]
 pub(super) use review::review_wake_target;
 pub(super) use review::spawn_owner_doc_review_worker;
 pub use review::ReviewRetryPolicy;
 pub(super) use review_replies::forward_review_replies;
+pub(super) use shares::spawn_doc_share_sync;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocFetchError {
@@ -2032,6 +2034,9 @@ pub(super) async fn get_owner_doc_subpath(
     if rest == "ask-target" {
         return super::ask::target(state, first, request).await;
     }
+    if is_owner_doc_id(&first) && rest == "shares" {
+        return shares::list(state, first, request).await;
+    }
     if is_owner_doc_id(&first) && rest == "ask-items" {
         return super::ask::items(state, first, request).await;
     }
@@ -2227,6 +2232,9 @@ pub(super) async fn post_owner_doc_subpath(
     if rest == "ask" {
         return super::ask::send(state, doc_id, peer_addr, headers, body).await;
     }
+    if is_owner_doc_id(&doc_id) && (rest == "shares" || rest.starts_with("shares/")) {
+        return shares::post(state, doc_id, &rest, peer_addr, headers, body).await;
+    }
     if !matches!(
         rest.as_str(),
         "retract"
@@ -2257,6 +2265,8 @@ pub(super) async fn post_owner_doc_subpath(
         find_doc(&state, &doc_id)?;
         let store = owner_doc_store(&state);
         store.retract(&doc_id)?;
+        // Its shares ended: take their emails out of the Cloudflare policy.
+        state.doc_share_sync.run_soon();
         // A retracted doc's review request leaves the board's Needs you.
         super::board::request_recompute(&state);
         let summary = store
