@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
@@ -16,6 +16,15 @@ const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STALE_AFTER_SECONDS: i64 = 600;
 const MIN_PROJECTION_ELAPSED_SECONDS: i64 = 3600;
 const DEFAULT_PREMIUM_CAP_RATIO: f64 = 0.5;
+/// A meter's climb is measured over at least this many minutes.
+pub const CLIMB_SPAN_MINUTES: i64 = 30;
+/// A climb measured over more than this many minutes is too old to use.
+pub const CLIMB_MAX_SPAN_MINUTES: i64 = 180;
+/// Due times this close name the same window when measuring a climb.
+pub const CLIMB_RESET_JITTER_SECONDS: i64 = 5 * 60;
+const DB_TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
+    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+);
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UsageReportOptions {
@@ -90,6 +99,11 @@ pub struct UsageWindowReport {
     pub account_percent: Option<f64>,
     pub last_known_percent: f64,
     pub sample_age_seconds: Option<i64>,
+    /// How fast the meter rose, in points per hour, from the last sample at
+    /// least [`CLIMB_SPAN_MINUTES`] before the newest one (sm#2858). `None`
+    /// for a closed window or without such a sample.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub climb_points_per_hour: Option<f64>,
     pub current: bool,
     pub freshness: &'static str,
     pub stale: bool,
@@ -219,7 +233,7 @@ impl UsageReportStore {
                 });
             let rows = load_window_rows(&connection, &window)?;
             let premium = premium_context(&window, &all_windows, self.premium_cap_ratio);
-            let report = build_window_report(
+            let mut report = build_window_report(
                 &window,
                 &metadata.provider,
                 &rows,
@@ -232,6 +246,9 @@ impl UsageReportStore {
                 now,
                 &mut warnings,
             );
+            if report.current {
+                report.climb_points_per_hour = load_climb(&connection, &window)?;
+            }
             accounts
                 .entry(window.account_key.clone())
                 .or_insert_with(|| UsageAccountReport {
@@ -468,6 +485,62 @@ fn load_latest_windows(connection: &Connection) -> Result<Vec<BurnWindow>> {
         latest.entry(key).or_insert(row);
     }
     Ok(latest.into_values().collect())
+}
+
+/// The meter's climb into `window`'s newest sample, in points per hour,
+/// measured from the newest sample at least [`CLIMB_SPAN_MINUTES`] older and
+/// no more than [`CLIMB_MAX_SPAN_MINUTES`] older, of the same window: a due
+/// time within [`CLIMB_RESET_JITTER_SECONDS`], as Codex jitters it. A fall
+/// (an early reset) reads as no climb.
+fn load_climb(connection: &Connection, window: &BurnWindow) -> Result<Option<f64>> {
+    let Some(newest) = parse_timestamp(&window.observed_at) else {
+        return Ok(None);
+    };
+    let before = newest - time::Duration::minutes(CLIMB_SPAN_MINUTES);
+    let Some(reset) = parse_timestamp(&window.resets_at) else {
+        return Ok(None);
+    };
+    let jitter = time::Duration::seconds(CLIMB_RESET_JITTER_SECONDS);
+    let (Ok(before_text), Ok(reset_low), Ok(reset_high)) = (
+        before.format(DB_TIMESTAMP_FORMAT),
+        (reset - jitter).format(DB_TIMESTAMP_FORMAT),
+        (reset + jitter).format(DB_TIMESTAMP_FORMAT),
+    ) else {
+        return Ok(None);
+    };
+    let earlier = connection
+        .query_row(
+            r#"
+            SELECT percent, observed_at
+            FROM burn_samples
+            WHERE account_key = ?1 AND window_kind = ?2 AND window_scope IS ?3
+              AND resets_at BETWEEN ?4 AND ?5 AND observed_at <= ?6
+            ORDER BY observed_at DESC, id DESC
+            LIMIT 1
+            "#,
+            params![
+                window.account_key,
+                window.window_kind,
+                window.window_scope,
+                reset_low,
+                reset_high,
+                before_text,
+            ],
+            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((percent, observed_at)) = earlier else {
+        return Ok(None);
+    };
+    let Some(observed_at) = parse_timestamp(&observed_at) else {
+        return Ok(None);
+    };
+    let span = newest - observed_at;
+    if span > time::Duration::minutes(CLIMB_MAX_SPAN_MINUTES) || span <= time::Duration::ZERO {
+        return Ok(None);
+    }
+    let hours = span.whole_seconds() as f64 / 3600.0;
+    Ok(Some(((window.percent - percent) / hours).max(0.0)))
 }
 
 fn select_windows(
@@ -836,6 +909,7 @@ fn build_window_report(
         account_percent: (!stale).then_some(window.percent),
         last_known_percent: window.percent,
         sample_age_seconds,
+        climb_points_per_hour: None,
         current: !reset_elapsed,
         freshness: if reset_elapsed {
             "expired"
@@ -1205,6 +1279,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn climb_is_measured_from_a_sample_at_least_half_an_hour_older() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE burn_samples (id INTEGER PRIMARY KEY, account_key TEXT,
+                   window_kind TEXT, window_scope TEXT, window_start TEXT, percent REAL,
+                   resets_at TEXT, observed_at TEXT);",
+            )
+            .unwrap();
+        let start = "2026-12-13T16:00:00.000000000Z";
+        let reset = "2026-12-20T16:00:00.000000000Z";
+        let insert = |percent: f64, observed_at: &str, resets_at: &str| {
+            connection
+                .execute(
+                    "INSERT INTO burn_samples (account_key, window_kind, window_scope,
+                       window_start, percent, resets_at, observed_at)
+                     VALUES ('claude:one', 'weekly_all', NULL, ?1, ?2, ?3, ?4)",
+                    params![start, percent, resets_at, observed_at],
+                )
+                .unwrap();
+        };
+        let newest = |percent: f64, observed_at: &str| BurnWindow {
+            id: 0,
+            account_key: "claude:one".to_owned(),
+            window_kind: "weekly_all".to_owned(),
+            window_scope: None,
+            window_start: start.to_owned(),
+            percent,
+            resets_at: reset.to_owned(),
+            observed_at: observed_at.to_owned(),
+        };
+        // Nothing half an hour older: no climb.
+        insert(72.0, "2026-12-20T07:00:00.000000000Z", reset);
+        assert_eq!(
+            load_climb(&connection, &newest(75.0, "2026-12-20T07:20:00.000000000Z")).unwrap(),
+            None
+        );
+        // 72% at 07:00, 76% at 07:10 (inside the span, ignored), 91% at 07:55.
+        insert(76.0, "2026-12-20T07:10:00.000000000Z", reset);
+        insert(
+            70.0,
+            "2026-12-20T07:12:00.000000000Z",
+            "2026-12-21T16:00:00.000000000Z",
+        );
+        let climb = load_climb(&connection, &newest(91.0, "2026-12-20T07:55:00.000000000Z"))
+            .unwrap()
+            .unwrap();
+        assert!((climb - (91.0 - 76.0) / (45.0 / 60.0)).abs() < 1e-9);
+        // A due time a second off is the same window.
+        insert(
+            80.0,
+            "2026-12-20T07:20:00.000000000Z",
+            "2026-12-20T16:00:01.000000000Z",
+        );
+        let climb = load_climb(&connection, &newest(91.0, "2026-12-20T07:55:00.000000000Z"))
+            .unwrap()
+            .unwrap();
+        assert!((climb - (91.0 - 80.0) / (35.0 / 60.0)).abs() < 1e-9);
+        // A fall reads as no climb; a sample over three hours older is too old.
+        let fell = load_climb(&connection, &newest(2.0, "2026-12-20T08:00:00.000000000Z"));
+        assert_eq!(fell.unwrap(), Some(0.0));
+        let late = load_climb(&connection, &newest(95.0, "2026-12-20T10:30:00.000000000Z"));
+        assert_eq!(late.unwrap(), None);
+    }
+
+    #[test]
     fn prior_weighting_uses_provider_bucket_prices_and_uniform_unknown_fallback() {
         let tokens = TokenCounts {
             input: 10,
@@ -1537,6 +1677,7 @@ mod tests {
             account_percent: Some(0.0),
             last_known_percent: 0.0,
             sample_age_seconds: Some(0),
+            climb_points_per_hour: None,
             current: true,
             freshness: "fresh",
             stale: false,

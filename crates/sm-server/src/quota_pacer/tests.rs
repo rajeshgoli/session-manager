@@ -59,6 +59,7 @@ fn window(
         account_percent: Some(percent),
         last_known_percent: percent,
         sample_age_seconds: Some(60),
+        climb_points_per_hour: None,
         current: true,
         freshness: "fresh",
         stale: false,
@@ -497,6 +498,84 @@ fn burn_by_at_or_above_the_line_starts_nothing() {
     assert_eq!(account.status, "idle");
     assert!(account.burn_by.as_ref().unwrap().ahead);
     assert!(account.notes.iter().any(|n| n.contains("starting nothing")));
+}
+
+fn climbing(percent: f64, climb: f64) -> UsageWindowReport {
+    UsageWindowReport {
+        climb_points_per_hour: Some(climb),
+        ..window("weekly_all", None, percent, None)
+    }
+}
+
+#[test]
+fn burn_by_reserves_the_climb_of_running_launches_before_starting_more() {
+    // The line rises 40 points over 24 h: 60% at NOW, 60.83% in 30 min.
+    let judge = [lanes("judge", 8)];
+    let running = || {
+        (0..4)
+            .map(|_| InFlight {
+                model: "claude-haiku-5-5".to_owned(),
+                ..flight("judge")
+            })
+            .collect::<Vec<_>>()
+    };
+    // 50% climbing 12 pts/h reaches 56% in 30 min: 4.83 points of room at
+    // 1.5 points per launch (the climb's share of each of 4 running) holds 3.
+    let slow = report(vec![climbing(50.0, 12.0)], &[]);
+    let plan = plan_with_burn_bys(&slow, &judge, &running(), &[burn_by()], at(NOW));
+    let account = &plan.accounts[0];
+    let status = account.burn_by.as_ref().unwrap();
+    assert!(!status.ahead);
+    assert!((status.projected_percent.unwrap() - 56.0).abs() < 1e-9);
+    assert_eq!(status.room_for_launches, Some(3));
+    assert_eq!(account.launches.len(), 3);
+    assert!(account
+        .notes
+        .iter()
+        .any(|n| n.contains("room under the line for 3 more")));
+
+    // Climbing 20 pts/h it reaches 60%, under the line, but one more launch
+    // (2.5 points) does not fit the 0.83 points left.
+    let fast = report(vec![climbing(50.0, 20.0)], &[]);
+    let plan = plan_with_burn_bys(&fast, &judge, &running(), &[burn_by()], at(NOW));
+    let account = &plan.accounts[0];
+    assert!(!account.burn_by.as_ref().unwrap().ahead);
+    assert!(account.launches.is_empty());
+
+    // Nothing running: no price per launch, so the free lanes fill.
+    let plan = plan_with_burn_bys(&fast, &judge, &[], &[burn_by()], at(NOW));
+    assert_eq!(plan.accounts[0].launches.len(), MAX_LAUNCHES_PER_TICK);
+}
+
+#[test]
+fn burn_by_ignores_the_climb_of_a_stale_meter_and_probes_it() {
+    // The last readings climbed fast, but the meter is now stale: its climb
+    // must not hold the account ahead; one launch refreshes the meter.
+    let mut stale = climbing(55.0, 20.0);
+    stale.stale = true;
+    stale.sample_age_seconds = Some(3600);
+    let report = report(vec![stale], &[]);
+    let plan = plan_with_burn_bys(&report, &[lanes("judge", 4)], &[], &[burn_by()], at(NOW));
+    let account = &plan.accounts[0];
+    let status = account.burn_by.as_ref().unwrap();
+    assert!(!status.ahead);
+    assert_eq!(status.projected_percent, None);
+    assert_eq!(account.launches.len(), 1);
+}
+
+#[test]
+fn burn_by_starts_nothing_when_the_climb_reaches_the_line_ahead() {
+    // Under the line at NOW (55% < 60%), but at 20 pts/h it reaches 65% in
+    // 30 min, past the 60.83% the line calls for then.
+    let report = report(vec![climbing(55.0, 20.0)], &[]);
+    let plan = plan_with_burn_bys(&report, &[lanes("judge", 4)], &[], &[burn_by()], at(NOW));
+    let account = &plan.accounts[0];
+    assert!(account.launches.is_empty());
+    assert!(account.burn_by.as_ref().unwrap().ahead);
+    assert!(account
+        .notes
+        .iter()
+        .any(|n| n.contains("climbing 20.0 pts/h") && n.contains("starting nothing")));
 }
 
 #[test]

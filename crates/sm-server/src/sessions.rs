@@ -837,6 +837,7 @@ impl SessionStore {
             .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
             .unwrap_or_else(OffsetDateTime::now_utc);
         let recorded = store.record_claude_statusline(
+            Some(&event.session_id),
             observed_at,
             event.five_hour_percent,
             event.five_hour_resets_at.as_deref(),

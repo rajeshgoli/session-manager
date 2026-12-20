@@ -56,6 +56,10 @@ pub const BURN_BY_RESET_DROP_POINTS: f64 = 5.0;
 /// A weekly window's due time that moves by no more than this is the same
 /// window: Codex reports it with a second of jitter between events.
 pub const BURN_BY_RESET_JITTER_SECONDS: i64 = 5 * 60;
+/// How far ahead a burn-by looks: about how long a launch runs. Work in
+/// flight keeps spending this long after the meter reaches the line, so the
+/// pacer reserves the meter's climb over it before starting more (sm#2858).
+pub const BURN_BY_LOOKAHEAD_HOURS: f64 = 0.5;
 /// Default run limit of one launch.
 pub const DEFAULT_TIMEOUT_SECONDS: i64 = 6 * 3600;
 
@@ -187,6 +191,13 @@ pub struct InFlight {
 /// follows a straight line from the weekly meter's reading when the deadline
 /// was set to 100% at the deadline, filling every free lane while the meter
 /// is below the line and starting nothing while it is at or above it.
+///
+/// Launches already running keep spending after the meter reaches the line.
+/// So once the meter is climbing, the pacer projects it
+/// [`BURN_BY_LOOKAHEAD_HOURS`] ahead at its recent climb and compares that
+/// with where the line will be then: it starts nothing when the projection
+/// reaches the line, and otherwise starts only as many launches as the room
+/// left holds, each priced at the climb's share per running launch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BurnBy {
     pub provider: String,
@@ -211,7 +222,21 @@ pub struct BurnByStatus {
     /// Where the line says the weekly meter should be now.
     pub schedule_percent: f64,
     pub meter_percent: f64,
-    /// Meter at or above the line: start nothing this plan.
+    /// The meter's recent climb, points per hour, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub climb_points_per_hour: Option<f64>,
+    /// The meter [`BURN_BY_LOOKAHEAD_HOURS`] ahead at that climb.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_percent: Option<f64>,
+    /// Where the line will be [`BURN_BY_LOOKAHEAD_HOURS`] ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookahead_schedule_percent: Option<f64>,
+    /// Most launches the room under the line holds this plan, where the
+    /// running launches price one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_for_launches: Option<usize>,
+    /// Meter, or its projection, at or above the line: start nothing this
+    /// plan.
     pub ahead: bool,
 }
 
@@ -267,22 +292,56 @@ fn same_reset(a: &str, b: &str) -> bool {
     }
 }
 
-fn burn_by_status(burn: &BurnBy, weekly: &UsageWindowReport, now: OffsetDateTime) -> BurnByStatus {
+fn burn_by_status(
+    burn: &BurnBy,
+    weekly: &UsageWindowReport,
+    in_flight: usize,
+    now: OffsetDateTime,
+) -> BurnByStatus {
     let parse = |value: &str| OffsetDateTime::parse(value, &Rfc3339).ok();
     let set_at = parse(&burn.set_at).unwrap_or(now);
     let deadline = parse(&burn.burn_by).unwrap_or(now);
     let span = (deadline - set_at).whole_seconds().max(1);
-    let elapsed = (now - set_at).whole_seconds().clamp(0, span);
-    let schedule_percent =
-        burn.start_percent + (100.0 - burn.start_percent).max(0.0) * elapsed as f64 / span as f64;
-    BurnByStatus {
+    let line_at = |at: OffsetDateTime| {
+        let elapsed = (at - set_at).whole_seconds().clamp(0, span);
+        burn.start_percent + (100.0 - burn.start_percent).max(0.0) * elapsed as f64 / span as f64
+    };
+    let schedule_percent = line_at(now);
+    let meter = weekly.last_known_percent;
+    let mut status = BurnByStatus {
         burn_by: burn.burn_by.clone(),
         hours_left: (deadline - now).whole_seconds().max(0) as f64 / 3600.0,
         start_percent: burn.start_percent,
         schedule_percent,
-        meter_percent: weekly.last_known_percent,
-        ahead: weekly.last_known_percent >= schedule_percent,
+        meter_percent: meter,
+        climb_points_per_hour: None,
+        projected_percent: None,
+        lookahead_schedule_percent: None,
+        room_for_launches: None,
+        ahead: meter >= schedule_percent,
+    };
+    // A stale meter's climb is history: the stale-meter rule refreshes it.
+    let Some(climb) = weekly
+        .climb_points_per_hour
+        .filter(|climb| !weekly.stale && climb.is_finite() && *climb > 0.0)
+    else {
+        return status;
+    };
+    let lookahead = now + time::Duration::seconds((BURN_BY_LOOKAHEAD_HOURS * 3600.0) as i64);
+    let projected = meter + climb * BURN_BY_LOOKAHEAD_HOURS;
+    let line_ahead = line_at(lookahead);
+    status.climb_points_per_hour = Some(climb);
+    status.projected_percent = Some(projected);
+    status.lookahead_schedule_percent = Some(line_ahead);
+    status.ahead = status.ahead || projected >= line_ahead;
+    if in_flight > 0 {
+        // Each running launch's share of the climb prices one more. The
+        // owner's own seats climb too, which only prices launches dearer.
+        let per_launch = climb * BURN_BY_LOOKAHEAD_HOURS / in_flight as f64;
+        let room = (line_ahead - projected).max(0.0);
+        status.room_for_launches = Some((room / per_launch).floor() as usize);
     }
+    status
 }
 
 /// One weekly window's budget for this tick.
@@ -707,12 +766,25 @@ fn plan_account(
     }
     if let Some(burn) = burn_by {
         // The deadline replaces the forecast: no budget, no prices.
-        let status = burn_by_status(burn, weekly, now);
+        let status = burn_by_status(burn, weekly, flights.len(), now);
         if status.ahead {
-            result.notes.push(format!(
-                "burn-by: {weekly_kind} at {:.1}%, at or above the {:.1}% the line to 100% by {} calls for; starting nothing",
-                status.meter_percent, status.schedule_percent, burn.burn_by
-            ));
+            match (status.projected_percent, status.lookahead_schedule_percent) {
+                (Some(projected), Some(line_ahead))
+                    if status.meter_percent < status.schedule_percent =>
+                {
+                    result.notes.push(format!(
+                        "burn-by: {weekly_kind} at {:.1}%, climbing {:.1} pts/h, reaches {projected:.1}% in {:.0} min, at or above the {line_ahead:.1}% the line to 100% by {} calls for then; starting nothing",
+                        status.meter_percent,
+                        status.climb_points_per_hour.unwrap_or_default(),
+                        BURN_BY_LOOKAHEAD_HOURS * 60.0,
+                        burn.burn_by
+                    ));
+                }
+                _ => result.notes.push(format!(
+                    "burn-by: {weekly_kind} at {:.1}%, at or above the {:.1}% the line to 100% by {} calls for; starting nothing",
+                    status.meter_percent, status.schedule_percent, burn.burn_by
+                )),
+            }
         }
         let ahead = status.ahead;
         result.burn_by = Some(status);
@@ -843,6 +915,19 @@ fn plan_account(
                     "stale meter ({age}): at most one launch of {held}, which refreshes it"
                 ));
             }
+        }
+    }
+    if let Some(room) = result
+        .burn_by
+        .as_ref()
+        .and_then(|status| status.room_for_launches)
+    {
+        if room < cap {
+            cap = room;
+            result.notes.push(format!(
+                "burn-by: the {} running launch(es) climb the meter; room under the line for {room} more",
+                flights.len()
+            ));
         }
     }
     if mine.is_empty() {

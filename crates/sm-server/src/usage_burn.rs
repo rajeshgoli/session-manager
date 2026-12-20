@@ -91,6 +91,17 @@ impl UsageBurnStore {
                   );
                 CREATE INDEX IF NOT EXISTS idx_burn_active_at
                   ON burn_samples(account_key, observed_at, window_start, resets_at);
+                -- Each session's last status-line reading per window (sm#2858).
+                CREATE TABLE IF NOT EXISTS burn_reporter_readings (
+                  reporter     TEXT NOT NULL,
+                  account_key  TEXT NOT NULL,
+                  window_kind  TEXT NOT NULL,
+                  window_scope TEXT NOT NULL,
+                  resets_at    TEXT NOT NULL,
+                  percent      REAL NOT NULL,
+                  observed_at  TEXT NOT NULL,
+                  PRIMARY KEY (reporter, account_key, window_kind, window_scope, resets_at)
+                );
                 -- Keep count(*) and mutation detection constant-time for per-message reads.
                 CREATE TABLE IF NOT EXISTS burn_sample_scan_state (
                   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -131,10 +142,27 @@ impl UsageBurnStore {
         source: &str,
         observed_at: OffsetDateTime,
     ) -> Result<usize> {
+        self.record_provider_windows(provider, windows, source, None, observed_at)
+    }
+
+    fn record_provider_windows(
+        &self,
+        provider: Provider,
+        windows: &[BurnWindowSample],
+        source: &str,
+        reporter: Option<&str>,
+        observed_at: OffsetDateTime,
+    ) -> Result<usize> {
         let Some(attribution) = self.identity_store.account_at(provider, observed_at)? else {
             return Ok(0);
         };
-        self.record_for_account(&attribution.account_key, windows, source, observed_at)
+        self.record_account_windows(
+            &attribution.account_key,
+            windows,
+            source,
+            reporter,
+            observed_at,
+        )
     }
 
     pub fn record_for_account(
@@ -142,6 +170,17 @@ impl UsageBurnStore {
         account_key: &str,
         windows: &[BurnWindowSample],
         source: &str,
+        observed_at: OffsetDateTime,
+    ) -> Result<usize> {
+        self.record_account_windows(account_key, windows, source, None, observed_at)
+    }
+
+    fn record_account_windows(
+        &self,
+        account_key: &str,
+        windows: &[BurnWindowSample],
+        source: &str,
+        reporter: Option<&str>,
         observed_at: OffsetDateTime,
     ) -> Result<usize> {
         if account_key.trim().is_empty() || source.trim().is_empty() {
@@ -153,13 +192,25 @@ impl UsageBurnStore {
         let observed_at = format_timestamp(observed_at)?;
         let mut connection = self.open()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = insert_windows(&transaction, account_key, windows, source, &observed_at)?;
+        let inserted = insert_windows(
+            &transaction,
+            account_key,
+            windows,
+            source,
+            reporter,
+            &observed_at,
+        )?;
         transaction.commit()?;
         Ok(inserted)
     }
 
+    /// Records the meters one session's status line shows. `reporter` names
+    /// the session: a status line repeats the reading of its session's last
+    /// API call, so a reading the account has since been seen past is
+    /// dropped (sm#2858).
     pub fn record_claude_statusline(
         &self,
+        reporter: Option<&str>,
         observed_at: OffsetDateTime,
         five_hour_percent: Option<f64>,
         five_hour_resets_at: Option<&str>,
@@ -183,7 +234,13 @@ impl UsageBurnStore {
         )? {
             windows.push(window);
         }
-        self.record_for_provider(Provider::Claude, &windows, "statusline", observed_at)
+        self.record_provider_windows(
+            Provider::Claude,
+            &windows,
+            "statusline",
+            reporter,
+            observed_at,
+        )
     }
 
     /// Records the 5-hour and weekly meters from the `rate_limit_info` of a
@@ -355,6 +412,7 @@ impl UsageBurnStore {
             &attribution.account_key,
             &windows,
             "codex_event",
+            None,
             &observed_at_text,
         )?;
         transaction.commit()?;
@@ -564,11 +622,32 @@ fn insert_windows(
     account_key: &str,
     windows: &[BurnWindowSample],
     source: &str,
+    reporter: Option<&str>,
     observed_at: &str,
 ) -> Result<usize> {
     let mut inserted = 0;
+    if let Some(reporter) = reporter {
+        // A reporter's readings of windows that have reset are no longer
+        // compared with anything.
+        transaction.execute(
+            "DELETE FROM burn_reporter_readings WHERE reporter = ?1 AND resets_at < ?2",
+            params![reporter, observed_at],
+        )?;
+    }
     for window in windows {
         let resets_at = format_timestamp(window.resets_at)?;
+        if let Some(reporter) = reporter {
+            if replays_passed_reading(
+                transaction,
+                reporter,
+                account_key,
+                window,
+                &resets_at,
+                observed_at,
+            )? {
+                continue;
+            }
+        }
         if source == "statusline" {
             let latest = transaction
                 .query_row(
@@ -635,6 +714,76 @@ fn insert_windows(
         )?;
     }
     Ok(inserted)
+}
+
+/// Whether `reporter` is repeating, for `window`, a reading the account has
+/// since been seen past (sm#2858). A Claude status line shows the meters from
+/// its own session's last API call, so an idle session keeps showing an old,
+/// lower percent with a fresh timestamp. Use never falls inside a window, so
+/// once any later sample of the window reads higher, that repeat is stale.
+/// A reading the reporter has not shown before is fresh: it came from a new
+/// call, which is also how an early reset that keeps the window's due time
+/// still lowers the meter. Records the reporter's reading when it changes.
+fn replays_passed_reading(
+    transaction: &Transaction<'_>,
+    reporter: &str,
+    account_key: &str,
+    window: &BurnWindowSample,
+    resets_at: &str,
+    observed_at: &str,
+) -> Result<bool> {
+    let scope = window.window_scope.as_deref().unwrap_or_default();
+    let previous = transaction
+        .query_row(
+            "SELECT percent, observed_at FROM burn_reporter_readings \
+             WHERE reporter = ?1 AND account_key = ?2 AND window_kind = ?3 \
+               AND window_scope = ?4 AND resets_at = ?5",
+            params![reporter, account_key, window.window_kind, scope, resets_at],
+            |row| Ok((row.get::<_, f64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((percent, since)) = &previous {
+        if *percent == window.percent {
+            let window_start = format_timestamp(
+                window.resets_at - time::Duration::minutes(window.duration_minutes),
+            )?;
+            let passed = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM burn_samples \
+                     WHERE account_key = ?1 AND window_kind = ?2 AND window_scope IS ?3 \
+                       AND window_start = ?4 AND resets_at = ?5 \
+                       AND observed_at > ?6 AND observed_at <= ?7 AND percent > ?8)",
+                params![
+                    account_key,
+                    window.window_kind,
+                    window.window_scope,
+                    window_start,
+                    resets_at,
+                    since,
+                    observed_at,
+                    window.percent,
+                ],
+                |row| row.get::<_, bool>(0),
+            )?;
+            return Ok(passed);
+        }
+    }
+    transaction.execute(
+        "INSERT INTO burn_reporter_readings \
+           (reporter, account_key, window_kind, window_scope, resets_at, percent, observed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT (reporter, account_key, window_kind, window_scope, resets_at) \
+         DO UPDATE SET percent = excluded.percent, observed_at = excluded.observed_at",
+        params![
+            reporter,
+            account_key,
+            window.window_kind,
+            scope,
+            resets_at,
+            window.percent,
+            observed_at,
+        ],
+    )?;
+    Ok(false)
 }
 
 #[derive(Debug, Clone)]
@@ -929,6 +1078,7 @@ mod tests {
             "claude:one",
             std::slice::from_ref(&window),
             "statusline",
+            None,
             &format_timestamp(start).unwrap(),
         )
         .unwrap();
@@ -953,6 +1103,69 @@ mod tests {
             0
         );
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn statusline_repeat_of_a_passed_reading_is_dropped_but_a_new_reading_is_kept() {
+        let db_path = temp_db("statusline-stale");
+        seed_account(&db_path, Provider::Claude, "one", "2026-12-20T07:00:00Z");
+        let store = UsageBurnStore::new(&db_path).unwrap();
+        let start = at("2026-12-20T07:00:00Z");
+        let weekly = |percent: f64| BurnWindowSample {
+            window_kind: "weekly_all".into(),
+            window_scope: None,
+            duration_minutes: WEEKLY_WINDOW_MINUTES,
+            percent,
+            resets_at: at("2026-12-20T16:00:00Z"),
+            severity: None,
+            is_active: None,
+        };
+        let minutes = |m: i64| start + time::Duration::minutes(m);
+        let statusline = |reporter: &str, percent: f64, at: OffsetDateTime| {
+            store
+                .record_account_windows(
+                    "claude:one",
+                    &[weekly(percent)],
+                    "statusline",
+                    Some(reporter),
+                    at,
+                )
+                .unwrap()
+        };
+        let headless = |percent: f64, at: OffsetDateTime| {
+            store
+                .record_for_account("claude:one", &[weekly(percent)], "claude_headless", at)
+                .unwrap()
+        };
+        let latest = || {
+            Connection::open(&db_path)
+                .unwrap()
+                .query_row(
+                    "SELECT percent FROM burn_samples ORDER BY observed_at DESC, id DESC LIMIT 1",
+                    [],
+                    |row| row.get::<_, f64>(0),
+                )
+                .unwrap()
+        };
+
+        // An idle session's status line keeps showing 71% after headless
+        // runs read 100%: the repeat is dropped, so 100% stays newest.
+        assert_eq!(statusline("idle", 71.0, minutes(0)), 1);
+        assert_eq!(headless(100.0, minutes(60)), 1);
+        assert_eq!(statusline("idle", 71.0, minutes(90)), 0);
+        assert_eq!(statusline("idle", 71.0, minutes(150)), 0);
+        assert_eq!(latest(), 100.0);
+
+        // A session repeating a reading nothing has passed is kept.
+        assert_eq!(statusline("busy", 100.0, minutes(160)), 1);
+        assert_eq!(statusline("busy", 100.0, minutes(170)), 1);
+
+        // An early reset that keeps the due time: the session's next call
+        // shows a new, lower reading, which is kept.
+        assert_eq!(statusline("idle", 2.0, minutes(200)), 1);
+        assert_eq!(latest(), 2.0);
+        // Its repeat is kept too while nothing reads higher.
+        assert_eq!(statusline("idle", 2.0, minutes(210)), 1);
     }
 
     #[test]
@@ -1179,6 +1392,7 @@ mod tests {
         assert_eq!(
             store
                 .record_claude_statusline(
+                    Some("seat-one"),
                     at("2026-08-10T12:01:00Z"),
                     Some(12.0),
                     Some("2026-08-10T17:00:00Z"),
@@ -1566,6 +1780,7 @@ mod tests {
                 is_active: None,
             }],
             "codex_event",
+            None,
             "2026-08-10T12:02:00.000000000Z",
         )
         .unwrap();
