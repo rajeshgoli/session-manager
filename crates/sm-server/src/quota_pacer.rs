@@ -320,9 +320,10 @@ fn burn_by_status(
         room_for_launches: None,
         ahead: meter >= schedule_percent,
     };
+    // A stale meter's climb is history: the stale-meter rule refreshes it.
     let Some(climb) = weekly
         .climb_points_per_hour
-        .filter(|climb| climb.is_finite() && *climb > 0.0)
+        .filter(|climb| !weekly.stale && climb.is_finite() && *climb > 0.0)
     else {
         return status;
     };

@@ -548,6 +548,22 @@ fn burn_by_reserves_the_climb_of_running_launches_before_starting_more() {
 }
 
 #[test]
+fn burn_by_ignores_the_climb_of_a_stale_meter_and_probes_it() {
+    // The last readings climbed fast, but the meter is now stale: its climb
+    // must not hold the account ahead; one launch refreshes the meter.
+    let mut stale = climbing(55.0, 20.0);
+    stale.stale = true;
+    stale.sample_age_seconds = Some(3600);
+    let report = report(vec![stale], &[]);
+    let plan = plan_with_burn_bys(&report, &[lanes("judge", 4)], &[], &[burn_by()], at(NOW));
+    let account = &plan.accounts[0];
+    let status = account.burn_by.as_ref().unwrap();
+    assert!(!status.ahead);
+    assert_eq!(status.projected_percent, None);
+    assert_eq!(account.launches.len(), 1);
+}
+
+#[test]
 fn burn_by_starts_nothing_when_the_climb_reaches_the_line_ahead() {
     // Under the line at NOW (55% < 60%), but at 20 pts/h it reaches 65% in
     // 30 min, past the 60.83% the line calls for then.

@@ -20,6 +20,8 @@ const DEFAULT_PREMIUM_CAP_RATIO: f64 = 0.5;
 pub const CLIMB_SPAN_MINUTES: i64 = 30;
 /// A climb measured over more than this many minutes is too old to use.
 pub const CLIMB_MAX_SPAN_MINUTES: i64 = 180;
+/// Due times this close name the same window when measuring a climb.
+pub const CLIMB_RESET_JITTER_SECONDS: i64 = 5 * 60;
 const DB_TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
     "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
 );
@@ -487,14 +489,23 @@ fn load_latest_windows(connection: &Connection) -> Result<Vec<BurnWindow>> {
 
 /// The meter's climb into `window`'s newest sample, in points per hour,
 /// measured from the newest sample at least [`CLIMB_SPAN_MINUTES`] older and
-/// no more than [`CLIMB_MAX_SPAN_MINUTES`] older. A fall (an early reset)
-/// reads as no climb.
+/// no more than [`CLIMB_MAX_SPAN_MINUTES`] older, of the same window: a due
+/// time within [`CLIMB_RESET_JITTER_SECONDS`], as Codex jitters it. A fall
+/// (an early reset) reads as no climb.
 fn load_climb(connection: &Connection, window: &BurnWindow) -> Result<Option<f64>> {
     let Some(newest) = parse_timestamp(&window.observed_at) else {
         return Ok(None);
     };
     let before = newest - time::Duration::minutes(CLIMB_SPAN_MINUTES);
-    let Ok(before_text) = before.format(DB_TIMESTAMP_FORMAT) else {
+    let Some(reset) = parse_timestamp(&window.resets_at) else {
+        return Ok(None);
+    };
+    let jitter = time::Duration::seconds(CLIMB_RESET_JITTER_SECONDS);
+    let (Ok(before_text), Ok(reset_low), Ok(reset_high)) = (
+        before.format(DB_TIMESTAMP_FORMAT),
+        (reset - jitter).format(DB_TIMESTAMP_FORMAT),
+        (reset + jitter).format(DB_TIMESTAMP_FORMAT),
+    ) else {
         return Ok(None);
     };
     let earlier = connection
@@ -503,7 +514,7 @@ fn load_climb(connection: &Connection, window: &BurnWindow) -> Result<Option<f64
             SELECT percent, observed_at
             FROM burn_samples
             WHERE account_key = ?1 AND window_kind = ?2 AND window_scope IS ?3
-              AND window_start = ?4 AND resets_at = ?5 AND observed_at <= ?6
+              AND resets_at BETWEEN ?4 AND ?5 AND observed_at <= ?6
             ORDER BY observed_at DESC, id DESC
             LIMIT 1
             "#,
@@ -511,8 +522,8 @@ fn load_climb(connection: &Connection, window: &BurnWindow) -> Result<Option<f64
                 window.account_key,
                 window.window_kind,
                 window.window_scope,
-                window.window_start,
-                window.resets_at,
+                reset_low,
+                reset_high,
                 before_text,
             ],
             |row| Ok((row.get::<_, f64>(0)?, row.get::<_, String>(1)?)),
@@ -1316,6 +1327,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!((climb - (91.0 - 76.0) / (45.0 / 60.0)).abs() < 1e-9);
+        // A due time a second off is the same window.
+        insert(
+            80.0,
+            "2026-12-20T07:20:00.000000000Z",
+            "2026-12-20T16:00:01.000000000Z",
+        );
+        let climb = load_climb(&connection, &newest(91.0, "2026-12-20T07:55:00.000000000Z"))
+            .unwrap()
+            .unwrap();
+        assert!((climb - (91.0 - 80.0) / (35.0 / 60.0)).abs() < 1e-9);
         // A fall reads as no climb; a sample over three hours older is too old.
         let fell = load_climb(&connection, &newest(2.0, "2026-12-20T08:00:00.000000000Z"));
         assert_eq!(fell.unwrap(), Some(0.0));
