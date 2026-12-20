@@ -148,9 +148,9 @@ pub(super) async fn reader_threads_response(
     // Keyed by the posted review count too, so a review just posted is in
     // the next answer (sm#2652).
     let posted = owner_doc_store(state)
-        .reviews(&doc.id)?
+        .review_history(&doc.id)?
         .iter()
-        .filter(|review| review.status == "posted")
+        .filter(|(review, _)| review.status == "posted")
         .count();
     let key = format!("{}:{posted}", doc.id);
     let cached = state
@@ -185,7 +185,10 @@ fn reader_threads(state: &AppState, doc: &OwnerDoc) -> anyhow::Result<Value> {
     let mut history = Vec::new();
     // One read of each PR's comments serves every review posted on it.
     let mut by_pr: BTreeMap<i64, Vec<DocReviewComment>> = BTreeMap::new();
-    for review in store.reviews(&doc.id)? {
+    // Every posted review, a shared reviewer's too (sm#2876); `threads` and
+    // `review` still follow the owner's latest alone.
+    let mut latest_owner: Option<usize> = None;
+    for (review, reviewer_name) in store.review_history(&doc.id)? {
         let (true, Some(github_review_id)) = (review.status == "posted", review.github_review_id)
         else {
             continue;
@@ -201,7 +204,7 @@ fn reader_threads(state: &AppState, doc: &OwnerDoc) -> anyhow::Result<Value> {
                     .map_err(anyhow::Error::msg)?,
             );
         }
-        history.push(json!({
+        let mut entry = json!({
             "commit_sha": review.commit_sha,
             "verdict": review.verdict,
             "body": review.body.as_deref().map(str::trim).unwrap_or_default(),
@@ -209,10 +212,18 @@ fn reader_threads(state: &AppState, doc: &OwnerDoc) -> anyhow::Result<Value> {
             "url": review.github_review_url,
             "pr": pr,
             "comments": review_threads(&by_pr[&pr], github_review_id),
-        }));
+        });
+        // Only a shared reviewer's entry names its reviewer (appendix G6).
+        if let Some(share_id) = &review.share_id {
+            entry["share_id"] = json!(share_id);
+            entry["reviewer_name"] = json!(reviewer_name);
+        } else {
+            latest_owner = Some(history.len());
+        }
+        history.push(entry);
     }
-    let Some(latest) = history.last() else {
-        return Ok(json!({ "threads": [], "history": [] }));
+    let Some(latest) = latest_owner.map(|index| &history[index]) else {
+        return Ok(json!({ "threads": [], "history": history }));
     };
     // The latest review's answered comments sit open in the doc (sm#2305).
     let threads: Vec<Value> = latest["comments"]
