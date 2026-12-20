@@ -19,6 +19,10 @@ const USAGE_DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const AGY_USAGE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_WINDOW_MINUTES: i64 = 300;
 const WEEKLY_WINDOW_MINUTES: i64 = 10_080;
+/// An unchanged reading is stored again once the newest sample is this old, so
+/// a flat meter still shows when it was last confirmed. Well inside the usage
+/// report's ten-minute staleness limit.
+const UNCHANGED_SAMPLE_REFRESH: time::Duration = time::Duration::seconds(300);
 const DB_TIMESTAMP_FORMAT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
     "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
 );
@@ -287,15 +291,32 @@ impl UsageBurnStore {
                     scope.as_deref(),
                     &observed_at_text,
                 )?;
-                let percent = percent_update.or_else(|| previous.as_ref().map(|window| window.0));
-                let resets_at = reset_update.or_else(|| previous.as_ref().map(|window| window.1));
+                let percent =
+                    percent_update.or_else(|| previous.as_ref().map(|window| window.percent));
+                let resets_at =
+                    reset_update.or_else(|| previous.as_ref().map(|window| window.resets_at));
                 let (Some(percent), Some(resets_at)) = (percent, resets_at) else {
                     continue;
                 };
-                if previous.as_ref().is_some_and(|window| {
-                    window.0 == percent && window.1 == resets_at && window.2 == severity
+                if let Some(previous) = previous.as_ref().filter(|window| {
+                    window.percent == percent
+                        && window.resets_at == resets_at
+                        && window.severity == severity
                 }) {
-                    continue;
+                    // An unchanged reading only refreshes the newest sample's
+                    // time, and only once that sample is old enough. A replayed
+                    // older event never refreshes the meter.
+                    if observed_at - previous.observed_at < UNCHANGED_SAMPLE_REFRESH
+                        || has_later_window(
+                            connection,
+                            &attribution.account_key,
+                            &window_kind,
+                            scope.as_deref(),
+                            &observed_at_text,
+                        )?
+                    {
+                        continue;
+                    }
                 }
                 let window = BurnWindowSample {
                     window_kind,
@@ -468,17 +489,24 @@ pub fn parse_agy_usage_json(value: &Value) -> Result<Vec<AgyUsageBucket>> {
     Ok(buckets)
 }
 
+struct StoredWindow {
+    percent: f64,
+    resets_at: OffsetDateTime,
+    severity: Option<String>,
+    observed_at: OffsetDateTime,
+}
+
 fn latest_window(
     connection: &Connection,
     account_key: &str,
     window_kind: &str,
     window_scope: Option<&str>,
     observed_at: &str,
-) -> Result<Option<(f64, OffsetDateTime, Option<String>)>> {
+) -> Result<Option<StoredWindow>> {
     let row = connection
         .query_row(
             r#"
-            SELECT percent, resets_at, severity
+            SELECT percent, resets_at, severity, observed_at
             FROM burn_samples
             WHERE account_key = ?1
               AND window_kind = ?2
@@ -493,18 +521,42 @@ fn latest_window(
                     row.get::<_, f64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(percent, resets_at, severity)| {
-        Ok((
+    row.map(|(percent, resets_at, severity, observed)| {
+        Ok(StoredWindow {
             percent,
-            OffsetDateTime::parse(&resets_at, &Rfc3339)?,
+            resets_at: OffsetDateTime::parse(&resets_at, &Rfc3339)?,
             severity,
-        ))
+            observed_at: OffsetDateTime::parse(&observed, &Rfc3339)?,
+        })
     })
     .transpose()
+}
+
+fn has_later_window(
+    connection: &Connection,
+    account_key: &str,
+    window_kind: &str,
+    window_scope: Option<&str>,
+    observed_at: &str,
+) -> Result<bool> {
+    Ok(connection.query_row(
+        r#"
+        SELECT EXISTS (
+          SELECT 1 FROM burn_samples
+          WHERE account_key = ?1
+            AND window_kind = ?2
+            AND window_scope IS ?3
+            AND observed_at > ?4
+        )
+        "#,
+        params![account_key, window_kind, window_scope, observed_at],
+        |row| row.get(0),
+    )?)
 }
 
 fn insert_windows(
@@ -1675,6 +1727,93 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn codex_unchanged_readings_refresh_the_sample_time_but_replays_do_not() {
+        let db_path = temp_db("codex-unchanged-refresh");
+        seed_account(
+            &db_path,
+            Provider::Codex,
+            "codex-account",
+            "2026-08-10T12:00:00Z",
+        );
+        let store = UsageBurnStore::new(&db_path).unwrap();
+        let reading = |timestamp: &str| {
+            json!({
+                "type": "event_msg",
+                "timestamp": timestamp,
+                "payload": {
+                    "type": "token_count",
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "secondary": {
+                            "used_percent": 1,
+                            "window_minutes": 10080,
+                            "resets_at": 1786982400_i64
+                        }
+                    }
+                }
+            })
+        };
+        let record = |timestamp: &str| {
+            store
+                .record_codex_event(reading(timestamp).as_object().unwrap(), at(timestamp))
+                .unwrap()
+        };
+        let samples = || -> Vec<(String, f64)> {
+            let connection = Connection::open(&db_path).unwrap();
+            let mut statement = connection
+                .prepare(
+                    "SELECT observed_at, percent FROM burn_samples \
+                     WHERE source = 'codex_event' ORDER BY observed_at, id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        assert_eq!(record("2026-08-10T12:00:00Z"), 1);
+        // A repeat inside five minutes adds nothing.
+        assert_eq!(record("2026-08-10T12:03:00Z"), 0);
+        // Repeats from fresh runs an hour later confirm the same 1%: the
+        // newest sample moves to the latest of them, five minutes apart.
+        assert_eq!(record("2026-08-10T13:00:00Z"), 1);
+        assert_eq!(record("2026-08-10T13:04:00Z"), 0);
+        assert_eq!(record("2026-08-10T13:07:30Z"), 1);
+        // Re-reading an event already stored, or replaying an older one whose
+        // previous sample is long past, does not move the meter.
+        assert_eq!(record("2026-08-10T13:07:30Z"), 0);
+        assert_eq!(record("2026-08-10T12:30:00Z"), 0);
+        assert_eq!(record("2026-08-10T13:06:00Z"), 0);
+
+        let expected = vec![
+            ("2026-08-10T12:00:00.000000000Z".to_owned(), 1.0),
+            ("2026-08-10T13:00:00.000000000Z".to_owned(), 1.0),
+            ("2026-08-10T13:07:30.000000000Z".to_owned(), 1.0),
+        ];
+        assert_eq!(samples(), expected);
+
+        // A later event that carries no reading leaves the newest sample at
+        // its real time, so the meter ages into staleness.
+        let no_reading = json!({
+            "type": "event_msg",
+            "timestamp": "2026-08-10T14:00:00Z",
+            "payload": {"type": "token_count", "rate_limits": {
+                "limit_id": "codex",
+                "secondary": {"used_percent": null, "window_minutes": 10080, "resets_at": null}
+            }}
+        });
+        assert_eq!(
+            store
+                .record_codex_event(no_reading.as_object().unwrap(), at("2026-08-10T14:00:00Z"))
+                .unwrap(),
+            0
+        );
+        assert_eq!(samples(), expected);
     }
 
     #[test]
