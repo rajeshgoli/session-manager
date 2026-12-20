@@ -1,5 +1,5 @@
 //! Owner API for doc shares (sm#2865, appendix D): list, share or re-share,
-//! revoke.
+//! revoke, and Retry on a reviewer review that failed (appendix G4).
 //!
 //! Owner origin only: the owner's verified Cloudflare browser login, or the
 //! owner's enrolled phone with its device token — the rule the phone-device
@@ -215,6 +215,22 @@ pub(super) async fn post(
         }
         state.doc_share_sync.kick();
         return Ok(Json(shares_body(&state, &doc)?).into_response());
+    }
+    // `shares/{share}/reviews/{submission}/retry`: Retry on a reviewer
+    // review that failed (appendix G4).
+    if let Some((share_id, submission_id)) = rest
+        .strip_prefix("shares/")
+        .and_then(|rest| rest.strip_suffix("/retry"))
+        .and_then(|rest| rest.split_once("/reviews/"))
+        .filter(|(share_id, submission_id)| {
+            crate::owner_docs::is_share_id(share_id)
+                && !submission_id.is_empty()
+                && !submission_id.contains('/')
+        })
+    {
+        let (status, body) =
+            super::review::retry_share_review(&state, &doc, share_id, submission_id).await?;
+        return Ok((status, Json(body)).into_response());
     }
     let share_id = rest
         .strip_prefix("shares/")

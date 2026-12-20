@@ -102,6 +102,7 @@ pub(super) async fn get_handoff_doc(
 mod reopen;
 mod review;
 mod review_replies;
+mod share_fyi;
 mod share_host;
 mod shares;
 pub(super) use review::review_wake_recipient;
@@ -1292,7 +1293,19 @@ fn doc_metadata_response(
     let mut value = summary_json(&state.config, &summary, headers)?;
     value["selected_commit_sha"] = json!(selected_commit_sha.unwrap_or(&summary.latest_commit_sha));
     value["publishes"] = serde_json::to_value(store.publishes(&doc.id)?)?;
-    value["reviews"] = serde_json::to_value(store.reviews(&doc.id)?)?;
+    // Reviewer reviews too, each with `share_id` and `reviewer_name`, for the
+    // Document page's history (sm#2865, appendix G6); null for the owner's.
+    value["reviews"] = Value::Array(
+        store
+            .review_history(&doc.id)?
+            .into_iter()
+            .map(|(review, reviewer_name)| {
+                let mut entry = serde_json::to_value(review)?;
+                entry["reviewer_name"] = json!(reviewer_name);
+                Ok(entry)
+            })
+            .collect::<Result<Vec<Value>, serde_json::Error>>()?,
+    );
     Ok(Json(value).into_response())
 }
 
@@ -1596,7 +1609,7 @@ async fn view_doc_response_with_cache_mode(
     };
     let summary = store.summary(&doc.id)?;
     let undelivered = store
-        .review_awaiting_agent(&doc.id)?
+        .any_review_awaiting_agent(&doc.id)?
         .map(|review| json!({"id": review.id, "url": review.github_review_url}));
     let config = json!({
         "docId": doc.id,

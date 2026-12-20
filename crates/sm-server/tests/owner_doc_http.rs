@@ -15,7 +15,9 @@ use sm_server::{
         router, AppState, DocFetchError, DocPullRequest, DocReviewOnGitHub, OwnerDocSource,
         SubmittedDocReview,
     },
-    owner_docs::{git_blob_sha, OwnerDocStore, OwnerDocVerdict, PostedOwnerDocReview},
+    owner_docs::{
+        git_blob_sha, OwnerDocStore, OwnerDocVerdict, PostedOwnerDocReview, ShareRecipient,
+    },
     owner_messages::{NewOwnerMessage, OwnerMessageStore},
 };
 use std::{
@@ -795,6 +797,105 @@ async fn assign_undelivered_review_spawns_agent() {
             .starts_with("Review is already with "),
         "{body}"
     );
+}
+
+/// sm#2869: a shared reviewer's review that posts after the doc's agent
+/// ended is offered for Assign, and the assigned agent is told whose it is.
+#[tokio::test]
+async fn assign_undelivered_shared_review_names_the_reviewer() {
+    let f = fixture();
+    let checkout = f.dir.join("checkout");
+    fs::create_dir_all(&checkout).unwrap();
+    let doc = publish(&f, "retired1", "a", false, Some(&checkout)).await;
+    let id = doc["id"].as_str().unwrap().to_owned();
+    let store = OwnerDocStore::new(f.dir.join("message_queue.db"));
+    let share = store
+        .upsert_shares(
+            &id,
+            &"a".repeat(40),
+            None,
+            &[ShareRecipient {
+                name: "Alice Chen".into(),
+                email: "alice@example.com".into(),
+            }],
+            time::OffsetDateTime::now_utc(),
+        )
+        .unwrap()
+        .remove(0);
+    store
+        .queue_share_review(
+            "share-assign-1",
+            &id,
+            &share.id,
+            &"a".repeat(40),
+            OwnerDocVerdict::Comment,
+            Some("Section 3 is unclear."),
+            &[],
+            0,
+        )
+        .unwrap();
+    store
+        .start_review("share-assign-1", &git_blob_sha(MEMO), None)
+        .unwrap();
+    store
+        .finish_review(
+            "share-assign-1",
+            &PostedOwnerDocReview {
+                github_review_id: Some(8),
+                github_review_url: "https://github.com/acme/widgets/pull/12#pullrequestreview-8"
+                    .into(),
+                posted_at: None,
+                line_comment_count: 0,
+                file_comment_count: 0,
+                draft_ids: Vec::new(),
+                wake: None,
+            },
+        )
+        .unwrap();
+    let (_, head) = request(&f.app, "GET", &format!("/docs/{id}/head"), None).await;
+    assert_eq!(
+        head["undelivered_review"]["submission_id"], "share-assign-1",
+        "{head}"
+    );
+
+    let (status, body) = request(
+        &f.app,
+        "POST",
+        &format!("/docs/{id}/assign"),
+        Some(json!({"review_id": "share-assign-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let session_id = body["session_id"].as_str().unwrap().to_owned();
+    let (_, head) = request(&f.app, "GET", &format!("/docs/{id}/head"), None).await;
+    assert_eq!(head["agent"]["session_id"], session_id);
+    assert_eq!(head["undelivered_review"], Value::Null);
+    let sessions: Value =
+        serde_json::from_str(&fs::read_to_string(&f.state_file).unwrap()).unwrap();
+    let log_file = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["id"] == session_id.as_str())
+        .unwrap()["log_file"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let log = fs::read_to_string(log_file).unwrap();
+    assert!(
+        log.contains(
+            "[sm review] Your task is Alice Chen's (shared reviewer, not Rajesh) latest review of \
+             \"Decision memo\" on PR #12 in acme/widgets."
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "[sm review] Alice Chen (shared reviewer, not Rajesh) reviewed \"Decision memo\""
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("Rajesh's review"), "{log}");
 }
 
 /// sm#1606: a review nobody was woken for stops waiting once a revision is

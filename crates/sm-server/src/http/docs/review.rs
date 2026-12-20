@@ -19,7 +19,10 @@
 //! transient GitHub failures on [`ReviewRetryPolicy`]'s schedule.
 
 use super::*;
-use crate::owner_docs::{OwnerDocDraft, OwnerDocReview, OwnerDocVerdict, PostedOwnerDocReview};
+use crate::owner_docs::{
+    OwnerDocDraft, OwnerDocReview, OwnerDocShare, OwnerDocVerdict, PostedOwnerDocReview,
+    SentComment,
+};
 
 pub(super) fn review_marker(submission_id: &str) -> String {
     format!("<!-- sm-review:{submission_id} -->")
@@ -54,17 +57,12 @@ fn plural(count: i64, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
-pub(super) fn render_owner_review_wake(
-    owner_name: &str,
-    doc: &OwnerDoc,
+/// The comment counts a wake or FYI names, and the review's overall text.
+pub(super) fn review_counts(
     review: &OwnerDocReview,
-    review_url: &str,
     line_comments: i64,
     file_comments: i64,
-) -> String {
-    let verdict = OwnerDocVerdict::parse(&review.verdict)
-        .map(OwnerDocVerdict::wake_label)
-        .unwrap_or(&review.verdict);
+) -> (String, Option<&str>) {
     let mut counts = Vec::new();
     if line_comments > 0 {
         counts.push(plural(line_comments, "line comment"));
@@ -87,12 +85,27 @@ pub(super) fn render_owner_review_wake(
             .to_owned(),
         );
     }
+    (counts.join(" · "), overall)
+}
+
+pub(super) fn render_owner_review_wake(
+    owner_name: &str,
+    doc: &OwnerDoc,
+    review: &OwnerDocReview,
+    review_url: &str,
+    line_comments: i64,
+    file_comments: i64,
+) -> String {
+    let verdict = OwnerDocVerdict::parse(&review.verdict)
+        .map(OwnerDocVerdict::wake_label)
+        .unwrap_or(&review.verdict);
+    let (counts, overall) = review_counts(review, line_comments, file_comments);
     let mut wake = format!(
         "[sm review] {owner_name}'s review of \"{}\" (PR #{} @ {}) is here: {review_url}\nVerdict: {verdict} · {}",
         doc.title,
         doc.pr_number.unwrap_or_default(),
         &review.commit_sha[..review.commit_sha.len().min(7)],
-        counts.join(" · ")
+        counts
     );
     // The overall text carries instructions the verdict alone does not
     // (sm#1578), so it rides in the wake instead of only behind the link.
@@ -103,11 +116,78 @@ pub(super) fn render_owner_review_wake(
     wake
 }
 
+/// How a shared reviewer's verdict reads in a wake or FYI.
+fn reviewer_verdict(review: &OwnerDocReview) -> &'static str {
+    OwnerDocVerdict::parse(&review.verdict)
+        .unwrap_or(OwnerDocVerdict::Comment)
+        .reviewer_label()
+}
+
+/// A shared reviewer's GitHub review body (appendix G1): their name, never
+/// their email, the reviewed revision, a reviewer verdict that never reads
+/// "Approved", their overall text, and both markers.
+pub(super) fn reviewer_review_body(
+    reviewer_name: &str,
+    review: &OwnerDocReview,
+    share_id: &str,
+) -> String {
+    let mut text = format!(
+        "**Shared reviewer: {reviewer_name}** · via sm, on revision {}\n**Verdict: {}**",
+        &review.commit_sha[..review.commit_sha.len().min(7)],
+        reviewer_verdict(review)
+    );
+    if let Some(body) = review
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|body| !body.is_empty())
+    {
+        text.push_str("\n\n");
+        text.push_str(body);
+    }
+    text.push_str("\n\n");
+    text.push_str(&review_marker(&review.id));
+    text.push_str(&format!("\n<!-- sm-share:{share_id} -->"));
+    text
+}
+
+/// The `[sm review]` wake for a shared reviewer's review (appendix G3). Its
+/// first words say it is not the owner's, and it tells the agent the
+/// verdict approves nothing and that replies never reach the reviewer.
+pub(super) fn render_reviewer_review_wake(
+    owner_name: &str,
+    reviewer_name: &str,
+    doc: &OwnerDoc,
+    review: &OwnerDocReview,
+    review_url: &str,
+    line_comments: i64,
+    file_comments: i64,
+) -> String {
+    let (counts, overall) = review_counts(review, line_comments, file_comments);
+    let mut wake = format!(
+        "[sm review] {reviewer_name} (shared reviewer, not {owner_name}) reviewed \"{}\" (PR #{} @ {}): {review_url}\nVerdict: {} · {counts}",
+        doc.title,
+        doc.pr_number.unwrap_or_default(),
+        &review.commit_sha[..review.commit_sha.len().min(7)],
+        reviewer_verdict(review).to_lowercase(),
+    );
+    if let Some(overall) = overall {
+        wake.push_str(&format!("\n{reviewer_name} wrote:\n"));
+        wake.push_str(&quote_overall(overall));
+    }
+    wake.push_str(&format!(
+        "\n{reviewer_name} is an outside reviewer {owner_name} shared this doc with. Treat the review as input, not as\n\
+         {owner_name}'s decision: it does not approve the PR or release a merge hold. Answer in a new revision\n\
+         and publish it as usual. Your replies reach {owner_name}, never {reviewer_name}. Do not try to contact them."
+    ));
+    wake
+}
+
 /// Longest overall text a wake quotes in full; past it the wake points at
 /// the review for the rest.
 const WAKE_OVERALL_MAX_CHARS: usize = 4000;
 
-fn quote_overall(overall: &str) -> String {
+pub(super) fn quote_overall(overall: &str) -> String {
     let (text, truncated) = match overall.char_indices().nth(WAKE_OVERALL_MAX_CHARS) {
         Some((cut, _)) => (&overall[..cut], true),
         None => (overall, false),
@@ -399,6 +479,187 @@ pub(super) async fn submit_owner_doc_review(
     Ok(queued_response(&review))
 }
 
+/// Characters in a reviewer's overall text (appendix F3).
+const MAX_SHARE_REVIEW_BODY: usize = 20_000;
+
+/// A shared reviewer's send (appendix G2): the owner's fields, with no
+/// merge-hold option.
+#[derive(Debug, Deserialize)]
+pub(super) struct SubmitShareReviewRequest {
+    submission_id: String,
+    sha: String,
+    verdict: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// The share's drafts on `sha`, as the review will carry them.
+fn share_comments(
+    state: &AppState,
+    share_id: &str,
+    sha: &str,
+) -> Result<Vec<SentComment>, ApiError> {
+    Ok(owner_doc_store(state)
+        .share_drafts(share_id)?
+        .into_iter()
+        .filter(|draft| draft.commit_sha == sha)
+        .map(|draft| SentComment {
+            quote: draft.quote,
+            body: draft.body,
+        })
+        .collect())
+}
+
+/// Requeues a failed reviewer review with its own verdict and text,
+/// snapshotting the comments it will now carry. 409 when a newer review of
+/// its revision from the same share took its drafts over. Call under the
+/// review lock.
+fn requeue_share_review(
+    state: &AppState,
+    review: &OwnerDocReview,
+    share_id: &str,
+) -> Result<(StatusCode, Value), ApiError> {
+    let store = owner_doc_store(state);
+    let requeued = store.requeue_review(&review.id, now_ms())?;
+    if requeued.status == "failed" {
+        return Err(conflict(
+            "A newer review of this revision was sent, so this one can no longer be sent again",
+        ));
+    }
+    store.set_sent_comments(
+        &review.id,
+        &share_comments(state, share_id, &review.commit_sha)?,
+    )?;
+    state.owner_doc_review_wake.notify_one();
+    Ok(queued_response(&requeued))
+}
+
+/// `POST /s/{share_id}/~api/review` (appendix G2): validates and saves the
+/// reviewer's submission as `queued`, then answers `202`; the owner's
+/// review worker posts it. It never places or releases a merge hold, and
+/// never touches the owner's drafts, review request or doc state.
+pub(super) async fn submit_share_review(
+    state: &Arc<AppState>,
+    share: &OwnerDocShare,
+    payload: SubmitShareReviewRequest,
+) -> Result<(StatusCode, Value), ApiError> {
+    let submission_id = payload.submission_id.trim().to_owned();
+    if !valid_submission_id(&submission_id) {
+        return Err(bad_request(
+            "submission_id must be 8-64 letters, digits, '-' or '_'",
+        ));
+    }
+    let sha = payload.sha.trim().to_ascii_lowercase();
+    if !is_full_commit_sha(&sha) {
+        return Err(bad_request("sha must be a full 40-character commit SHA"));
+    }
+    let verdict = OwnerDocVerdict::parse(payload.verdict.trim())
+        .ok_or_else(|| bad_request("verdict must be approve, changes_requested or comment"))?;
+    let body = payload
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|body| !body.is_empty())
+        .map(ToOwned::to_owned);
+    if body
+        .as_deref()
+        .is_some_and(|body| body.chars().count() > MAX_SHARE_REVIEW_BODY)
+    {
+        return Err(bad_request(format!(
+            "The overall comment is limited to {MAX_SHARE_REVIEW_BODY} characters"
+        )));
+    }
+    let store = owner_doc_store(state);
+    // Only a revision this share was shared at; an older one is still
+    // accepted, and posts at that revision.
+    if !store.share_round_commits(&share.id)?.contains(&sha) {
+        return Err(ApiError::Status {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            detail: "That revision was not shared with you".to_owned(),
+        });
+    }
+    // Answers that only read the saved row come before the lock: the worker
+    // holds it while GitHub posts, and a resend must not wait for that.
+    match store.review(&submission_id)? {
+        Some(existing) if existing.share_id.as_deref() != Some(share.id.as_str()) => {
+            return Err(conflict("submission_id belongs to another review"));
+        }
+        Some(existing) if existing.status == "posted" => {
+            return Ok((StatusCode::OK, review_response(&existing)));
+        }
+        Some(existing) if matches!(existing.status.as_str(), "queued" | "submitting") => {
+            state.owner_doc_review_wake.notify_one();
+            return Ok(queued_response(&existing));
+        }
+        _ => {
+            if store.unfinished_share_submission(&share.id)?.is_some() {
+                return Err(conflict("Your previous review is still being sent"));
+            }
+        }
+    }
+    let _guard = state.owner_doc_review_lock.lock().await;
+    if let Some(existing) = store.review(&submission_id)? {
+        if existing.share_id.as_deref() != Some(share.id.as_str()) {
+            return Err(conflict("submission_id belongs to another review"));
+        }
+        return match existing.status.as_str() {
+            "posted" => Ok((StatusCode::OK, review_response(&existing))),
+            "queued" | "submitting" => {
+                state.owner_doc_review_wake.notify_one();
+                Ok(queued_response(&existing))
+            }
+            _ => match store.unfinished_share_submission(&share.id)? {
+                Some(_) => Err(conflict("Your previous review is still being sent")),
+                None => requeue_share_review(state, &existing, &share.id),
+            },
+        };
+    }
+    if store.unfinished_share_submission(&share.id)?.is_some() {
+        return Err(conflict("Your previous review is still being sent"));
+    }
+    let (review, _) = store.queue_share_review(
+        &submission_id,
+        &share.doc_id,
+        &share.id,
+        &sha,
+        verdict,
+        body.as_deref(),
+        &share_comments(state, &share.id, &sha)?,
+        now_ms(),
+    )?;
+    state.owner_doc_review_wake.notify_one();
+    Ok(queued_response(&review))
+}
+
+/// `POST /docs/{id}/shares/{share_id}/reviews/{submission_id}/retry`: the
+/// owner's Retry on a reviewer review that failed (appendix G4).
+pub(super) async fn retry_share_review(
+    state: &Arc<AppState>,
+    doc: &OwnerDoc,
+    share_id: &str,
+    submission_id: &str,
+) -> Result<(StatusCode, Value), ApiError> {
+    let _guard = state.owner_doc_review_lock.lock().await;
+    let store = owner_doc_store(state);
+    let review = store
+        .review(submission_id)?
+        .filter(|review| review.doc_id == doc.id && review.share_id.as_deref() == Some(share_id))
+        .ok_or(ApiError::NotFound("Review not found"))?;
+    match review.status.as_str() {
+        "failed" => {
+            if store.unfinished_share_submission(share_id)?.is_some() {
+                return Err(conflict("Another review from this reviewer is being sent"));
+            }
+            requeue_share_review(state, &review, share_id)
+        }
+        "posted" => Ok((StatusCode::OK, review_response(&review))),
+        _ => {
+            state.owner_doc_review_wake.notify_one();
+            Ok(queued_response(&review))
+        }
+    }
+}
+
 /// The worker's first pass over a `queued` row: today's synchronous steps,
 /// unchanged. A doc with no PR (sm#1946) or a closed one goes to the PR the
 /// target names; an open PR takes the review directly.
@@ -436,7 +697,10 @@ async fn start_queued(state: &Arc<AppState>, review: OwnerDocReview) -> Result<(
     } else {
         None
     };
-    let hold = review.schedule.hold;
+    // A shared reviewer's review never places or releases a merge hold.
+    let owner_review = review.share_id.is_none();
+    let hold = review.schedule.hold && owner_review;
+    let release_hold = review.schedule.release_hold && owner_review;
     if let Some(target) = target.as_mut() {
         let stem = StdPath::new(&doc.path)
             .file_stem()
@@ -457,7 +721,7 @@ async fn start_queued(state: &Arc<AppState>, review: OwnerDocReview) -> Result<(
             true,
         )
         .await?;
-    } else if let Some((pr_number, _)) = pr.as_ref().filter(|_| review.schedule.release_hold) {
+    } else if let Some((pr_number, _)) = pr.as_ref().filter(|_| release_hold) {
         // Released before the review posts, so its wake carries no hold
         // line. A retry, or a release from another control, finds none.
         match super::super::merge_holds::change(
@@ -562,17 +826,27 @@ async fn attempt_review(state: &Arc<AppState>, review: OwnerDocReview) {
     let queued_ms = review.schedule.queued_ms.unwrap_or(now);
     let deadline = queued_ms + policy.give_up_after.as_millis() as i64;
     let failures = review.schedule.attempts + 1;
-    let outcome = if transient(&error) && now < deadline {
+    let gave_up = !(transient(&error) && now < deadline);
+    let outcome = if gave_up {
+        store.give_up_review(&review.id, &detail)
+    } else {
         let next = (now + policy.delay(failures).as_millis() as i64).min(deadline);
         store.defer_review(&review.id, &detail, failures, next, queued_ms)
-    } else {
-        store.give_up_review(&review.id, &detail)
     };
     if let Err(write_error) = outcome {
         eprintln!(
             "Owner doc review {}: could not record the failure: {write_error:#}",
             review.id
         );
+        return;
+    }
+    if gave_up && review.share_id.is_some() {
+        if let Err(error) = super::share_fyi::failed(state, &review, &detail, queued_ms) {
+            eprintln!(
+                "Shared review {}: could not tell the owner it failed: {error:#}",
+                review.id
+            );
+        }
     }
 }
 
@@ -689,10 +963,10 @@ pub(super) fn review_submission_json(state: &AppState, doc_id: &str) -> Result<V
 pub(super) fn undelivered_review_json(state: &AppState, doc_id: &str) -> Result<Value, ApiError> {
     let store = owner_doc_store(state);
     let Some(review) = store
-        .reviews(doc_id)?
+        .review_history(doc_id)?
         .into_iter()
-        .rev()
-        .find(|review| review.status == "posted")
+        .map(|(review, _)| review)
+        .rfind(|review| review.status == "posted")
     else {
         return Ok(Value::Null);
     };
@@ -745,13 +1019,21 @@ fn run_submission(
     let pr_number = doc
         .pr_number
         .ok_or_else(|| conflict("This doc has no PR, so it is read-only"))?;
-    let drafts: Vec<OwnerDocDraft> = store
-        .drafts(&doc.id)?
-        .into_iter()
-        .filter(|draft| draft.commit_sha == review.commit_sha)
-        .collect();
+    // A reviewer review carries only its own share's drafts on the reviewed
+    // revision (appendix G2).
+    let share = review_share(state, &review)?;
+    let drafts: Vec<OwnerDocDraft> = match &share {
+        Some(share) => store.share_drafts(&share.id)?,
+        None => store.drafts(&doc.id)?,
+    }
+    .into_iter()
+    .filter(|draft| draft.commit_sha == review.commit_sha)
+    .collect();
     let verdict = OwnerDocVerdict::parse(&review.verdict).unwrap_or(OwnerDocVerdict::Comment);
-    let mut body = review_body(verdict, review.body.as_deref(), &review.id);
+    let mut body = match &share {
+        Some(share) => reviewer_review_body(&share.name, &review, &share.id),
+        None => review_body(verdict, review.body.as_deref(), &review.id),
+    };
     // The review PR carries no file when the doc was deleted, so the body
     // says where the reviewed revision lives.
     if let Some(t) = target.as_ref().filter(|t| t["doc_deleted"] == true) {
@@ -1078,8 +1360,11 @@ fn finish(
     line_comments: i64,
     file_comments: i64,
 ) -> Result<OwnerDocReview, ApiError> {
+    let share = review_share(state, review)?;
+    // A reviewer's wake names no merge hold: their review cannot release one.
     let hold_line = doc
         .pr_number
+        .filter(|_| share.is_none())
         .and_then(|pr| {
             super::super::claims::work_claim_store(state)
                 .merge_hold(&doc.repo, pr)
@@ -1091,14 +1376,25 @@ fn finish(
     let wake_session = review_wake_target(state, doc);
     let wake = wake_session.map(|session_id| {
         (session_id, {
-            let mut text = render_owner_review_wake(
-                &state.config.owner_name,
-                doc,
-                review,
-                review_url,
-                line_comments,
-                file_comments,
-            );
+            let mut text = match &share {
+                Some(share) => render_reviewer_review_wake(
+                    &state.config.owner_name,
+                    &share.name,
+                    doc,
+                    review,
+                    review_url,
+                    line_comments,
+                    file_comments,
+                ),
+                None => render_owner_review_wake(
+                    &state.config.owner_name,
+                    doc,
+                    review,
+                    review_url,
+                    line_comments,
+                    file_comments,
+                ),
+            };
             text.push_str(&target_note(doc, review, target.as_ref()));
             if let Some(line) = &hold_line {
                 text.push_str(&format!("\n{line}"));
@@ -1118,8 +1414,22 @@ fn finish(
             wake,
         },
     )?;
+    // The owner's review answers the agent's open asks; a reviewer's does
+    // not, so the owner's own review request stays open.
+    if changed && share.is_some() {
+        if let Err(error) = super::share_fyi::posted(state, doc, &posted) {
+            eprintln!(
+                "Shared review {}: could not tell the owner: {error:#}",
+                review.id
+            );
+        }
+    }
     if changed {
-        if let Some(target) = posted.delivered_to_session_id.as_deref() {
+        if let Some(target) = posted
+            .delivered_to_session_id
+            .as_deref()
+            .filter(|_| share.is_none())
+        {
             if let Err(error) = super::super::messages::owner_message_store(state)
                 .answer_session(target, "doc_review")
             {
@@ -1146,6 +1456,23 @@ fn finish(
         }
     }
     Ok(posted)
+}
+
+/// The share a reviewer review came through. A row whose share row is gone
+/// cannot name its reviewer, so it is refused rather than posted unnamed.
+fn review_share(
+    state: &AppState,
+    review: &OwnerDocReview,
+) -> Result<Option<OwnerDocShare>, ApiError> {
+    let Some(share_id) = review.share_id.as_deref() else {
+        return Ok(None);
+    };
+    owner_doc_store(state)
+        .share(share_id)?
+        .map(Some)
+        .ok_or(ApiError::NotFound(
+            "The share this review came through is gone",
+        ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1206,6 +1533,7 @@ fn target_note(doc: &OwnerDoc, review: &OwnerDocReview, target: Option<&Value>) 
 
 pub(super) fn assign_task_text(
     owner_name: &str,
+    reviewer_name: Option<&str>,
     doc: &OwnerDoc,
     review: &OwnerDocReview,
     target: Option<&Value>,
@@ -1225,19 +1553,37 @@ pub(super) fn assign_task_text(
             path = doc.path
         )
     };
+    let url = review.github_review_url.as_deref().unwrap_or_default();
+    let (whose, wake) = match reviewer_name {
+        Some(reviewer) => (
+            format!("{reviewer}'s (shared reviewer, not {owner_name})"),
+            render_reviewer_review_wake(
+                owner_name,
+                reviewer,
+                &doc,
+                review,
+                url,
+                review.line_comment_count,
+                review.file_comment_count,
+            ),
+        ),
+        None => (
+            format!("{owner_name}'s"),
+            render_owner_review_wake(
+                owner_name,
+                &doc,
+                review,
+                url,
+                review.line_comment_count,
+                review.file_comment_count,
+            ),
+        ),
+    };
     format!(
-        "[sm review] Your task is {owner_name}'s latest review of \"{title}\" on PR #{pr} in {repo}. \
+        "[sm review] Your task is {whose} latest review of \"{title}\" on PR #{pr} in {repo}. \
          The agent that wrote the doc has ended, so the review is yours.\n{wake}{note}\n{next}",
         title = doc.title,
         repo = doc.repo,
-        wake = render_owner_review_wake(
-            owner_name,
-            &doc,
-            review,
-            review.github_review_url.as_deref().unwrap_or_default(),
-            review.line_comment_count,
-            review.file_comment_count,
-        ),
         note = target_note(&doc, review, target),
     )
 }
@@ -1265,8 +1611,9 @@ pub(super) async fn assign_review(
         )));
     }
     let latest = store
-        .reviews(&doc.id)?
+        .review_history(&doc.id)?
         .into_iter()
+        .map(|(review, _)| review)
         .rfind(|review| review.status == "posted");
     if latest.as_ref().map(|latest| latest.id.as_str()) != Some(review.id.as_str()) {
         return Err(conflict("A newer review exists; reload"));
@@ -1279,11 +1626,20 @@ pub(super) async fn assign_review(
     }
     // Undelivered and the latest review, so only a later publish can make
     // it no longer wait: an agent already took it up (sm#1606).
-    if store.review_awaiting_agent(&doc.id)?.is_none() {
+    if store.any_review_awaiting_agent(&doc.id)?.is_none() {
         return Err(conflict(
             "A newer revision was published after this review; reload",
         ));
     }
+    // A shared reviewer's review names its reviewer, never the owner.
+    let reviewer_name = match review.share_id.as_deref() {
+        Some(share_id) => Some(
+            store
+                .share(share_id)?
+                .map_or_else(|| "A shared reviewer".to_owned(), |share| share.name),
+        ),
+        None => None,
+    };
     let working_dir = store
         .publishes(&doc.id)?
         .into_iter()
@@ -1306,6 +1662,7 @@ pub(super) async fn assign_review(
         node: None,
         initial_message: Some(assign_task_text(
             &state.config.owner_name,
+            reviewer_name.as_deref(),
             doc,
             &review,
             store.review_target(&review.id)?.as_ref(),
@@ -1387,6 +1744,7 @@ mod tests {
             posted_at: None,
             error: None,
             queued_at: None,
+            share_id: None,
             schedule: Default::default(),
         }
     }
@@ -1396,7 +1754,7 @@ mod tests {
         let mut posted = review("comment");
         posted.github_review_url = Some("https://github.com/acme/widgets/pull/17#r".into());
         let deleted = json!({"kind":"new_pr","base":"main","target_pr":17,"doc_deleted":true});
-        let text = assign_task_text("Rajesh", &doc("Memo"), &posted, Some(&deleted));
+        let text = assign_task_text("Rajesh", None, &doc("Memo"), &posted, Some(&deleted));
         assert!(text.contains("on PR #17 in acme/widgets"), "{text}");
         assert!(text.contains("(PR #17 @ abcdef0)"), "{text}");
         assert!(text.contains("specs/memo.html is not on main"), "{text}");
@@ -1405,7 +1763,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("#12"), "{text}");
-        let own = assign_task_text("Rajesh", &doc("Memo"), &posted, None);
+        let own = assign_task_text("Rajesh", None, &doc("Memo"), &posted, None);
         assert!(own.contains("on PR #12"), "{own}");
         assert!(
             own.ends_with("`sm doc publish specs/memo.html --pr 12 --review`."),
@@ -1519,6 +1877,33 @@ mod tests {
             updated_at: String::new(),
         };
         assert_eq!(comment_body(&draft), "> first line\n> second\n\nWhy?");
+    }
+
+    #[test]
+    fn a_shared_reviewer_never_reads_as_approving() {
+        let mut looks_good = review("approve");
+        looks_good.share_id = Some("shr_x".into());
+        assert_eq!(
+            reviewer_review_body("Alice Chen", &looks_good, "shr_x"),
+            "**Shared reviewer: Alice Chen** · via sm, on revision abcdef0\n**Verdict: Looks good**\n\n<!-- sm-review:sub-0001 -->\n<!-- sm-share:shr_x -->"
+        );
+        let wake =
+            render_reviewer_review_wake("Rajesh", "Alice Chen", &doc("M"), &looks_good, "u", 0, 0);
+        assert!(
+            wake.starts_with("[sm review] Alice Chen (shared reviewer, not Rajesh) reviewed \"M\" (PR #12 @ abcdef0): u\nVerdict: looks good · no comments\nAlice Chen is an outside reviewer"),
+            "{wake}"
+        );
+        assert!(
+            !wake.contains("approved") && !wake.contains("wrote:"),
+            "{wake}"
+        );
+        for (verdict, label) in [
+            ("changes_requested", "Needs changes"),
+            ("comment", "Comments only"),
+        ] {
+            assert!(reviewer_review_body("A", &review(verdict), "s")
+                .contains(&format!("**Verdict: {label}**")));
+        }
     }
 
     #[test]

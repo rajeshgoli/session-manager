@@ -840,6 +840,10 @@ fn review_line(review: &Value) -> String {
         status,
         json_string(review, "submitted_at")
     );
+    // A shared reviewer's review, not the owner's (sm#2865).
+    if let Some(name) = review["reviewer_name"].as_str() {
+        line.push_str(&format!("  by {name} (shared)"));
+    }
     if status == "posted" {
         line.push_str(&format!(
             "  {} line / {} file comments  {}",
