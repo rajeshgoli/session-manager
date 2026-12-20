@@ -1609,7 +1609,7 @@ async fn view_doc_response_with_cache_mode(
     };
     let summary = store.summary(&doc.id)?;
     let undelivered = store
-        .review_awaiting_agent(&doc.id)?
+        .any_review_awaiting_agent(&doc.id)?
         .map(|review| json!({"id": review.id, "url": review.github_review_url}));
     let config = json!({
         "docId": doc.id,

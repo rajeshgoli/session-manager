@@ -578,6 +578,25 @@ pub(super) async fn submit_share_review(
             detail: "That revision was not shared with you".to_owned(),
         });
     }
+    // Answers that only read the saved row come before the lock: the worker
+    // holds it while GitHub posts, and a resend must not wait for that.
+    match store.review(&submission_id)? {
+        Some(existing) if existing.share_id.as_deref() != Some(share.id.as_str()) => {
+            return Err(conflict("submission_id belongs to another review"));
+        }
+        Some(existing) if existing.status == "posted" => {
+            return Ok((StatusCode::OK, review_response(&existing)));
+        }
+        Some(existing) if matches!(existing.status.as_str(), "queued" | "submitting") => {
+            state.owner_doc_review_wake.notify_one();
+            return Ok(queued_response(&existing));
+        }
+        _ => {
+            if store.unfinished_share_submission(&share.id)?.is_some() {
+                return Err(conflict("Your previous review is still being sent"));
+            }
+        }
+    }
     let _guard = state.owner_doc_review_lock.lock().await;
     if let Some(existing) = store.review(&submission_id)? {
         if existing.share_id.as_deref() != Some(share.id.as_str()) {
@@ -944,10 +963,10 @@ pub(super) fn review_submission_json(state: &AppState, doc_id: &str) -> Result<V
 pub(super) fn undelivered_review_json(state: &AppState, doc_id: &str) -> Result<Value, ApiError> {
     let store = owner_doc_store(state);
     let Some(review) = store
-        .reviews(doc_id)?
+        .review_history(doc_id)?
         .into_iter()
-        .rev()
-        .find(|review| review.status == "posted")
+        .map(|(review, _)| review)
+        .rfind(|review| review.status == "posted")
     else {
         return Ok(Value::Null);
     };
@@ -1514,6 +1533,7 @@ fn target_note(doc: &OwnerDoc, review: &OwnerDocReview, target: Option<&Value>) 
 
 pub(super) fn assign_task_text(
     owner_name: &str,
+    reviewer_name: Option<&str>,
     doc: &OwnerDoc,
     review: &OwnerDocReview,
     target: Option<&Value>,
@@ -1533,19 +1553,37 @@ pub(super) fn assign_task_text(
             path = doc.path
         )
     };
+    let url = review.github_review_url.as_deref().unwrap_or_default();
+    let (whose, wake) = match reviewer_name {
+        Some(reviewer) => (
+            format!("{reviewer}'s (shared reviewer, not {owner_name})"),
+            render_reviewer_review_wake(
+                owner_name,
+                reviewer,
+                &doc,
+                review,
+                url,
+                review.line_comment_count,
+                review.file_comment_count,
+            ),
+        ),
+        None => (
+            format!("{owner_name}'s"),
+            render_owner_review_wake(
+                owner_name,
+                &doc,
+                review,
+                url,
+                review.line_comment_count,
+                review.file_comment_count,
+            ),
+        ),
+    };
     format!(
-        "[sm review] Your task is {owner_name}'s latest review of \"{title}\" on PR #{pr} in {repo}. \
+        "[sm review] Your task is {whose} latest review of \"{title}\" on PR #{pr} in {repo}. \
          The agent that wrote the doc has ended, so the review is yours.\n{wake}{note}\n{next}",
         title = doc.title,
         repo = doc.repo,
-        wake = render_owner_review_wake(
-            owner_name,
-            &doc,
-            review,
-            review.github_review_url.as_deref().unwrap_or_default(),
-            review.line_comment_count,
-            review.file_comment_count,
-        ),
         note = target_note(&doc, review, target),
     )
 }
@@ -1573,8 +1611,9 @@ pub(super) async fn assign_review(
         )));
     }
     let latest = store
-        .reviews(&doc.id)?
+        .review_history(&doc.id)?
         .into_iter()
+        .map(|(review, _)| review)
         .rfind(|review| review.status == "posted");
     if latest.as_ref().map(|latest| latest.id.as_str()) != Some(review.id.as_str()) {
         return Err(conflict("A newer review exists; reload"));
@@ -1587,11 +1626,20 @@ pub(super) async fn assign_review(
     }
     // Undelivered and the latest review, so only a later publish can make
     // it no longer wait: an agent already took it up (sm#1606).
-    if store.review_awaiting_agent(&doc.id)?.is_none() {
+    if store.any_review_awaiting_agent(&doc.id)?.is_none() {
         return Err(conflict(
             "A newer revision was published after this review; reload",
         ));
     }
+    // A shared reviewer's review names its reviewer, never the owner.
+    let reviewer_name = match review.share_id.as_deref() {
+        Some(share_id) => Some(
+            store
+                .share(share_id)?
+                .map_or_else(|| "A shared reviewer".to_owned(), |share| share.name),
+        ),
+        None => None,
+    };
     let working_dir = store
         .publishes(&doc.id)?
         .into_iter()
@@ -1614,6 +1662,7 @@ pub(super) async fn assign_review(
         node: None,
         initial_message: Some(assign_task_text(
             &state.config.owner_name,
+            reviewer_name.as_deref(),
             doc,
             &review,
             store.review_target(&review.id)?.as_ref(),
@@ -1705,7 +1754,7 @@ mod tests {
         let mut posted = review("comment");
         posted.github_review_url = Some("https://github.com/acme/widgets/pull/17#r".into());
         let deleted = json!({"kind":"new_pr","base":"main","target_pr":17,"doc_deleted":true});
-        let text = assign_task_text("Rajesh", &doc("Memo"), &posted, Some(&deleted));
+        let text = assign_task_text("Rajesh", None, &doc("Memo"), &posted, Some(&deleted));
         assert!(text.contains("on PR #17 in acme/widgets"), "{text}");
         assert!(text.contains("(PR #17 @ abcdef0)"), "{text}");
         assert!(text.contains("specs/memo.html is not on main"), "{text}");
@@ -1714,7 +1763,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("#12"), "{text}");
-        let own = assign_task_text("Rajesh", &doc("Memo"), &posted, None);
+        let own = assign_task_text("Rajesh", None, &doc("Memo"), &posted, None);
         assert!(own.contains("on PR #12"), "{own}");
         assert!(
             own.ends_with("`sm doc publish specs/memo.html --pr 12 --review`."),

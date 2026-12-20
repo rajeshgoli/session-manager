@@ -983,7 +983,7 @@ impl OwnerDocStore {
             return Ok(None);
         };
         Ok(conn.query_row("SELECT r.assigned_session_id FROM owner_doc_reviews r JOIN owner_docs d ON d.id = r.doc_id
-            WHERE r.doc_id = ?1 AND r.share_id IS NULL AND r.assigned_session_id IS NOT NULL AND r.assigned_pr_number IS d.pr_number
+            WHERE r.doc_id = ?1 AND r.assigned_session_id IS NOT NULL AND r.assigned_pr_number IS d.pr_number
             ORDER BY r.submitted_at DESC, r.rowid DESC LIMIT 1", params![doc_id], |r|r.get(0)).optional()?)
     }
 
@@ -1719,6 +1719,26 @@ impl OwnerDocStore {
         Ok(self
             .reviews(doc_id)?
             .into_iter()
+            .rfind(|review| review.status == "posted")
+            .filter(|review| {
+                review_awaits_agent(
+                    review.delivered_to_session_id.is_some(),
+                    review.posted_at.as_deref().unwrap_or(&review.submitted_at),
+                    latest_publish
+                        .as_ref()
+                        .map(|publish| publish.published_at.as_str()),
+                )
+            }))
+    }
+
+    /// As `review_awaiting_agent`, over owner and shared reviewers' reviews
+    /// alike: what the Document page's Assign delivers.
+    pub fn any_review_awaiting_agent(&self, doc_id: &str) -> Result<Option<OwnerDocReview>> {
+        let latest_publish = self.publishes(doc_id)?.pop();
+        Ok(self
+            .review_history(doc_id)?
+            .into_iter()
+            .map(|(review, _)| review)
             .rfind(|review| review.status == "posted")
             .filter(|review| {
                 review_awaits_agent(
