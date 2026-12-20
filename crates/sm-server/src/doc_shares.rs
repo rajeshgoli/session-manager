@@ -368,12 +368,11 @@ pub fn reconcile(
     api: &dyn ShareAccessApi,
     now: OffsetDateTime,
 ) -> Result<ReconcileOutcome> {
-    let (desired, policy_written) = {
-        let _lock = lock_policy();
-        let desired = desired_emails(config, store, now)?;
-        let written = write_desired_locked(api, &desired)?;
-        (desired, written)
-    };
+    // Seat release stays under the lock: a share created or renewed in
+    // between would otherwise lose its seat and get marked released.
+    let _lock = lock_policy();
+    let desired = desired_emails(config, store, now)?;
+    let policy_written = write_desired_locked(api, &desired)?;
     let seats_released = release_seats(store, api, &desired, now);
     Ok(ReconcileOutcome {
         policy_written,
@@ -387,7 +386,8 @@ static SEAT_REFUSAL_LOGGED_DAY: AtomicI64 = AtomicI64::new(-1);
 /// Appendix C4: for each email that left the desired set and still has a
 /// share without `seat_released_at`, remove that Access user's seat. A
 /// token without the permission is logged once a day and left; the share
-/// is already dead at the origin. Returns the emails released.
+/// is already dead at the origin. Returns the emails released. Caller
+/// holds `POLICY_LOCK`.
 pub fn release_seats(
     store: &OwnerDocStore,
     api: &dyn ShareAccessApi,
