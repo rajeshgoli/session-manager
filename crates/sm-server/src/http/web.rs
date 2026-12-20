@@ -312,7 +312,8 @@ mod tests {
         // add ~4.6 KiB.
         // Installed local model picker and on-demand switching (#2831).
         // Main at c64b182 uses 587,061 bytes. Muse (#2852) adds 36 bytes.
-        const BUDGET: usize = 574 * 1024;
+        // The owner Share panel on the Document page (#2870) adds ~16.3 KiB.
+        const BUDGET: usize = 590 * 1024;
         assert!(
             own <= BUDGET,
             "own JS is {own} bytes (budget {BUDGET}); assets: {:?}",
