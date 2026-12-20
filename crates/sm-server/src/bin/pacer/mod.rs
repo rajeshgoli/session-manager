@@ -348,6 +348,19 @@ fn plan_lines(account: &Value) -> Vec<String> {
                 "behind, filling lanes"
             }
         ));
+        if let Some(projected) = burn.get("projected_percent").and_then(Value::as_f64) {
+            let room = burn
+                .get("room_for_launches")
+                .and_then(Value::as_u64)
+                .map(|room| format!("; room for {room} more launch(es)"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  climbing {:.1} pts/h: {projected:.1}% in {:.0} min, line then {:.1}%{room}",
+                number("climb_points_per_hour"),
+                sm_server::quota_pacer::BURN_BY_LOOKAHEAD_HOURS * 60.0,
+                number("lookahead_schedule_percent"),
+            ));
+        }
     }
     for window in account["windows"].as_array().into_iter().flatten() {
         let number = |key: &str| window[key].as_f64().unwrap_or(0.0);
