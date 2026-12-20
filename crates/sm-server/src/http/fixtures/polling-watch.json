@@ -53,6 +53,7 @@
           "reader_path": "/docs/widgets/docs/memo-000.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 000"
         },
@@ -66,6 +67,7 @@
           "reader_path": "/docs/widgets/docs/memo-001.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 001"
         },
@@ -79,6 +81,7 @@
           "reader_path": "/docs/widgets/docs/memo-002.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 002"
         },
@@ -92,6 +95,7 @@
           "reader_path": "/docs/widgets/docs/memo-003.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 003"
         },
@@ -105,6 +109,7 @@
           "reader_path": "/docs/widgets/docs/memo-004.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 004"
         },
@@ -118,6 +123,7 @@
           "reader_path": "/docs/widgets/docs/memo-005.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 005"
         },
@@ -131,6 +137,7 @@
           "reader_path": "/docs/widgets/docs/memo-006.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 006"
         },
@@ -144,6 +151,7 @@
           "reader_path": "/docs/widgets/docs/memo-007.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 007"
         },
@@ -157,6 +165,7 @@
           "reader_path": "/docs/widgets/docs/memo-008.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 008"
         },
@@ -170,6 +179,7 @@
           "reader_path": "/docs/widgets/docs/memo-009.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 009"
         },
@@ -183,6 +193,7 @@
           "reader_path": "/docs/widgets/docs/memo-010.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 010"
         },
@@ -196,6 +207,7 @@
           "reader_path": "/docs/widgets/docs/memo-011.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 011"
         },
@@ -209,6 +221,7 @@
           "reader_path": "/docs/widgets/docs/memo-012.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 012"
         },
@@ -222,6 +235,7 @@
           "reader_path": "/docs/widgets/docs/memo-013.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 013"
         },
@@ -235,6 +249,7 @@
           "reader_path": "/docs/widgets/docs/memo-014.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 014"
         },
@@ -248,6 +263,7 @@
           "reader_path": "/docs/widgets/docs/memo-015.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 015"
         },
@@ -261,6 +277,7 @@
           "reader_path": "/docs/widgets/docs/memo-016.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 016"
         },
@@ -274,6 +291,7 @@
           "reader_path": "/docs/widgets/docs/memo-017.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 017"
         },
@@ -287,6 +305,7 @@
           "reader_path": "/docs/widgets/docs/memo-018.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 018"
         },
@@ -300,6 +319,7 @@
           "reader_path": "/docs/widgets/docs/memo-019.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 019"
         },
@@ -313,6 +333,7 @@
           "reader_path": "/docs/widgets/docs/memo-020.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 020"
         },
@@ -326,6 +347,7 @@
           "reader_path": "/docs/widgets/docs/memo-021.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 021"
         },
@@ -339,6 +361,7 @@
           "reader_path": "/docs/widgets/docs/memo-022.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 022"
         },
@@ -352,6 +375,7 @@
           "reader_path": "/docs/widgets/docs/memo-023.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 023"
         },
@@ -365,6 +389,7 @@
           "reader_path": "/docs/widgets/docs/memo-024.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 024"
         },
@@ -378,6 +403,7 @@
           "reader_path": "/docs/widgets/docs/memo-025.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 025"
         },
@@ -391,6 +417,7 @@
           "reader_path": "/docs/widgets/docs/memo-026.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 026"
         },
@@ -404,6 +431,7 @@
           "reader_path": "/docs/widgets/docs/memo-027.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 027"
         },
@@ -417,6 +445,7 @@
           "reader_path": "/docs/widgets/docs/memo-028.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 028"
         },
@@ -430,6 +459,7 @@
           "reader_path": "/docs/widgets/docs/memo-029.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 029"
         },
@@ -443,6 +473,7 @@
           "reader_path": "/docs/widgets/docs/memo-030.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 030"
         },
@@ -456,6 +487,7 @@
           "reader_path": "/docs/widgets/docs/memo-031.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 031"
         },
@@ -469,6 +501,7 @@
           "reader_path": "/docs/widgets/docs/memo-032.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 032"
         },
@@ -482,6 +515,7 @@
           "reader_path": "/docs/widgets/docs/memo-033.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 033"
         },
@@ -495,6 +529,7 @@
           "reader_path": "/docs/widgets/docs/memo-034.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 034"
         },
@@ -508,6 +543,7 @@
           "reader_path": "/docs/widgets/docs/memo-035.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 035"
         },
@@ -521,6 +557,7 @@
           "reader_path": "/docs/widgets/docs/memo-036.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 036"
         },
@@ -534,6 +571,7 @@
           "reader_path": "/docs/widgets/docs/memo-037.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 037"
         },
@@ -547,6 +585,7 @@
           "reader_path": "/docs/widgets/docs/memo-038.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 038"
         },
@@ -560,6 +599,7 @@
           "reader_path": "/docs/widgets/docs/memo-039.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 039"
         },
@@ -573,6 +613,7 @@
           "reader_path": "/docs/widgets/docs/memo-040.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 040"
         },
@@ -586,6 +627,7 @@
           "reader_path": "/docs/widgets/docs/memo-041.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 041"
         },
@@ -599,6 +641,7 @@
           "reader_path": "/docs/widgets/docs/memo-042.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 042"
         },
@@ -612,6 +655,7 @@
           "reader_path": "/docs/widgets/docs/memo-043.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 043"
         },
@@ -625,6 +669,7 @@
           "reader_path": "/docs/widgets/docs/memo-044.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 044"
         },
@@ -638,6 +683,7 @@
           "reader_path": "/docs/widgets/docs/memo-045.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 045"
         },
@@ -651,6 +697,7 @@
           "reader_path": "/docs/widgets/docs/memo-046.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 046"
         },
@@ -664,6 +711,7 @@
           "reader_path": "/docs/widgets/docs/memo-047.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 047"
         },
@@ -677,6 +725,7 @@
           "reader_path": "/docs/widgets/docs/memo-048.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 048"
         },
@@ -690,6 +739,7 @@
           "reader_path": "/docs/widgets/docs/memo-049.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 049"
         },
@@ -703,6 +753,7 @@
           "reader_path": "/docs/widgets/docs/memo-050.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 050"
         },
@@ -716,6 +767,7 @@
           "reader_path": "/docs/widgets/docs/memo-051.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 051"
         },
@@ -729,6 +781,7 @@
           "reader_path": "/docs/widgets/docs/memo-052.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 052"
         },
@@ -742,6 +795,7 @@
           "reader_path": "/docs/widgets/docs/memo-053.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 053"
         },
@@ -755,6 +809,7 @@
           "reader_path": "/docs/widgets/docs/memo-054.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 054"
         },
@@ -768,6 +823,7 @@
           "reader_path": "/docs/widgets/docs/memo-055.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 055"
         },
@@ -781,6 +837,7 @@
           "reader_path": "/docs/widgets/docs/memo-056.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 056"
         },
@@ -794,6 +851,7 @@
           "reader_path": "/docs/widgets/docs/memo-057.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 057"
         },
@@ -807,6 +865,7 @@
           "reader_path": "/docs/widgets/docs/memo-058.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 058"
         },
@@ -820,6 +879,7 @@
           "reader_path": "/docs/widgets/docs/memo-059.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 059"
         },
@@ -833,6 +893,7 @@
           "reader_path": "/docs/widgets/docs/memo-060.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 060"
         },
@@ -846,6 +907,7 @@
           "reader_path": "/docs/widgets/docs/memo-061.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 061"
         },
@@ -859,6 +921,7 @@
           "reader_path": "/docs/widgets/docs/memo-062.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 062"
         },
@@ -872,6 +935,7 @@
           "reader_path": "/docs/widgets/docs/memo-063.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 063"
         },
@@ -885,6 +949,7 @@
           "reader_path": "/docs/widgets/docs/memo-064.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 064"
         },
@@ -898,6 +963,7 @@
           "reader_path": "/docs/widgets/docs/memo-065.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 065"
         },
@@ -911,6 +977,7 @@
           "reader_path": "/docs/widgets/docs/memo-066.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 066"
         },
@@ -924,6 +991,7 @@
           "reader_path": "/docs/widgets/docs/memo-067.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 067"
         },
@@ -937,6 +1005,7 @@
           "reader_path": "/docs/widgets/docs/memo-068.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 068"
         },
@@ -950,6 +1019,7 @@
           "reader_path": "/docs/widgets/docs/memo-069.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 069"
         },
@@ -963,6 +1033,7 @@
           "reader_path": "/docs/widgets/docs/memo-070.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 070"
         },
@@ -976,6 +1047,7 @@
           "reader_path": "/docs/widgets/docs/memo-071.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 071"
         },
@@ -989,6 +1061,7 @@
           "reader_path": "/docs/widgets/docs/memo-072.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 072"
         },
@@ -1002,6 +1075,7 @@
           "reader_path": "/docs/widgets/docs/memo-073.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 073"
         },
@@ -1015,6 +1089,7 @@
           "reader_path": "/docs/widgets/docs/memo-074.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 074"
         },
@@ -1028,6 +1103,7 @@
           "reader_path": "/docs/widgets/docs/memo-075.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 075"
         },
@@ -1041,6 +1117,7 @@
           "reader_path": "/docs/widgets/docs/memo-076.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 076"
         },
@@ -1054,6 +1131,7 @@
           "reader_path": "/docs/widgets/docs/memo-077.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 077"
         },
@@ -1067,6 +1145,7 @@
           "reader_path": "/docs/widgets/docs/memo-078.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 078"
         },
@@ -1080,6 +1159,7 @@
           "reader_path": "/docs/widgets/docs/memo-079.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 079"
         },
@@ -1093,6 +1173,7 @@
           "reader_path": "/docs/widgets/docs/memo-080.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 080"
         },
@@ -1106,6 +1187,7 @@
           "reader_path": "/docs/widgets/docs/memo-081.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 081"
         },
@@ -1119,6 +1201,7 @@
           "reader_path": "/docs/widgets/docs/memo-082.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 082"
         },
@@ -1132,6 +1215,7 @@
           "reader_path": "/docs/widgets/docs/memo-083.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 083"
         },
@@ -1145,6 +1229,7 @@
           "reader_path": "/docs/widgets/docs/memo-084.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 084"
         },
@@ -1158,6 +1243,7 @@
           "reader_path": "/docs/widgets/docs/memo-085.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 085"
         },
@@ -1171,6 +1257,7 @@
           "reader_path": "/docs/widgets/docs/memo-086.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 086"
         },
@@ -1184,6 +1271,7 @@
           "reader_path": "/docs/widgets/docs/memo-087.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 087"
         },
@@ -1197,6 +1285,7 @@
           "reader_path": "/docs/widgets/docs/memo-088.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 088"
         },
@@ -1210,6 +1299,7 @@
           "reader_path": "/docs/widgets/docs/memo-089.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 089"
         },
@@ -1223,6 +1313,7 @@
           "reader_path": "/docs/widgets/docs/memo-090.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 090"
         },
@@ -1236,6 +1327,7 @@
           "reader_path": "/docs/widgets/docs/memo-091.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 091"
         },
@@ -1249,6 +1341,7 @@
           "reader_path": "/docs/widgets/docs/memo-092.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 092"
         },
@@ -1262,6 +1355,7 @@
           "reader_path": "/docs/widgets/docs/memo-093.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 093"
         },
@@ -1275,6 +1369,7 @@
           "reader_path": "/docs/widgets/docs/memo-094.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 094"
         },
@@ -1288,6 +1383,7 @@
           "reader_path": "/docs/widgets/docs/memo-095.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 095"
         },
@@ -1301,6 +1397,7 @@
           "reader_path": "/docs/widgets/docs/memo-096.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 096"
         },
@@ -1314,6 +1411,7 @@
           "reader_path": "/docs/widgets/docs/memo-097.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 097"
         },
@@ -1327,6 +1425,7 @@
           "reader_path": "/docs/widgets/docs/memo-098.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 098"
         },
@@ -1340,6 +1439,7 @@
           "reader_path": "/docs/widgets/docs/memo-099.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 099"
         },
@@ -1353,6 +1453,7 @@
           "reader_path": "/docs/widgets/docs/memo-100.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 100"
         },
@@ -1366,6 +1467,7 @@
           "reader_path": "/docs/widgets/docs/memo-101.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 101"
         },
@@ -1379,6 +1481,7 @@
           "reader_path": "/docs/widgets/docs/memo-102.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 102"
         },
@@ -1392,6 +1495,7 @@
           "reader_path": "/docs/widgets/docs/memo-103.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 103"
         },
@@ -1405,6 +1509,7 @@
           "reader_path": "/docs/widgets/docs/memo-104.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 104"
         },
@@ -1418,6 +1523,7 @@
           "reader_path": "/docs/widgets/docs/memo-105.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 105"
         },
@@ -1431,6 +1537,7 @@
           "reader_path": "/docs/widgets/docs/memo-106.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 106"
         },
@@ -1444,6 +1551,7 @@
           "reader_path": "/docs/widgets/docs/memo-107.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 107"
         },
@@ -1457,6 +1565,7 @@
           "reader_path": "/docs/widgets/docs/memo-108.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 108"
         },
@@ -1470,6 +1579,7 @@
           "reader_path": "/docs/widgets/docs/memo-109.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 109"
         },
@@ -1483,6 +1593,7 @@
           "reader_path": "/docs/widgets/docs/memo-110.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 110"
         },
@@ -1496,6 +1607,7 @@
           "reader_path": "/docs/widgets/docs/memo-111.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 111"
         },
@@ -1509,6 +1621,7 @@
           "reader_path": "/docs/widgets/docs/memo-112.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 112"
         },
@@ -1522,6 +1635,7 @@
           "reader_path": "/docs/widgets/docs/memo-113.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 113"
         },
@@ -1535,6 +1649,7 @@
           "reader_path": "/docs/widgets/docs/memo-114.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 114"
         },
@@ -1548,6 +1663,7 @@
           "reader_path": "/docs/widgets/docs/memo-115.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 115"
         },
@@ -1561,6 +1677,7 @@
           "reader_path": "/docs/widgets/docs/memo-116.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 116"
         },
@@ -1574,6 +1691,7 @@
           "reader_path": "/docs/widgets/docs/memo-117.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 117"
         },
@@ -1587,6 +1705,7 @@
           "reader_path": "/docs/widgets/docs/memo-118.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 118"
         },
@@ -1600,6 +1719,7 @@
           "reader_path": "/docs/widgets/docs/memo-119.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 119"
         },
@@ -1613,6 +1733,7 @@
           "reader_path": "/docs/widgets/docs/memo-120.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 120"
         },
@@ -1626,6 +1747,7 @@
           "reader_path": "/docs/widgets/docs/memo-121.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 121"
         },
@@ -1639,6 +1761,7 @@
           "reader_path": "/docs/widgets/docs/memo-122.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 122"
         },
@@ -1652,6 +1775,7 @@
           "reader_path": "/docs/widgets/docs/memo-123.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 123"
         },
@@ -1665,6 +1789,7 @@
           "reader_path": "/docs/widgets/docs/memo-124.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 124"
         },
@@ -1678,6 +1803,7 @@
           "reader_path": "/docs/widgets/docs/memo-125.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 125"
         },
@@ -1691,6 +1817,7 @@
           "reader_path": "/docs/widgets/docs/memo-126.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 126"
         },
@@ -1704,6 +1831,7 @@
           "reader_path": "/docs/widgets/docs/memo-127.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 127"
         },
@@ -1717,6 +1845,7 @@
           "reader_path": "/docs/widgets/docs/memo-128.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 128"
         },
@@ -1730,6 +1859,7 @@
           "reader_path": "/docs/widgets/docs/memo-129.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 129"
         },
@@ -1743,6 +1873,7 @@
           "reader_path": "/docs/widgets/docs/memo-130.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 130"
         },
@@ -1756,6 +1887,7 @@
           "reader_path": "/docs/widgets/docs/memo-131.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 131"
         },
@@ -1769,6 +1901,7 @@
           "reader_path": "/docs/widgets/docs/memo-132.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 132"
         },
@@ -1782,6 +1915,7 @@
           "reader_path": "/docs/widgets/docs/memo-133.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 133"
         },
@@ -1795,6 +1929,7 @@
           "reader_path": "/docs/widgets/docs/memo-134.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 134"
         },
@@ -1808,6 +1943,7 @@
           "reader_path": "/docs/widgets/docs/memo-135.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 135"
         },
@@ -1821,6 +1957,7 @@
           "reader_path": "/docs/widgets/docs/memo-136.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 136"
         },
@@ -1834,6 +1971,7 @@
           "reader_path": "/docs/widgets/docs/memo-137.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 137"
         },
@@ -1847,6 +1985,7 @@
           "reader_path": "/docs/widgets/docs/memo-138.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 138"
         },
@@ -1860,6 +1999,7 @@
           "reader_path": "/docs/widgets/docs/memo-139.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 139"
         },
@@ -1873,6 +2013,7 @@
           "reader_path": "/docs/widgets/docs/memo-140.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 140"
         },
@@ -1886,6 +2027,7 @@
           "reader_path": "/docs/widgets/docs/memo-141.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 141"
         },
@@ -1899,6 +2041,7 @@
           "reader_path": "/docs/widgets/docs/memo-142.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 142"
         },
@@ -1912,6 +2055,7 @@
           "reader_path": "/docs/widgets/docs/memo-143.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 143"
         },
@@ -1925,6 +2069,7 @@
           "reader_path": "/docs/widgets/docs/memo-144.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 144"
         },
@@ -1938,6 +2083,7 @@
           "reader_path": "/docs/widgets/docs/memo-145.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 145"
         },
@@ -1951,6 +2097,7 @@
           "reader_path": "/docs/widgets/docs/memo-146.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 146"
         },
@@ -1964,6 +2111,7 @@
           "reader_path": "/docs/widgets/docs/memo-147.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 147"
         },
@@ -1977,6 +2125,7 @@
           "reader_path": "/docs/widgets/docs/memo-148.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 148"
         },
@@ -1990,6 +2139,7 @@
           "reader_path": "/docs/widgets/docs/memo-149.html?version=bbbbbbbbbbbb",
           "repo": "acme/widgets",
           "review_undelivered": true,
+          "shared_with": 0,
           "state": "review_requested",
           "title": "Memo 149"
         }

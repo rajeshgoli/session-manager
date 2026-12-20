@@ -378,6 +378,29 @@ fun DocReaderOverlay(
     var outage by remember(page) { mutableStateOf<ReaderOutage?>(null) }
     val readerLoad = remember(page) { ReaderLoad() }
     val readyAuth = auth?.getOrNull()
+    // The owner Share panel (sm#2865 H): shown once the doc's shares load; hidden when sharing is off.
+    var loads by remember(page) { mutableStateOf(0) }
+    var sharePage by remember(page) { mutableStateOf<DocSharePage?>(null) }
+    var shareListing by remember(page) { mutableStateOf<DocShareListing?>(null) }
+    var shareOpen by remember(page) { mutableStateOf(false) }
+    val shareApi = remember(readyAuth) {
+        readyAuth?.apiClient?.let { client -> DocShareApi(readyAuth.serverUrl, docShareTransport(client, readyAuth.accessToken)) }
+    }
+    LaunchedEffect(loads, shareApi) {
+        val webView = webViewRef ?: return@LaunchedEffect
+        val api = shareApi ?: return@LaunchedEffect
+        val evaluated = kotlinx.coroutines.suspendCancellableCoroutine<String?> { done ->
+            webView.evaluateJavascript(DOC_SHARE_PAGE_SCRIPT) { if (done.isActive) done.resumeWith(Result.success(it)) }
+        }
+        val docPage = docSharePage(evaluated)
+        if (docPage == null) {
+            sharePage = null
+            shareListing = null
+            return@LaunchedEffect
+        }
+        sharePage = docPage
+        shareListing = (api.list(docPage.docId) as? DocShareResult.Ok)?.listing
+    }
     val currentPath = history.lastOrNull()?.let { runCatching { URI(it).rawPath }.getOrNull() }
     // A doc opened from a link has no known title until the page loads.
     val title = if (page.followsPage || page.title.isBlank()) loadedTitle ?: page.title.ifBlank { page.subtitle } else page.title
@@ -440,6 +463,10 @@ fun DocReaderOverlay(
                         }
                     }
                     actions?.invoke()
+                    val shares = shareListing
+                    if (sharePage != null && shares != null) {
+                        DocShareButton(count = shares.shares.count { it.active }, onClick = { shareOpen = true })
+                    }
                     if (readyAuth != null && (currentPath ?: page.path).startsWith("/docs/")) {
                         OutlinedButton(
                             onClick = {
@@ -500,6 +527,7 @@ fun DocReaderOverlay(
                             onLoaded = { pageTitle ->
                                 outage = null
                                 loadedTitle = pageTitle
+                                loads++
                             },
                             onServerDown = { url ->
                                 val failures = outage?.takeIf { it.url == url }?.failures ?: 0
@@ -516,6 +544,11 @@ fun DocReaderOverlay(
                 }
             }
         }
+    }
+    val openShare = sharePage
+    val openListing = shareListing
+    if (shareOpen && openShare != null && openListing != null && shareApi != null) {
+        DocSharePanel(page = openShare, api = shareApi, listing = openListing, onListing = { shareListing = it }, onDismiss = { shareOpen = false })
     }
     askThread?.let { target ->
         ThreadScreen(

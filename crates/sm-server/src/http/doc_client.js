@@ -701,8 +701,11 @@
     for (i = blocks.length - 1; i >= 0; i--) if (collapse(blocks[i].textContent).indexOf(probe) >= 0) return blocks[i];
     return null;
   }
-  function threadParts(t) {
-    var parts = [el('span', { class: 'tag', text: 'You commented' }), el('div', { class: 'b', text: t.comment })];
+  // A review by an outside reviewer (sm#2865 G6) carries share_id and reviewer_name; one
+  // without them is the owner's.
+  function sharedName(r) { return r && r.share_id ? (r.reviewer_name || 'Shared reviewer') : ''; }
+  function threadParts(t, by) {
+    var parts = [el('span', { class: 'tag', text: by ? by + ' commented' : 'You commented' }), el('div', { class: 'b', text: t.comment })];
     t.replies.forEach(function (r) {
       // `html` is the server's sanitized Markdown rendering of the reply.
       var body = el('div', { class: 'md' });
@@ -719,7 +722,7 @@
     S.changedThreads = S.threads.filter(function (t) {
       var quote = collapse(t.quote);
       var block = quote && text.indexOf(quote) >= 0 ? blockForQuote(quote) : null;
-      if (block) bubble(block, 'thread').root.appendChild(el('div', { class: 'card r' }, threadParts(t)));
+      if (block) bubble(block, 'thread').root.appendChild(el('div', { class: 'card r' }, threadParts(t, sharedName(t))));
       return !block;
     });
     renderBanner();
@@ -736,23 +739,27 @@
     return S.history.reduce(function (n, r) { return n + r.comments.length + (r.body ? 1 : 0); }, 0);
   }
   var VERDICTS = { approve: 'Approved', changes_requested: 'Requested changes', comment: 'Commented' };
+  var SHARED_VERDICTS = { approve: 'Looks good', changes_requested: 'Needs changes', comment: 'Comments only' };
   // Newest review first; each comment with the agent's replies and, while its
   // passage is still in this revision, Show.
   function showHistory() {
     closeComposer();
     clear(sheet);
-    sheet.appendChild(el('div', { class: 'row' }, [el('h3', { text: 'Your comments' }), el('span', { class: 'sp' }), el('button', { text: 'Close', onclick: closeSheet })]));
+    var anyShared = S.history.some(function (r) { return !!sharedName(r); });
+    sheet.appendChild(el('div', { class: 'row' }, [el('h3', { text: anyShared ? 'Comments' : 'Your comments' }), el('span', { class: 'sp' }), el('button', { text: 'Close', onclick: closeSheet })]));
     if (!S.history.length) sheet.appendChild(el('div', { class: 'muted', text: 'No posted reviews of this doc yet.' }));
     var text = collapse(document.body ? document.body.textContent : '');
     S.history.slice().reverse().forEach(function (r) {
-      var title = 'Review of ' + revisionName(r.commit_sha) + ' · ' + (r.posted_at || '').slice(0, 16).replace('T', ' ') + ' · ' + (VERDICTS[r.verdict] || r.verdict);
+      var by = sharedName(r);
+      var title = (by ? by + ' (shared) · ' : '') + 'Review of ' + revisionName(r.commit_sha) + ' · ' + (r.posted_at || '').slice(0, 16).replace('T', ' ') + ' · ' +
+        ((by ? SHARED_VERDICTS : VERDICTS)[r.verdict] || r.verdict);
       sheet.appendChild(el('div', { class: 'row' }, [el('strong', { text: title }), el('span', { class: 'sp' }),
         r.url ? el('a', { href: r.url, target: '_blank', rel: 'noopener', text: 'GitHub' }) : null]));
       if (r.body) sheet.appendChild(el('div', { class: 'item' }, [el('span', { class: 'tag', text: 'Overall' }), el('div', { class: 'b', text: r.body })]));
       r.comments.forEach(function (t) {
         var quote = collapse(t.quote);
         var block = quote && text.indexOf(quote) >= 0 ? blockForQuote(quote) : null;
-        var parts = threadParts(t);
+        var parts = threadParts(t, by);
         if (block) parts[parts.length - 1].insertBefore(el('button', { text: 'Show', onclick: function () { closeSheet(); block.scrollIntoView({ block: 'center' }); } }), parts[parts.length - 1].firstChild);
         sheet.appendChild(el('div', { class: 'item' }, [t.quote ? el('div', { class: 'q', text: t.quote }) : null].concat(parts)));
       });

@@ -154,7 +154,7 @@ export function agentDocs(agent, now = Date.now()) {
   return [...(agent?.docs || [])].filter((doc) => doc.reader_path)
     .sort((a, b) => String(b.published_at || '').localeCompare(String(a.published_at || '')))
     .map((doc) => ({ id: doc.id, title: doc.title || doc.name || doc.path, reader: doc.reader_path,
-      fact: `${doc.state === 'review_requested' ? 'Review requested' : 'Published'} ${age(doc.published_at, now) || 'now'}`,
+      fact: `${doc.state === 'review_requested' ? 'Review requested' : 'Published'} ${age(doc.published_at, now) || 'now'}${doc.shared_with ? ` · Shared with ${doc.shared_with}` : ''}`,
       review: doc.state === 'review_requested' }));
 }
 
