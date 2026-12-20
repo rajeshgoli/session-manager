@@ -103,7 +103,7 @@
 
 <h2>Memo</h2>
 
-<p><b>Recommendation: add a <i>Share for review</i> button to the Document page. You type a person's name and email; sm lets that one email address, and no other, open that one doc at the revision you are reading, on a new web address of its own (<code>share.rajeshgo.li</code>). Cloudflare proves the person owns the address by emailing them a one-time code. They read the doc in the same reader you use, comment on passages the same way, and submit a review. The review goes to the doc's agent exactly like yours, labelled with their name. The agent's answer — a new revision and any replies — comes to you, never to them. When you want their eyes on the new revision, you press <i>Share again</i>.</b></p>
+<p><b>Recommendation: add a <i>Share for review</i> button to the Document page. You type a person's name and email; sm lets that one email address, and no other, open that one doc at the revision you are reading, on a new web address of its own (<code>review.rajeshgo.li</code>). Cloudflare proves the person owns the address by emailing them a one-time code. They read the doc in the same reader you use, comment on passages the same way, and submit a review. The review goes to the doc's agent exactly like yours, labelled with their name. The agent's answer — a new revision and any replies — comes to you, never to them. When you want their eyes on the new revision, you press <i>Share again</i>.</b></p>
 
 <p>This is four tickets of work, needs no new accounts or vendors, and reuses three things sm already has: the Cloudflare login wall that guards <code>sm.rajeshgo.li</code>, the code that lets sm edit that wall's allowlist (it does this today when you enroll a phone), and the doc review pipeline you use every day. The rest of this memo explains how it works, what an outsider can and cannot reach, and the ten decisions I need from you. All ten have a recommendation; you can approve them as a block.</p>
 
@@ -112,7 +112,7 @@
 <dt>Reviewer</dt><dd>Someone outside sm you share a doc with — a board member, an advisor, a colleague. They have no sm login, no GitHub account need, and see nothing but what you share.</dd>
 <dt>Share</dt><dd>Your grant to one reviewer for one doc: their name, their email, and the revision they may read. It lasts until you revoke it or it expires.</dd>
 <dt>Revision</dt><dd>One published version of a doc — what <code>sm doc publish</code> records each time an agent publishes. A share points at exactly one revision at a time.</dd>
-<dt>Share host</dt><dd><code>share.rajeshgo.li</code>, a new web address that serves only shared docs. It is a separate door from <code>sm.rajeshgo.li</code>; nothing else in sm answers there.</dd>
+<dt>Share host</dt><dd><code>review.rajeshgo.li</code>, a new web address that serves only shared docs. It is a separate door from <code>sm.rajeshgo.li</code>; nothing else in sm answers there.</dd>
 <dt>Cloudflare Access and one-time code</dt><dd>Cloudflare Access is the login wall in front of sm today: no request reaches your machine until Cloudflare has checked who is asking. Its <i>one-time PIN</i> login asks for an email address, mails a six-digit code to it, and lets the person in only if the address is on the allowlist. This is the "verified against email" part of your ask.</dd>
 <dt>Wake</dt><dd>The message sm puts into an agent's session. Today your submitted review reaches the doc's agent as an <code>[sm review]</code> wake.</dd>
 </dl>
@@ -255,7 +255,7 @@ and publish it as usual. Your replies reach Rajesh, never Alice Chen. Do not try
 <tr><th style="width:22%">Question</th><th>Recommendation</th><th style="width:30%">Why, in one line</th></tr>
 </thead>
 <tbody>
-<tr><td>1. How is a reviewer's identity checked?</td><td><b>Cloudflare one-time code on a new address, <code>share.rajeshgo.li</code>.</b> sm re-checks the verified email against the doc's shares on every request.</td><td>Real email proof with no new vendor, and outsiders never touch the door your control plane sits behind.</td></tr>
+<tr><td>1. How is a reviewer's identity checked?</td><td><b>Cloudflare one-time code on a new address, <code>review.rajeshgo.li</code>.</b> sm re-checks the verified email against the doc's shares on every request.</td><td>Real email proof with no new vendor, and outsiders never touch the door your control plane sits behind.</td></tr>
 <tr><td>2. Who can create a share?</td><td><b>Only you</b>, from the Document page on web or phone. Agents get no share command.</td><td>Sending a doc outside is your call; an agent mis-sharing a private doc is the leak to rule out.</td></tr>
 <tr><td>3. Which revision does a reviewer see?</td><td><b>The one you shared, frozen.</b> New agent revisions stay hidden from them until you press <i>Share again</i>.</td><td>You control what outsiders read; agents publish rough intermediate revisions.</td></tr>
 <tr><td>4. Where does a reviewer's review go?</td><td><b>Straight to the doc's agent, like yours</b>, plus an FYI message to you. (Alternative: hold each one until you forward it.)</td><td>You asked for the same loop; holding adds a step for you on every review.</td></tr>
@@ -367,15 +367,15 @@ ALTER TABLE owner_doc_reviews ADD COLUMN share_id TEXT;  -- NULL = the owner's r
 <h3 id="c">C. Cloudflare setup and allowlist sync</h3>
 <h4>C1. One-time setup</h4>
 <ol>
-<li>DNS: proxied CNAME <code>share.rajeshgo.li</code> to the existing tunnel.</li>
-<li>Tunnel ingress: exact hostname <code>share.rajeshgo.li</code> to the same loopback origin as <code>sm.rajeshgo.li</code>, placed before the final deny rule. No wildcard.</li>
-<li>Access application <code>sm-share</code> (self-hosted, domain <code>share.rajeshgo.li</code>), session duration 24 hours, login method <b>One-time PIN only</b>, instant auth on (skip the identity-provider picker). One Allow policy <code>sm-share reviewers</code> whose include list is <code>email</code> entries. No Bypass, no other policies.</li>
+<li>DNS: proxied CNAME <code>review.rajeshgo.li</code> to the existing tunnel.</li>
+<li>Tunnel ingress: exact hostname <code>review.rajeshgo.li</code> to the same loopback origin as <code>sm.rajeshgo.li</code>, placed before the final deny rule. No wildcard.</li>
+<li>Access application <code>sm-share</code> (self-hosted, domain <code>review.rajeshgo.li</code>), session duration 24 hours, login method <b>One-time PIN only</b>, instant auth on (skip the identity-provider picker). One Allow policy <code>sm-share reviewers</code> whose include list is <code>email</code> entries. No Bypass, no other policies.</li>
 <li>Config (installed config only, never committed):
 <pre><code>cloudflare_access:
   share:
     enabled: true
     app_id: &lt;sm-share app id&gt;
-    hostname: share.rajeshgo.li
+    hostname: review.rajeshgo.li
     jwt_audience: &lt;sm-share AUD tag&gt;
   share_policy_id: &lt;sm-share reviewers policy id&gt;</code></pre>
 Add <code>Share</code> to <code>CloudflareAccessApplication</code> (<code>crates/sm-server/src/cloudflare_access.rs</code>) and its config field beside <code>browser</code>/<code>mobile_app</code> in <code>CloudflareAccessConfig</code>.</li>
@@ -405,7 +405,7 @@ Add <code>Share</code> to <code>CloudflareAccessApplication</code> (<code>crates
 <pre><code>{ "enabled": true,
   "shares": [ { "id": "shr_…", "name": "Alice Chen", "email": "alice@example.com",
                 "commit_sha": "a601a5e…", "shared_at": "…", "expires_at": "…",
-                "active": true, "revoked_at": null, "link": "https://share.rajeshgo.li/s/shr_…/docs/working/2983_board_letter.html",
+                "active": true, "revoked_at": null, "link": "https://review.rajeshgo.li/s/shr_…/docs/working/2983_board_letter.html",
                 "last_review": { "submitted_at": "…", "verdict": "changes_requested", "status": "posted" } | null } ] }</code></pre>
 <p>Lists active and expired shares, newest first; revoked shares are omitted.</p>
 <h4>D2. <code>POST /docs/{id}/shares</code></h4>
@@ -495,10 +495,11 @@ Verdict: &lt;looks good|needs changes|comments only&gt; · &lt;counts as today&g
 and publish it as usual. Your replies reach &lt;Owner&gt;, never &lt;Name&gt;. Do not try to contact them.</code></pre>
 <p>If there is no wake recipient, the review is recorded as for an owner review with no recipient, and the owner FYI says "No agent is on this doc; Assign one from the Document page".</p>
 <h4>G4. Owner FYI</h4>
-<p>When the row turns <code>posted</code>, sm sends the owner one message through the same path review-reply forwarding uses: title "&lt;Name&gt; reviewed &lt;title&gt;", body "Verdict: &lt;label&gt; · &lt;counts&gt;. Sent to &lt;agent name&gt;." plus the overall text quoted and a link to the GitHub review and to the Document page. It is not a review request and does not enter Needs you. When a row turns <code>failed</code>, the message says so with the error and a Retry action that re-queues the row (owner origin only).</p>
+<p>When the row turns <code>posted</code>, sm sends the owner one message through the same path review-reply forwarding uses: title "&lt;Name&gt; reviewed &lt;title&gt;", body "Verdict: &lt;label&gt; · &lt;counts&gt;. Sent to &lt;agent name&gt;." plus the overall text quoted and a link to the GitHub review and to the Document page. It is not a review request and does not enter Needs you. When a row turns <code>failed</code>, the message says so, quotes the error, and points the owner to <i>Retry</i> in the doc's Share panel. Owner messages carry no actions, so Retry lives there: <code>POST /docs/{id}/shares/{share_id}/reviews/{submission_id}/retry</code> (owner origin only) re-queues a <code>failed</code> reviewer review and answers 202 <code>{submission_id, status}</code>. D1's <code>last_review</code> carries <code>submission_id</code> and <code>error</code>, and the panel row of a failed review shows the error and the Retry button (H2).</p>
 <h4>G5. Agent replies</h4>
 <p>Review-reply forwarding (<code>review_replies.rs</code>) watches reviewer reviews the same way; the forwarded message's title is "Replies to &lt;Name&gt;'s review of &lt;title&gt;". It goes to the owner only. No code path addresses a reviewer: sm stores no channel to them besides the email in the Cloudflare policy.</p>
 <h4>G6. Document page activity</h4>
+<p>Each review in the doc JSON and in <code>/docs/{id}/review-replies</code> carries <code>share_id</code> and <code>reviewer_name</code> (null for the owner's own reviews).</p>
 <p>The owner's Document page lists reviewer reviews in its review history with the label "&lt;Name&gt; (shared)" and the verdict label from G1.</p>
 
 <h3 id="h">H. Owner UI</h3>
