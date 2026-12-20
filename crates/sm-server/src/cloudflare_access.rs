@@ -34,6 +34,9 @@ pub enum CloudflareAccessApplication {
     MobileApp,
     NodeFallback,
     EmailWorker,
+    /// Outside reviewers on the share host (sm#2865). Never matched by
+    /// host here; the share host classifies its own requests.
+    Share,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,7 @@ impl CloudflareAccessApplication {
             CloudflareAccessApplication::MobileApp => &config.mobile_app,
             CloudflareAccessApplication::NodeFallback => &config.node_fallback,
             CloudflareAccessApplication::EmailWorker => &config.email_worker,
+            CloudflareAccessApplication::Share => &config.share,
         }
     }
 }
@@ -110,6 +114,7 @@ pub fn cloudflare_access_has_enabled_app_without_hostname(config: &CloudflareAcc
         CloudflareAccessApplication::MobileApp,
         CloudflareAccessApplication::NodeFallback,
         CloudflareAccessApplication::EmailWorker,
+        CloudflareAccessApplication::Share,
     ]
     .into_iter()
     .any(|application| {
@@ -209,6 +214,10 @@ fn context_from_claims(
             .clone()
             .or_else(|| email.clone())
             .or_else(|| (!subject.is_empty()).then(|| subject.clone()))
+            .ok_or(CloudflareAccessContextError::MissingIdentity)?,
+        // A reviewer is their one-time-PIN email and nothing else.
+        CloudflareAccessApplication::Share => email
+            .clone()
             .ok_or(CloudflareAccessContextError::MissingIdentity)?,
     };
 

@@ -1444,6 +1444,7 @@ mod tests {
                     publish_count: 1,
                     publisher_ids: Default::default(),
                     review_undelivered: false,
+                    shared_with: 0,
                 },
                 facts: DocInboxFacts::default(),
                 publishes: vec![publish("first", Some(1785), first)],

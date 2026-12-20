@@ -710,6 +710,8 @@ pub struct AppState {
     owner_doc_review_lock: Arc<AsyncMutex<()>>,
     /// Wakes the owner doc review worker when a submission is queued (sm#2554).
     owner_doc_review_wake: Arc<tokio::sync::Notify>,
+    /// Keeps the Cloudflare share policy equal to the active doc shares (sm#2865).
+    doc_share_sync: Arc<crate::doc_shares::DocShareSync>,
     owner_doc_review_retry: ReviewRetryPolicy,
     /// Serializes owner message replies with their draft writes (sm#1580).
     owner_message_lock: Arc<AsyncMutex<()>>,
@@ -961,6 +963,9 @@ impl AppState {
             Arc::new(crate::review::findings::GhFindingsSource)
                 as Arc<dyn crate::review::findings::FindingsSource>
         });
+        let doc_share_sync = Arc::new(crate::doc_shares::DocShareSync::new(
+            crate::doc_shares::share_api_from_config(&config),
+        ));
         let state = Self {
             managed_artifacts,
             #[cfg(target_os = "macos")]
@@ -984,6 +989,7 @@ impl AppState {
             analytics_cache: Arc::new(Mutex::new(BTreeMap::new())),
             owner_doc_review_lock: Arc::new(AsyncMutex::new(())),
             owner_doc_review_wake: Arc::new(tokio::sync::Notify::new()),
+            doc_share_sync,
             owner_doc_review_retry: ReviewRetryPolicy::default(),
             owner_message_lock: Arc::new(AsyncMutex::new(())),
             owner_answered_at: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1121,6 +1127,12 @@ impl AppState {
 
     pub fn with_owner_doc_source(mut self, source: Arc<dyn OwnerDocSource>) -> Self {
         self.owner_doc_source = source;
+        self
+    }
+
+    /// Tests replace Cloudflare's share policy and seat API with a fake.
+    pub fn with_share_api(mut self, api: Arc<dyn crate::doc_shares::ShareAccessApi>) -> Self {
+        self.doc_share_sync = Arc::new(crate::doc_shares::DocShareSync::new(api));
         self
     }
 
@@ -2004,6 +2016,7 @@ pub fn router(state: AppState) -> Router {
     }
     docs::init_owner_docs(&state.config);
     docs::spawn_owner_doc_review_worker(state.clone());
+    docs::spawn_doc_share_sync(state.clone());
     claims::init_work_claims(state.clone());
     board::init_board(state.clone());
     recover_codex_review_request_watchers(state.clone());
@@ -2693,6 +2706,20 @@ async fn require_access_assertion(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
+    // The share host answers nothing until its reviewer routes ship (sm#2868):
+    // no request on it reaches any handler.
+    if request_hostname(request.headers()).is_some_and(|host| {
+        state
+            .config
+            .cloudflare_access
+            .share
+            .hostname
+            .as_deref()
+            .map(|configured| configured.trim().to_ascii_lowercase())
+            .is_some_and(|configured| !configured.is_empty() && configured == host)
+    }) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let path = request.uri().path();
     // Android verifies App Links without signing in (#2594); the email worker
     // proves itself with its own secret on any hostname (#1464).
@@ -16461,6 +16488,10 @@ fn cloudflare_access_required_application(
             status: StatusCode::FORBIDDEN,
             detail: "Cloudflare Access worker assertion is required".to_owned(),
         },
+        Some(CloudflareAccessApplication::Share) => ApiError::Status {
+            status: StatusCode::FORBIDDEN,
+            detail: "Cloudflare Access share assertion is required".to_owned(),
+        },
         None => cloudflare_access_required(),
     }
 }
@@ -19707,6 +19738,7 @@ mod tests {
                 publish_count: 1,
                 publisher_ids: BTreeSet::from([author.to_owned()]),
                 review_undelivered: false,
+                shared_with: 0,
             };
         let pr_claim = |pr: i64, session_id: &str| crate::work_claims::ClaimView {
             claim: crate::work_claims::WorkClaim {
@@ -21579,7 +21611,7 @@ mod tests {
         state_file.display().to_string()
     }
 
-    fn mobile_ticket_config(signing_key: &SigningKey) -> AppConfig {
+    pub(super) fn mobile_ticket_config(signing_key: &SigningKey) -> AppConfig {
         let public_key = signing_key
             .verifying_key()
             .to_public_key_pem(LineEnding::LF)

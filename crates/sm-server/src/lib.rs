@@ -46,6 +46,7 @@ pub mod config;
 pub mod device_identity;
 pub mod device_ssh;
 pub mod doc_markdown;
+pub mod doc_shares;
 pub mod email;
 pub mod google_auth;
 pub mod guestbook;
