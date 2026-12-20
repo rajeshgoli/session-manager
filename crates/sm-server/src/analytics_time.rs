@@ -21,7 +21,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 use crate::analytics_spend::{
-    format_nanos, open_read_only, table_exists, thread_meta, LegendEntry,
+    column_exists, format_nanos, open_read_only, table_exists, thread_meta, LegendEntry,
 };
 use crate::work_attribution::{nanos, Attribution, Attributor};
 
@@ -969,8 +969,14 @@ fn load_waits(sources: &TimeSources<'_>, from: i64, to: i64) -> Result<HashMap<S
     if table_exists(&conn, "owner_doc_publishes")? {
         let mut reviews: HashMap<String, Vec<i64>> = HashMap::new();
         if table_exists(&conn, "owner_doc_reviews")? {
+            // The owner's reviews only: a shared reviewer's review answers
+            // no review request (sm#2865).
             let mut statement =
-                conn.prepare("SELECT doc_id, submitted_at FROM owner_doc_reviews")?;
+                conn.prepare(if column_exists(&conn, "owner_doc_reviews", "share_id")? {
+                    "SELECT doc_id, submitted_at FROM owner_doc_reviews WHERE share_id IS NULL"
+                } else {
+                    "SELECT doc_id, submitted_at FROM owner_doc_reviews"
+                })?;
             let rows = statement.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;

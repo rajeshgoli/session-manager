@@ -20,6 +20,7 @@ use serde::Serialize;
 use serde_json::Value;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
+use crate::analytics_spend::column_exists;
 use crate::owner_docs::{
     doc_name, doc_readable_path, repo_name, OwnerDocStore, OwnerDocSummary, OwnerDocVerdict,
 };
@@ -1490,10 +1491,17 @@ fn load_docs(conn: &Connection, db_path: &Path) -> Result<Vec<HistoryDoc>> {
     }
     let mut reviews = BTreeMap::<String, Vec<PostedOwnerReview>>::new();
     if table_exists(conn, "owner_doc_reviews")? {
-        let mut statement = conn.prepare(
+        // The owner's reviews only; a shared reviewer's is not the owner's
+        // work (sm#2865).
+        let owner_only = if column_exists(conn, "owner_doc_reviews", "share_id")? {
+            " AND share_id IS NULL"
+        } else {
+            ""
+        };
+        let mut statement = conn.prepare(&format!(
             "SELECT doc_id, verdict, submitted_at, github_review_url, delivered_to_session_id
-               FROM owner_doc_reviews WHERE status = 'posted' ORDER BY submitted_at, rowid",
-        )?;
+               FROM owner_doc_reviews WHERE status = 'posted'{owner_only} ORDER BY submitted_at, rowid"
+        ))?;
         for row in statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,

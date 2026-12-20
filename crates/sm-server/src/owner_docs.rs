@@ -19,6 +19,7 @@ use sha1::{Digest, Sha1};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 mod share_drafts;
+pub use share_drafts::SentComment;
 mod shares;
 pub use shares::*;
 
@@ -172,6 +173,16 @@ impl OwnerDocVerdict {
             Self::Comment => "comments",
         }
     }
+
+    /// How a shared reviewer's verdict reads (appendix G1): never
+    /// "Approved", which is only the owner's word.
+    pub fn reviewer_label(self) -> &'static str {
+        match self {
+            Self::Approve => "Looks good",
+            Self::ChangesRequested => "Needs changes",
+            Self::Comment => "Comments only",
+        }
+    }
 }
 
 /// One `POST /docs/{id}/review` submission, keyed by the client's
@@ -201,6 +212,9 @@ pub struct OwnerDocReview {
     pub error: Option<String>,
     /// When the submission was last queued; null on rows older than sm#2554.
     pub queued_at: Option<String>,
+    /// The share an outside reviewer sent it through; null for the owner's
+    /// own review (sm#2865).
+    pub share_id: Option<String>,
     #[serde(skip)]
     pub schedule: ReviewSchedule,
 }
@@ -641,6 +655,9 @@ pub fn init_owner_docs_schema(conn: &Connection) -> Result<()> {
         // NULL is the owner's; set rows belong to a reviewer's share (sm#2865).
         ("owner_doc_drafts", "share_id", "TEXT"),
         ("owner_doc_reviews", "share_id", "TEXT"),
+        // A reviewer review's passage comments as sent: `[{quote, body}]`
+        // (sm#2869), so "What you sent" can list them after the drafts go.
+        ("owner_doc_reviews", "sent_comments", "TEXT"),
     ] {
         if !conn
             .prepare(&format!(
@@ -2151,7 +2168,7 @@ impl OwnerDocStore {
 const REVIEW_COLUMNS: &str = "id, status, pending_review_node_id, doc_id, commit_sha, blob_sha, \
      verdict, body, line_comment_count, file_comment_count, github_review_id, github_review_url, \
      submitted_at, delivered_to_session_id, posted_at, error, queued_at, hold, attempts, \
-     next_attempt_ms, queued_ms, release_hold";
+     next_attempt_ms, queued_ms, release_hold, share_id";
 const DRAFT_COLUMNS: &str = "id, doc_id, commit_sha, line, quote, body, created_at, updated_at";
 
 fn review_from_row(row: &Row<'_>) -> rusqlite::Result<OwnerDocReview> {
@@ -2173,6 +2190,7 @@ fn review_from_row(row: &Row<'_>) -> rusqlite::Result<OwnerDocReview> {
         posted_at: row.get(14)?,
         error: row.get(15)?,
         queued_at: row.get(16)?,
+        share_id: row.get(22)?,
         schedule: ReviewSchedule {
             hold: row.get::<_, i64>(17)? != 0,
             attempts: row.get(18)?,

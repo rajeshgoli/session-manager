@@ -320,8 +320,14 @@ async fn serve_share(
             detail: "A preview is read-only".to_owned(),
         }
         .into()),
-        // Sending a review lands with the next ticket (sm#2869).
-        Target::Review => Err(ApiError::NotFound("Not found").into()),
+        Target::Review => {
+            ensure_core_writes_enabled(state)?;
+            let body = read_body(request).await?;
+            let (status, value) =
+                super::review::submit_share_review(state, &share, parse_json_body(&body)?).await?;
+            record_activity(state, &share, email);
+            Ok((status, no_store_json(value)).into_response())
+        }
         Target::Drafts if request.method() == Method::GET => Ok(no_store_json(
             json!({"drafts": owner_doc_store(state).share_drafts(&share.id)?}),
         )),
@@ -387,21 +393,20 @@ fn head_json(
         Viewer::Reviewer => store.share_drafts(&share.id)?,
         Viewer::Preview => Vec::new(),
     };
-    // A sent review's passage comments are kept from the next ticket on
-    // (sm#2869); until then a sent review lists none.
-    let sent: Vec<Value> = store
+    // Each sent review's passage comments, as snapshotted when it was sent.
+    let sent = store
         .share_reviews(&share.id)?
         .into_iter()
         .map(|review| {
-            json!({
+            Ok(json!({
                 "submitted_at": review.submitted_at,
                 "verdict": review.verdict,
                 "body": review.body,
                 "status": review.status,
-                "comments": [],
-            })
+                "comments": store.sent_comments(&review.id)?,
+            }))
         })
-        .collect();
+        .collect::<Result<Vec<Value>, ApiError>>()?;
     Ok(json!({
         "title": doc.title,
         "owner_name": state.config.owner_name,

@@ -4,6 +4,10 @@
 //! published no new revision since the review, its replies reach the owner
 //! as one owner message. A new revision, a closed PR, or a week ends the
 //! watch: a revised doc carries its own answers.
+//!
+//! A shared reviewer's review (sm#2865, appendix G5) is watched the same
+//! way, and its replies reach the owner too: sm has no channel to a
+//! reviewer.
 
 use super::*;
 use crate::owner_docs::OwnerDocReview;
@@ -85,6 +89,16 @@ fn forward_one(
         .clone()
         .map(session_display_name)
         .unwrap_or_else(|| session_id.to_owned());
+    let reviewer = match review.share_id.as_deref() {
+        Some(share_id) => Some(
+            store
+                .share(share_id)?
+                .map(|share| share.name)
+                .unwrap_or_else(|| "a shared reviewer".to_owned()),
+        ),
+        None => None,
+    };
+    let title = replies_title(reviewer.as_deref(), &doc, pr);
     let ids: Vec<i64> = replies.iter().map(|reply| reply.id).collect();
     let key = format!(
         "doc-review-replies:{}:{}",
@@ -98,8 +112,14 @@ fn forward_one(
                 human: state.config.owner_name.clone(),
                 sender_session_id: session_id.to_owned(),
                 sender_session_name: sender_name.clone(),
-                title: format!("Replied on PR #{pr} without a new revision"),
-                body_markdown: replies_message(&sender_name, &doc, pr, &replies),
+                title,
+                body_markdown: replies_message(
+                    &sender_name,
+                    &doc,
+                    pr,
+                    &replies,
+                    reviewer.as_deref(),
+                ),
                 blocking: false,
                 blocked: false,
             },
@@ -249,18 +269,34 @@ fn quoted_selection(body: &str) -> String {
         .join("\n")
 }
 
+/// The forwarded message's title: a shared reviewer's review names them
+/// (appendix G5).
+fn replies_title(reviewer: Option<&str>, doc: &OwnerDoc, pr: i64) -> String {
+    match reviewer {
+        Some(name) => format!("Replies to {name}'s review of \"{}\"", doc.title),
+        None => format!("Replied on PR #{pr} without a new revision"),
+    }
+}
+
+/// `reviewer` names the shared reviewer whose review was answered; `None`
+/// is the owner's own review.
 pub(super) fn replies_message(
     sender: &str,
     doc: &OwnerDoc,
     pr: i64,
     replies: &[DocReviewReply],
+    reviewer: Option<&str>,
 ) -> String {
+    let (whose, comment) = match reviewer {
+        Some(name) => (format!("{name}'s"), format!("{name}'s comment")),
+        None => ("your".to_owned(), "Your comment".to_owned()),
+    };
     let mut body = format!(
-        "{sender} replied on PR #{pr} to your review of \"{}\" and has published no new revision since.",
+        "{sender} replied on PR #{pr} to {whose} review of \"{}\" and has published no new revision since.",
         doc.title
     );
     for reply in replies {
-        body.push_str("\n\n---\n\n**Your comment:** ");
+        body.push_str(&format!("\n\n---\n\n**{comment}:** "));
         body.push_str(&truncate(
             &owner_comment(&reply.parent_body),
             PARENT_MAX_CHARS,
@@ -367,8 +403,20 @@ mod tests {
             url: "https://github.com/acme/widgets/pull/2201#discussion_r30".into(),
         }];
         assert_eq!(
-            replies_message("far-2170-h3", &doc, 2201, &replies),
+            replies_message("far-2170-h3", &doc, 2201, &replies, None),
             "far-2170-h3 replied on PR #2201 to your review of \"Readout\" and has published no new revision since.\n\n---\n\n**Your comment:** Is this right?\n\nYou're right, I overstated it.\n\n[Open the thread](https://github.com/acme/widgets/pull/2201#discussion_r30)"
+        );
+        assert_eq!(
+            replies_message("far-2170-h3", &doc, 2201, &replies, Some("Alice Chen")),
+            "far-2170-h3 replied on PR #2201 to Alice Chen's review of \"Readout\" and has published no new revision since.\n\n---\n\n**Alice Chen's comment:** Is this right?\n\nYou're right, I overstated it.\n\n[Open the thread](https://github.com/acme/widgets/pull/2201#discussion_r30)"
+        );
+        assert_eq!(
+            replies_title(Some("Alice Chen"), &doc, 2201),
+            "Replies to Alice Chen's review of \"Readout\""
+        );
+        assert_eq!(
+            replies_title(None, &doc, 2201),
+            "Replied on PR #2201 without a new revision"
         );
         assert_eq!(owner_comment("> only a quote"), "> only a quote");
         assert_eq!(truncate("abcdef", 3), "abc…");

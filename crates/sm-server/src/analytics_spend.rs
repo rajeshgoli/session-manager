@@ -933,6 +933,12 @@ pub(crate) fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
         .is_some())
 }
 
+pub(crate) fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn
+        .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+        .exists([table, column])?)
+}
+
 fn provider_accounts(usage: &Connection, provider: &str) -> Result<Vec<String>> {
     if !table_exists(usage, "accounts")? {
         return Ok(Vec::new());

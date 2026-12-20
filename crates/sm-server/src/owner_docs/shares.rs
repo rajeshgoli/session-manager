@@ -69,9 +69,13 @@ pub struct ShareRecipient {
 /// The newest review a reviewer sent through a share.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShareLastReview {
+    /// The submission's id: what Retry on a failed review names.
+    pub submission_id: String,
     pub submitted_at: String,
     pub verdict: String,
     pub status: String,
+    /// Why a `failed` review stopped, or what a retrying one last hit.
+    pub error: Option<String>,
 }
 
 /// An owner share request the store refused; the HTTP layer answers 422.
@@ -460,8 +464,13 @@ impl OwnerDocStore {
             "UPDATE owner_doc_shares SET revoked_at = ?2 WHERE id = ?1",
             params![share_id, share_timestamp(now)],
         )?;
+        // Drafts a review still being sent carries stay until it posts: they
+        // are sent, not unsent (sm#2869).
         tx.execute(
-            "DELETE FROM owner_doc_drafts WHERE share_id = ?1",
+            "DELETE FROM owner_doc_drafts WHERE share_id = ?1
+               AND commit_sha NOT IN (
+                 SELECT commit_sha FROM owner_doc_reviews
+                  WHERE share_id = ?1 AND status IN ('queued', 'submitting'))",
             params![share_id],
         )?;
         tx.commit()?;
@@ -562,7 +571,7 @@ impl OwnerDocStore {
             return Ok(result);
         };
         let mut statement = conn.prepare(
-            "SELECT share_id, submitted_at, verdict, status FROM owner_doc_reviews
+            "SELECT share_id, submitted_at, verdict, status, id, error FROM owner_doc_reviews
               WHERE share_id IN (SELECT value FROM json_each(?1))
               ORDER BY submitted_at, rowid",
         )?;
@@ -570,9 +579,11 @@ impl OwnerDocStore {
             Ok((
                 row.get::<_, String>(0)?,
                 ShareLastReview {
+                    submission_id: row.get(4)?,
                     submitted_at: row.get(1)?,
                     verdict: row.get(2)?,
                     status: row.get(3)?,
+                    error: row.get(5)?,
                 },
             ))
         })? {
