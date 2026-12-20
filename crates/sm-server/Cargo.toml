@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 htmd = "=0.5.5"
 markup5ever_rcdom = "0.38"
+html5ever = "0.38"
 anyhow = { workspace = true }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 axum = { workspace = true, features = ["multipart", "ws"] }
