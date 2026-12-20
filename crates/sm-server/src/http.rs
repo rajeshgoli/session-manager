@@ -19454,43 +19454,68 @@ mod tests {
                 release_rx.recv().unwrap();
             });
             held_rx.recv().unwrap();
-            let started = Instant::now();
-            let Json(response) = retire_session_after_auth(
-                state.clone(),
-                "reader1".to_owned(),
-                peer,
-                headers,
-                RetireSessionRequest {
-                    requester_session_id: None,
-                    if_finished_idle: false,
-                },
-                None,
-                RetireCleanupPolicy {
-                    allow_no_wait: true,
-                    wait: Duration::from_secs(2),
-                },
-            )
-            .await
-            .unwrap();
+            // The waiting path's wait is far beyond any test run, so the two
+            // paths differ in what they wait for, not in how long a loaded
+            // machine takes to retire (sm#2833: 22 ms idle, 1.5 s mid-suite).
+            let retire_state = state.clone();
+            let retire_checkout = checkout.clone();
+            let retire = tokio::spawn(async move {
+                let Json(response) = retire_session_after_auth(
+                    retire_state,
+                    "reader1".to_owned(),
+                    peer,
+                    headers,
+                    RetireSessionRequest {
+                        requester_session_id: None,
+                        if_finished_idle: false,
+                    },
+                    None,
+                    RetireCleanupPolicy {
+                        allow_no_wait: true,
+                        wait: Duration::from_secs(3600),
+                    },
+                )
+                .await
+                .unwrap();
+                (response, retire_checkout.exists())
+            });
+            let (response, checkout_at_reply) = if expect_fast {
+                // It must reply while cleanup cannot run. The timeout only
+                // catches a reply that waits for cleanup, which would hang.
+                let reply = tokio::time::timeout(Duration::from_secs(60), retire)
+                    .await
+                    .unwrap_or_else(|_| panic!("{surface} switch_on={switch_on} waited"))
+                    .unwrap();
+                release_tx.send(()).unwrap();
+                reply
+            } else {
+                release_tx.send(()).unwrap();
+                retire.await.unwrap()
+            };
+            holder.join().unwrap();
             assert_eq!(response["status"], "retired", "{surface}: {response}");
             assert_eq!(response["worktrees"], json!([]));
-            let elapsed = started.elapsed();
-            assert!(checkout.exists(), "cleanup passed while lock was held");
-            release_tx.send(()).unwrap();
-            holder.join().unwrap();
             assert_eq!(
-                elapsed < Duration::from_millis(1500),
-                expect_fast,
-                "{surface} switch_on={switch_on} elapsed={elapsed:?}"
+                checkout_at_reply, expect_fast,
+                "{surface} switch_on={switch_on}: a reply without waiting precedes \
+                 cleanup; a waiting reply follows it"
             );
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(Duration::from_secs(60), async {
                 while checkout.exists() {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             })
             .await
             .unwrap();
-            fs::remove_dir_all(base).unwrap();
+            // The background pass keeps writing git and queue state after the
+            // checkout goes, so retry until the fixture stays removed.
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while base.exists() && fs::remove_dir_all(&base).is_err() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
         }
     }
 
