@@ -208,7 +208,8 @@
     message = el('div', { class: 'm', 'aria-live': 'polite' });
     var box = el('div', { class: 'foot' }, [overall, el('div', { class: 'row' }, verdictButtons.concat([el('span', { class: 'sp' }), sendButton])), message]);
     r.appendChild(box);
-    S.ui.appendChild(host);
+    // First child, so the composer, chip and banners paint over the footer.
+    S.ui.insertBefore(host, S.ui.firstChild);
     // The fixed box, not its host, has the height.
     foot = { host: box };
     S.bottomInset = function () { return box.offsetHeight; };
