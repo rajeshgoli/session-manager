@@ -19,12 +19,16 @@ merge or drop the weakest entries. Keep these six sections.
   of 3+ quick switches are modest (83 in two weeks). (readout 2026-W47)
 - Opens inbox threads and messages most days despite not working from it: 77–190 inbox requests a week since
   Oct 26; message opens come almost all from Android (25 of 27, Nov 30–Dec 13). (readout 2026-W51)
+- Files bugs from the web dialog, always with an agent: 20 in Dec 7–20. Volume swings: 0–14 a week since
+  Oct 12. Each filing blocked the dialog 7.3 s on average. (plan #2880, 2026-12-21)
 
 ## What worked
 - Answering an owner retire before worktree cleanup: mean 2.83 s → 0.21 s and 0.24 s in the two halves
   (13 and 21 retires), 1 undo, no bugs; kept 2026-11-30 for under 1 Codex point. (x-2026w47-retire-no-wait)
 - Drawing a review doc from cached PR state: mean 0.43 s → 0.22 s and 0.23 s (265 and 155 opens), no errors;
   kept 2026-12-14 for under 1 Codex point. (x-2026w49-doc-open-cached-pr)
+- Building the artifact list from one connection: mean 1.59 s → 0.41 s and 0.40 s (26 and 33 loads), no errors
+  or bugs; kept 2026-12-21 for under 1 Codex point. (x-2026w50-artifact-list-batch)
 - Per-row database connections are a repeat cause of slow lists: artifacts (669 rows) and the inbox catalogue
   (331 docs) both opened one per row; one query fixed each. (x-2026w50, x-2026w51, 2026-12-14)
 
@@ -39,13 +43,19 @@ merge or drop the weakest entries. Keep these six sections.
 - Holding pushes while he is at his desk: asked 2026-11-02, opened, never answered; sm abandoned it 2026-11-16
   and its build (PR #2536) closed unmerged. (readout 2026-W47)
 - Board latency tails: use faded before planning (211 opens and 108 starts Oct 19–Nov 1; 8 opens, 0 starts
-  Nov 16–22). Dropped. (readout 2026-W48)
+  Nov 16–22). Dropped again in W52: 18 starts one week, 6 on a single day the next. (readouts 2026-W48, W52)
+- Speeding up image pastes and session starts: paste time looks upload-bound (24 pastes, mean 4.6 s); session
+  starts over 10 s were mostly local models loading. Dropped. (readout 2026-W52)
 
 ## Rules
 - Never infer disuse or backlog from stored state; check activity by surface. (two misreadings, session 8bbcb31a, 2026-10-15)
 - Hide a feature only after 30 days of zero use on every surface. (Auto PM spec B.3, 2026-10-15)
 - Act without Rajesh: pick changes that ship behind a switch, not ones needing his yes, and never hand him a
   next step. x-2026w44 was asked Nov 2, opened, unanswered. (his review of readout 2026-W46, 2026-11-09)
+- Switch on only after the build agent has run `sm task-complete`; build tickets say never to touch the switch,
+  on or off. An agent mid-check reverted x-2026w52 as "owner" 110 s after go-live. (#2884, 2026-12-21)
+- "Rajesh switched it off" may be an agent's local request without session headers, until #2884 ships. Check
+  agent session logs before learning from a revert, and never undo it as the owner. (2026-12-21)
 - Exclude web `owner_events` before 2026-10-15 22:00 PDT: a tab loaded before the header deploy logged
   minute polls as inbox and queue opens. (readout 2026-W42)
 - Exclude `doc.head` rows written before #2517 deploys: the doc reader's 60 s revision poll, 7% of rows.
@@ -83,9 +93,12 @@ merge or drop the weakest entries. Keep these six sections.
   lookup from pooled rows; scratch timing showed it was ~0.4 s of every open. (readout 2026-W49)
 - `sm task-complete` cancels your pending `sm remind` reminders; set measurement reminders after it, or rely on
   sm's own measurement wake. (2026-11-23)
+- Low-volume actions: sm needs 10 observations in each half, so use a 28-day window below about 10 a week.
+  With a zero baseline a `per_day` guard fails only at 2 a day; a `mean` guard fails at any value above 0, so
+  return 1 when an event follows another within 14 days. (plan #2880, 2026-12-21)
 
 ## Open hypotheses
-1. Starting an agent from the Board takes 2.5 s mean (18 starts, Dec 5–14). Board use faded before (W48);
-   check that this week's use is steady before planning. (readout 2026-W51)
+1. Closing the web bug dialog once the issue exists cuts its 7.3 s block by at least half. Untested: reverted by
+   mistake, code removed in #2885; rebuild from #2882 only if Rajesh asks. (readout 2026-W52)
 2. The first open of each review doc after a server restart waits ~0.4 s for PR state (in-memory cache); later
    opens draw in ~0.02 s. Small; worth it only if restarts stay frequent. (readout 2026-W51)
