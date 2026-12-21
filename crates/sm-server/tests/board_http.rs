@@ -1735,6 +1735,146 @@ async fn bug_report_validation() {
 }
 
 #[tokio::test]
+async fn bug_report_early_flag_stays_legacy_while_switch_is_off() {
+    let f = bug_fixture();
+    let mut body = bug("Legacy report");
+    body["answer_early"] = json!(true);
+    let (status, result) = file(&f, body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(result.get("pending").is_none());
+    assert_eq!(result["on_board"], true);
+    let conn = Connection::open(f.dir.join("bug_reports.db")).unwrap();
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT start_state FROM bug_reports WHERE id = ?1",
+            [&result["bug_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(state.is_none());
+    let path = format!(
+        "/client/bug-reports/{}/progress",
+        result["bug_id"].as_str().unwrap()
+    );
+    let (status, progress) = owner_request(&f, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(progress["state"], "done");
+    let (status, _) =
+        owner_request(&f, "GET", "/client/bug-reports/BR-missing/progress", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bug_report_old_database_adds_start_columns_without_losing_rows() {
+    let f = bug_fixture();
+    let (_, filed) = file(&f, bug("Kept across migration")).await;
+    let id = filed["bug_id"].as_str().unwrap();
+    let path = f.dir.join("bug_reports.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("ALTER TABLE bug_reports DROP COLUMN start_state", [])
+        .unwrap();
+    conn.execute("ALTER TABLE bug_reports DROP COLUMN start_error", [])
+        .unwrap();
+    drop(conn);
+    let store = sm_server::bug_reports::BugReportStore::new(path, 100);
+    let report = store.report(id).unwrap().unwrap();
+    assert_eq!(report.text, "Kept across migration");
+    assert!(report.start_state.is_none());
+    assert!(report.start_error.is_none());
+}
+
+#[tokio::test]
+async fn bug_report_progress_reads_interrupted_start_without_changing_row() {
+    let f = bug_fixture();
+    let (_, filed) = file(&f, bug("Restarted report")).await;
+    let id = filed["bug_id"].as_str().unwrap();
+    let conn = Connection::open(f.dir.join("bug_reports.db")).unwrap();
+    conn.execute(
+        "UPDATE bug_reports SET start_state = 'starting' WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+    let path = format!("/client/bug-reports/{id}/progress");
+    let (status, progress) = owner_request(&f, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(progress["state"], "done");
+    assert_eq!(
+        progress["start_error"],
+        "sm restarted before the agent started"
+    );
+    let stored: String = conn
+        .query_row(
+            "SELECT start_state FROM bug_reports WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "starting");
+}
+
+#[tokio::test]
+#[ignore = "uses a process-wide switch; run as a filtered test"]
+async fn bug_report_early_answer_and_progress() {
+    use sm_server::autopm::switches::{install, Switches};
+    let f = bug_fixture();
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE experiment_switches (key TEXT, experiment_id TEXT, on_ INTEGER, held INTEGER, changed_at_ms INTEGER, changed_by TEXT, reason TEXT); INSERT INTO experiment_switches VALUES ('autopm.bug-report-early-close', 'test', 1, 0, 0, 'test', NULL);").unwrap();
+    let switches = Arc::new(Switches::new(true));
+    switches.reload(&conn).unwrap();
+    install(switches);
+    let mut body = bug("Early report");
+    body["answer_early"] = json!(true);
+    let (status, result) = file(&f, body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["pending"], true);
+    assert!(result["on_board"].is_null());
+    let id = result["bug_id"].as_str().unwrap();
+    let path = format!("/client/bug-reports/{id}/progress");
+    let mut progress = Value::Null;
+    for _ in 0..100 {
+        let (status, value) = owner_request(&f, "GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        progress = value;
+        if progress["state"] == "done" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(progress["state"], "done", "{progress}");
+    assert_eq!(progress["on_board"], true);
+    let mut with_agent = bug("Early report with agent");
+    with_agent["answer_early"] = json!(true);
+    with_agent["start"] =
+        json!({"provider": "claude", "model": "opus[1m]", "reasoning_effort": "high"});
+    let (status, result) = file(&f, with_agent).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["pending"], true);
+    let id = result["bug_id"].as_str().unwrap();
+    let path = format!("/client/bug-reports/{id}/progress");
+    for _ in 0..100 {
+        let (_, value) = owner_request(&f, "GET", &path, None).await;
+        progress = value;
+        if progress["state"] == "done" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(progress["state"], "done", "{progress}");
+    assert!(progress["start_error"].is_null(), "{progress}");
+    assert!(progress["started"]["name"].as_str().is_some(), "{progress}");
+    let conn = Connection::open(f.dir.join("bug_reports.db")).unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT start_state FROM bug_reports WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "started");
+    install(Arc::new(Switches::new(false)));
+}
+
+#[tokio::test]
 async fn bug_report_issue_body_is_text_and_links_only() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let f = bug_fixture();

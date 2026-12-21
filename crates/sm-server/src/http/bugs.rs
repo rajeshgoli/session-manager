@@ -45,6 +45,8 @@ pub(super) struct BugReportRequest {
     screenshot_png: Option<String>,
     #[serde(default)]
     start: Option<BugStart>,
+    #[serde(default)]
+    answer_early: bool,
 }
 
 /// "Start an agent": the same choices board Start takes, minus the name
@@ -346,7 +348,7 @@ fn bugs_actor(state: &AppState) -> (String, String) {
 /// A5 under the board lock: makes sure the Bugs ticket exists and is open,
 /// drops its links to closed bugs, and links the new bug. The Bugs ticket,
 /// or `Err` with the board note.
-fn link_bug(state: &AppState, repo: &str, bug: &Key) -> Result<Key, String> {
+fn link_bug(state: &AppState, repo: &str, bug: &Key, clean_closed: bool) -> Result<Key, String> {
     let _guard = state
         .board_lock
         .lock()
@@ -401,7 +403,7 @@ fn link_bug(state: &AppState, repo: &str, bug: &Key) -> Result<Key, String> {
         })
         .map(|edge| edge.blocker.clone())
         .collect();
-    for blocker in closed {
+    for blocker in closed.into_iter().filter(|_| clean_closed) {
         let request = LinkRequest {
             ticket: goal.clone(),
             target: blocker.clone(),
@@ -445,8 +447,8 @@ fn link_bug(state: &AppState, repo: &str, bug: &Key) -> Result<Key, String> {
 
 /// A5: the Bugs ticket, its lane and the new bug's link. `Err` is the
 /// board note; the bug stays filed either way.
-fn put_on_board(state: &AppState, repo: &str, bug: &Key) -> Result<(), String> {
-    let goal = link_bug(state, repo, bug)?;
+fn put_on_board(state: &AppState, repo: &str, bug: &Key, clean_closed: bool) -> Result<(), String> {
+    let goal = link_bug(state, repo, bug, clean_closed)?;
     let has_lane = board_store(state)
         .active_lanes()
         .map_err(|error| format!("{error:#}"))?
@@ -465,6 +467,54 @@ fn put_on_board(state: &AppState, repo: &str, bug: &Key) -> Result<(), String> {
             Err(error) => return Err(format!("Bugs lane not added: {}", api_error_detail(&error))),
         }
     }
+    Ok(())
+}
+
+fn clean_closed_bug_links(state: &AppState) -> Result<(), String> {
+    let _guard = state
+        .board_lock
+        .lock()
+        .map_err(|_| "board lock poisoned".to_owned())?;
+    let store = board_store(state);
+    let goal = match store.bugs_goal().map_err(|error| format!("{error:#}"))? {
+        Some(goal) => goal,
+        None => return Ok(()),
+    };
+    let input = store
+        .input(&outside(state).map_err(|error| format!("{error:#}"))?)
+        .map_err(|error| format!("{error:#}"))?;
+    let (actor, actor_name) = bugs_actor(state);
+    let now = time::OffsetDateTime::now_utc();
+    for edge in input.edges.iter().filter(|edge| {
+        edge.waiter == goal
+            && edge.kind == EdgeKind::After
+            && input
+                .items
+                .get(&edge.blocker)
+                .is_some_and(|item| !item.is_open())
+    }) {
+        let request = LinkRequest {
+            ticket: goal.clone(),
+            target: edge.blocker.clone(),
+            kind: EdgeKind::After,
+            remove: true,
+            actor: actor.clone(),
+            actor_name: actor_name.clone(),
+        };
+        match crate::board::write_link(&store, state.board_source.as_ref(), &request, now) {
+            Ok(Ok(_)) => {}
+            Ok(Err(refusal)) => eprintln!(
+                "Bugs lane: dropping closed link refused: {}",
+                refusal.detail()
+            ),
+            Err(error) => eprintln!("Bugs lane: dropping closed link failed: {error:#}"),
+        }
+    }
+    let recomputed = store
+        .recompute(&outside(state).map_err(|error| format!("{error:#}"))?, now)
+        .map_err(|error| format!("{error:#}"))?;
+    send_alerts(state, &recomputed);
+    request_pass(state);
     Ok(())
 }
 
@@ -496,6 +546,9 @@ pub(super) async fn file_bug_report(
         }
     }
     let repo = filing_repo(&state.config)?;
+    let early =
+        payload.answer_early && crate::autopm::switches::is_on("autopm.bug-report-early-close");
+    let wants_start = payload.start.is_some();
     let reported_by = owner.contains('@').then_some(owner);
     let filed = blocking(&state, move |state| {
         // 1. Stored first: from here the report survives any failure.
@@ -538,9 +591,18 @@ pub(super) async fn file_bug_report(
             number,
             url,
         };
-        store.mark_filed(&created.id, &issue)?;
+        store.mark_filed_with_start(&created.id, &issue, early && wants_start)?;
+        if early {
+            return Ok(Filed {
+                bug_id: created.id,
+                issue,
+                title,
+                facts_url,
+                board_note: None,
+            });
+        }
         // 4. A board failure leaves the bug filed.
-        let board_note = put_on_board(state, &repo, &(repo.clone(), number)).err();
+        let board_note = put_on_board(state, &repo, &(repo.clone(), number), true).err();
         request_pass(state);
         Ok(Filed {
             bug_id: created.id,
@@ -551,6 +613,87 @@ pub(super) async fn file_bug_report(
         })
     })
     .await?;
+    if early {
+        let bug_id = filed.bug_id.clone();
+        let issue = filed.issue.clone();
+        let pending = json!({"state":"pending","on_board":null,"board_note":null,"started":null,"start_error":null});
+        state
+            .bug_progress
+            .lock()
+            .unwrap()
+            .insert(bug_id.clone(), (std::time::Instant::now(), pending));
+        let worker_state = state.clone();
+        tokio::spawn(async move {
+            let inner_state = worker_state.clone();
+            let inner_bug_id = bug_id.clone();
+            let result = tokio::spawn(async move {
+                let repo = issue.repo.clone();
+                let key = (repo.clone(), issue.number);
+                let board_note = blocking(&inner_state, move |state| {
+                    let note = put_on_board(state, &repo, &key, false).err();
+                    request_pass(state);
+                    Ok(note)
+                })
+                .await
+                .unwrap_or_else(|error| Some(api_error_detail(&error)));
+                let (started, start_error) = match payload.start {
+                    None => (None, None),
+                    Some(choice) => match &board_note {
+                        Some(note) => (None, Some(format!("not on the board: {note}"))),
+                        None => match start_on_bug(&inner_state, &issue, choice).await {
+                            Ok(value) => (Some(value), None),
+                            Err(error) => (None, Some(error)),
+                        },
+                    },
+                };
+                (board_note, started, start_error)
+            })
+            .await;
+            let (board_note, started, start_error) = result.unwrap_or_else(|_| {
+                (
+                    Some("sm hit an internal error".into()),
+                    None,
+                    wants_start.then(|| "sm hit an internal error".into()),
+                )
+            });
+            let done = json!({"state":"done","on_board":board_note.is_none(),"board_note":board_note,"started":started,"start_error":start_error});
+            if wants_start {
+                if let Err(error) = report_store(&worker_state.config).record_start(
+                    &inner_bug_id,
+                    started.is_some(),
+                    start_error.as_deref(),
+                ) {
+                    eprintln!("Bug report start outcome not stored: {error:#}");
+                }
+            }
+            worker_state
+                .bug_progress
+                .lock()
+                .unwrap()
+                .insert(inner_bug_id, (std::time::Instant::now(), done));
+            let expire_state = worker_state.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_secs(600)).await;
+                expire_state.bug_progress.lock().unwrap().remove(&bug_id);
+            });
+            if let Err(error) = blocking(&worker_state, move |state| {
+                clean_closed_bug_links(state).map_err(|detail| ApiError::Status {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    detail,
+                })?;
+                Ok(())
+            })
+            .await
+            {
+                eprintln!("Bugs lane cleanup failed: {}", api_error_detail(&error));
+            }
+        });
+        return Ok(Json(json!({
+            "bug_id": filed.bug_id,
+            "issue": {"repo": filed.issue.repo,"number":filed.issue.number,"url":filed.issue.url,"title":filed.title},
+            "facts_url":filed.facts_url,"on_board":null,"board_note":null,"started":null,"start_error":null,"pending":true
+        })));
+    }
     // 5. Start as board Start does, once the ticket has board facts.
     let (started, start_error) = match payload.start {
         None => (None, None),
@@ -576,6 +719,34 @@ pub(super) async fn file_bug_report(
         "started": started,
         "start_error": start_error,
     })))
+}
+
+pub(super) async fn bug_report_progress(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(bug_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    owner_guard(&state, &headers, peer_addr, "GET", &uri, false)?;
+    {
+        let mut progress = state.bug_progress.lock().unwrap();
+        progress.retain(|_, (at, value)| {
+            value["state"] == "pending" || at.elapsed() < Duration::from_secs(600)
+        });
+        if let Some((_, value)) = progress.get(&bug_id) {
+            return Ok(Json(value.clone()));
+        }
+    }
+    let report = stored_report(&state, &bug_id)?;
+    let error = match report.start_state.as_deref() {
+        Some("starting") => Some("sm restarted before the agent started".to_owned()),
+        Some("failed") => report.start_error,
+        _ => None,
+    };
+    Ok(Json(
+        json!({"state":"done","on_board":null,"board_note":null,"started":null,"start_error":error}),
+    ))
 }
 
 /// Waits (without the board lock) for the new ticket's board facts, then
