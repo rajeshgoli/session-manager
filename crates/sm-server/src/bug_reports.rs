@@ -63,10 +63,12 @@ pub struct StoredBugReport {
     pub page_data: Value,
     pub server_facts: Value,
     pub has_screenshot: bool,
+    pub start_state: Option<String>,
+    pub start_error: Option<String>,
 }
 
 /// Columns the bug button added to the original table.
-const ADDED_COLUMNS: [(&str, &str); 7] = [
+const ADDED_COLUMNS: [(&str, &str); 9] = [
     ("client", "TEXT"),
     ("client_version", "TEXT"),
     ("page", "TEXT"),
@@ -74,6 +76,8 @@ const ADDED_COLUMNS: [(&str, &str); 7] = [
     ("issue_repo", "TEXT"),
     ("issue_number", "INTEGER"),
     ("issue_url", "TEXT"),
+    ("start_state", "TEXT"),
+    ("start_error", "TEXT"),
 ];
 
 impl BugReportStore {
@@ -142,12 +146,31 @@ impl BugReportStore {
 
     /// Records the issue the report was filed as.
     pub fn mark_filed(&self, bug_id: &str, issue: &FiledIssue) -> Result<()> {
+        self.mark_filed_with_start(bug_id, issue, false)
+    }
+
+    pub fn mark_filed_with_start(
+        &self,
+        bug_id: &str,
+        issue: &FiledIssue,
+        starting: bool,
+    ) -> Result<()> {
         let conn = self.open()?;
         conn.execute(
             "UPDATE bug_reports
-             SET status = 'filed', issue_repo = ?2, issue_number = ?3, issue_url = ?4
+             SET status = 'filed', issue_repo = ?2, issue_number = ?3, issue_url = ?4,
+                 start_state = CASE WHEN ?5 THEN 'starting' ELSE NULL END
              WHERE id = ?1",
-            params![bug_id, issue.repo, issue.number, issue.url],
+            params![bug_id, issue.repo, issue.number, issue.url, starting],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_start(&self, bug_id: &str, started: bool, error: Option<&str>) -> Result<()> {
+        let conn = self.open()?;
+        conn.execute(
+            "UPDATE bug_reports SET start_state = ?2, start_error = ?3 WHERE id = ?1",
+            params![bug_id, if started { "started" } else { "failed" }, error],
         )?;
         Ok(())
     }
@@ -162,7 +185,7 @@ impl BugReportStore {
                 r#"
                 SELECT id, created_at, reported_by, client, client_version, page, route,
                        report_text, status, issue_repo, issue_number, issue_url,
-                       page_data_json, server_state_json,
+                       page_data_json, server_state_json, start_state, start_error,
                        EXISTS (SELECT 1 FROM bug_report_attachments
                                WHERE bug_report_id = bug_reports.id AND kind = 'screenshot')
                 FROM bug_reports WHERE id = ?
@@ -196,7 +219,9 @@ impl BugReportStore {
                         issue,
                         page_data: json(row.get(12)?),
                         server_facts: json(row.get(13)?),
-                        has_screenshot: row.get(14)?,
+                        has_screenshot: row.get(16)?,
+                        start_state: row.get(14)?,
+                        start_error: row.get(15)?,
                     })
                 },
             )

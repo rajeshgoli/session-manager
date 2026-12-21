@@ -1,6 +1,6 @@
 // Ticket Start uses the server-rendered name and brief, shared with the phone.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { html, api, bus, config, Popover, Seg, Toggle, homeRelative, toast, openPanel, stored, store, trimPageData } from './ui.js';
+import { html, api, bus, config, Popover, Seg, Toggle, homeRelative, toast, openPanel, stored, store, trimPageData, useSwitch, navigate } from './ui.js';
 import { EFFORTS, useLocalModel, useOpen, launchLocal, localBlocked, ensureLocalLoaded, localPresets, agyPreset, matchesAgyPreset, localModelName, providerOptions, LocalModelField, localKey, AGY_TYPE } from './start.js';
 import { TypePicker, OTHER_TYPE, agentTypes, typeConfig, matchType } from './launch-fields.js';
 import { ReviewerEditor, reviewerIncomplete, reviewerText, switchKind } from './reviews.js';
@@ -110,6 +110,38 @@ export function filedText(result) {
   return `Filed #${result.issue.number}${result.started ? ` · started ${result.started.name}` : ''}${result.board_note ? ' · not on the board' : ''}`;
 }
 
+export async function watchFiledBug(result, startBody) {
+  const issue = result.issue;
+  const openIssue = () => window.open(issue.url, '_blank', 'noopener');
+  toast(`Filed #${issue.number}${startBody ? ' · starting an agent' : ''}`, openIssue);
+  const deadline = Date.now() + 90000;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, Math.min(1000, deadline - Date.now())));
+    if (Date.now() >= deadline) break;
+    let progress;
+    try { progress = await api(`/client/bug-reports/${result.bug_id}/progress`, { headers: { 'x-sm-bg': '1' } }); }
+    catch (error) { if (error.status === 404) break; continue; }
+    if (progress.state !== 'done') continue;
+    bus.emit('board-changed');
+    if (progress.started) toast(`Started ${progress.started.name}`, () => openPanel(`agent:${progress.started.session_id}`));
+    else if (progress.start_error && startBody) {
+      let busy = false;
+      const failed = (message) => toast(`Filed #${issue.number}, but no agent started: ${message}`, openIssue, { ms: 30000, action: { label: 'Start', run: async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          const started = await api('/client/board/start', { method: 'POST', body: startBody });
+          toast(`Started ${started.name}`, () => openPanel(`agent:${started.session_id}`));
+        } catch (error) { failed(error.message); }
+        finally { busy = false; }
+      } } });
+      failed(progress.start_error);
+    } else if (!startBody && progress.board_note) toast(`#${issue.number} is not on the board`, openIssue);
+    return;
+  }
+  if (startBody) toast(`Filed #${issue.number}. Check the Board for its agent`, () => navigate('/board'));
+}
+
 /** The new-agent provider and its saved defaults. */
 const defaultProvider = (settings) => (settings.new_agent.provider === 'agy' ? 'agy' : (settings.new_agent.provider || '').startsWith('codex') ? 'codex-fork' : 'claude');
 
@@ -132,6 +164,7 @@ export function TicketStart({ ticket, mode = 'start', bug = null, onClose, onSta
   const [edited, setEdited] = useState(false);
   const [report, setReport] = useState({ text: '', screenshot: !!(bug && bug.screenshot), startAgent: false });
   const [filed, setFiled] = useState(null);
+  const early = useSwitch('autopm.bug-report-early-close');
   const types = agentTypes(settings);
   const typeName = (form && matchType(types, form)) || CUSTOM;
   useEffect(() => {
@@ -206,12 +239,18 @@ export function TicketStart({ ticket, mode = 'start', bug = null, onClose, onSta
     setBusy(true); setError(null);
     try {
       const body = bugBody(bug, report, form);
+      if (early) body.answer_early = true;
       if (body.start?.provider === 'opencode') {
         body.start.model = await ensureLocalLoaded(local, form.model);
         if (!open.current) return;
       }
       const result = await api('/client/bug-reports', { method: 'POST', body });
       bus.emit('board-changed');
+      if (result.pending === true) {
+        onClose();
+        void watchFiledBug(result, body.start ? bugStartBody(result.issue, form) : null);
+        return;
+      }
       if (result.start_error) { setFiled(result); setError(result.start_error); return; }
       onClose();
       toast(filedText(result), result.started ? () => openPanel(`agent:${result.started.session_id}`) : () => window.open(result.issue.url, '_blank', 'noopener'));
