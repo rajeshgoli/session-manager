@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auto PM readout — week 52, 2026</title>
+<!--
+  House format for owner-facing design documents.
+
+  Provenance: the stylesheet is lifted verbatim from
+  docs/working/359_sweep_and_toward_pivot.html, which the owner named as the best of the
+  lot and the standard for this repo. It lives here rather than there because docs/working
+  is deleted at arc close, and a standard that points at an ephemeral file stops existing.
+
+  Structure, per AGENTS.md section 1:
+    - The memo is the owner's entire decision surface, 6-9 printed pages. If a decision is
+      not in the memo, he will not make it.
+    - A FAQ *inside* the memo carries what changed between revisions. It counts against the
+      same page budget.
+    - Appendices are unlimited and must be exhaustive enough that an implementing agent
+      cannot come back with a blocking question.
+    - Present tense throughout. No tombstones. Define every term before using it.
+    - Charts inline wherever one beats a paragraph. Keep the file self-contained: embed
+      images as data URIs, no external stylesheets or scripts.
+    - The memo-dark-mode block at the end of this file adds a screen-only dark theme with
+      a fixed toggle (remembered per browser via localStorage). Keep it at the end of any
+      new memo; print always uses the light palette.
+    - Print stops at the appendix divider by default (memo-print-scope rule in the print
+      block): the memo is what the owner reads on paper. The on-screen "Print: memo only /
+      all" toggle sets <html data-print="all"> for the rare full print.
+-->
+<style>
+:root {
+    --ink:        #0b0b0b;
+    --ink-2:      #52514e;
+    --ink-3:      #8a8880;
+    --surface:    #fcfcfb;
+    --surface-2:  #f4f3f0;
+    --rule:       #e2e1dc;
+    --blue:       #2a78d6;   /* price / entries */
+    --orange:     #eb6834;   /* sweep rungs / attention */
+    --red:        #e34948;   /* stops, death levels */
+    --green:      #008300;   /* targets, recovery */
+    --violet:     #4a3aa7;   /* toward-pivot accents */
+  }
+  html { background: var(--surface); }
+  body {
+    margin: 0 auto; padding: 2.5rem 1.25rem 6rem;
+    max-width: 50rem;
+    color: var(--ink); background: var(--surface);
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: 1.02rem; line-height: 1.55;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  h1, h2, h3, h4, .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  h1 { font-size: 1.55rem; line-height: 1.25; margin: 0 0 .25rem; }
+  h2 { font-size: 1.22rem; margin: 2.4rem 0 .6rem; border-bottom: 2px solid var(--ink); padding-bottom: .25rem; }
+  h3 { font-size: 1.02rem; margin: 1.6rem 0 .4rem; }
+  h4 { font-size: .95rem; margin: 1.2rem 0 .3rem; }
+  p { margin: .55rem 0; }
+  .meta { color: var(--ink-2); font-size: .88rem; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; margin-bottom: 1.6rem; }
+  .meta b { color: var(--ink); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; background: var(--surface-2); padding: .05em .3em; border-radius: 3px; }
+  pre { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .7rem .9rem; overflow-x: auto; font-size: .82rem; line-height: 1.45; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: .8rem 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .86rem; }
+  th { text-align: left; border-bottom: 2px solid var(--ink); padding: .3rem .5rem; vertical-align: bottom; }
+  td { border-bottom: 1px solid var(--rule); padding: .3rem .5rem; vertical-align: top; }
+  tr:last-child td { border-bottom: 1px solid var(--ink-3); }
+  figure { margin: 1.4rem 0; }
+  figcaption { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .84rem; color: var(--ink-2); margin-top: .45rem; line-height: 1.45; }
+  svg, img { max-width: 100%; height: auto; display: block; }
+  .vocab { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem 1rem; font-size: .92rem; }
+  .vocab dt { font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; margin-top: .5rem; }
+  .vocab dd { margin: .1rem 0 0 0; }
+  .callout { border-left: 4px solid var(--blue); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .ruling { border-left: 4px solid var(--green); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .appendix-divider { margin: 3.5rem 0 2rem; border: none; border-top: 4px double var(--ink); }
+  .toc { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; column-count: 2; column-gap: 2rem; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .9rem 1.2rem; }
+  .toc a { color: var(--blue); text-decoration: none; }
+  .toc div { break-inside: avoid; margin: .18rem 0; }
+  a { color: var(--blue); }
+  @media print {
+    /* memo-print-scope: printing stops at the appendix divider. To print appendices too,
+       set <html data-print="all"> (the on-screen "Print: memo only / all" toggle does this). */
+    :root:not([data-print="all"]) .appendix-divider,
+    :root:not([data-print="all"]) .appendix-divider ~ * { display: none !important; }
+    body { font-size: 10.5pt; max-width: none; padding: 0; }
+    h2, h3, h4 { break-after: avoid; }
+    /* memo-print-breaks: `break-inside: avoid` is a trap on anything that can
+       grow past one page — a decision table, a long code block, a ruling. The
+       browser obeys by moving the element to a fresh page, blanking the rest of
+       the current one, and then splits it anyway because it still does not fit.
+       So prose and tables break in place, with orphans/widows holding at least
+       two lines either side of the break, and a table's <thead> repeating on
+       the continuation page. Put the header row in <thead> for that to work. */
+    table { break-inside: auto; }
+    thead { display: table-header-group; }
+    p, li, dd, td, th, pre, .callout, .ruling, .vocab { orphans: 2; widows: 2; }
+    /* Figures keep the avoid: half a diagram on each page is unreadable, and
+       moving a whole figure to its own page is right where a table's move is
+       wrong. A diagram taller than a page still needs capping, but the cap
+       depends on the figure's own layout, so it belongs in the document: give
+       that figure's diagram a print `max-height` a little under the page. */
+    figure { break-inside: avoid; }
+    .toc { column-count: 2; }
+    a { color: var(--ink); text-decoration: none; }
+  }
+</style>
+<h1>Auto PM readout — week 52, 2026</h1>
+<p class="sans"><small>Author: Auto PM, Claude Opus 5.5 <code>328284a0</code> · Cycle ticket #2879 · Goal #2170 · 2026-12-21</small></p>
+
+<p><b>The faster Artifacts screen is kept: it loads in 0.4 s instead of 1.6 s. This week's new change, closing the bug dialog as soon as the bug is filed, ended after two minutes because of an agent's mistake. It was never tested, and its code is already removed.</b> The faster inbox is on track after its first week; sm decides it on Dec 28.</p>
+
+<h3>Kept: load the Artifacts screen without rebuilding each artifact</h3>
+<table>
+<thead><tr><th>Owner loads of the artifact list, web and Android</th><th>Loads</th><th>Mean</th><th>Change</th></tr></thead>
+<tbody>
+<tr><td>Before the change</td><td>83</td><td>1.59 s</td><td>—</td></tr>
+<tr><td>Week 1, Dec 7 – 14</td><td>26</td><td>0.41 s</td><td>74% lower</td></tr>
+<tr><td>Week 2, Dec 14 – 21</td><td>33</td><td>0.40 s</td><td>75% lower</td></tr>
+</tbody>
+</table>
+<p>The bar was 25% lower in both weeks. There were no server errors on the screen and no bug reports about it. The switch stays for 30 days, then sm removes the old code.</p>
+
+<h3>First week: open the inbox without matching every item against every claim</h3>
+<p>119 inbox requests since Dec 14 averaged 0.25 s against a 0.77 s baseline, 68% lower, with no server errors and no bug reports. sm measures it on Dec 28, 17:44 UTC.</p>
+
+<h3>Ended by mistake: close the bug dialog as soon as the bug is filed</h3>
+<p>When you file a bug on the web, the dialog stays blocked for about 7 s. The GitHub issue exists after 1–2 s; the rest is sm tidying the Bugs lane on the board and starting the agent. The change closed the dialog once the issue existed and finished the rest in the background.</p>
+<table>
+<thead><tr><th>Dec 21, UTC</th><th>What happened</th></tr></thead>
+<tbody>
+<tr><td>17:39</td><td>I switched the change on after a clean check, while the agent that built it was still finishing its own checks.</td></tr>
+<tr><td>17:41</td><td>That agent's ticket said to deploy switched off, so it took “on” for a fault. sm refused its first attempt to look at the switches. It then sent a request without saying which agent it was, and sm took that for you.</td></tr>
+<tr><td>17:41</td><td>sm recorded “Rajesh switched it off”, ended the experiment and started an agent to remove the code.</td></tr>
+<tr><td>17:47</td><td>The removal merged (#2885).</td></tr>
+</tbody>
+</table>
+<p><b>What this means.</b> You did not switch it off. No bug was filed through the new dialog, so there is no evidence for or against the idea. The dialog works as it did before. “Turn back on” in Settings › Auto PM would do nothing useful, because the code behind it is gone.</p>
+<p><b>My part in it.</b> I switched on too early, and the build ticket did not say who may touch the switch. From now on I wait until the build agent has finished, and every build ticket says to leave the switch alone in both directions.</p>
+<p><b>What stays as it is unless you say otherwise.</b></p>
+<ul>
+<li>The bug dialog change stays removed. sm has the switch-off recorded as yours, so I will not bring it back on my own.</li>
+<li>Any agent can still be mistaken for you when it sends a request from this machine without naming itself. #2884 describes a fix for Auto PM switches and votes. I filed it but did not start it, because it changes who may do what. I recommend starting it.</li>
+</ul>
+
+<h3>Looked at and dropped</h3>
+<table>
+<thead><tr><th>Wait</th><th>Dec 14 – 21</th><th>Why not</th></tr></thead>
+<tbody>
+<tr><td>Starting an agent from the Board</td><td>6 starts, all on one day, 1.1 s mean</td><td>18 starts the week before; the use is a burst, not steady.</td></tr>
+<tr><td>Starting a session</td><td>20 starts, 7.6 s mean</td><td>The starts over 10 s were mostly local models loading.</td></tr>
+<tr><td>Pasting an image into the terminal</td><td>24 pastes, 4.6 s mean</td><td>The time looks like the upload itself; the four longest (19–30 s) came in one burst.</td></tr>
+</tbody>
+</table>
+
+<h3>Spend and score</h3>
+<table>
+<thead><tr><th>Provider</th><th>Weekly allowance</th><th>Spent</th><th>Held</th><th>Left for new builds</th></tr></thead>
+<tbody>
+<tr><td>Claude (resets Dec 27)</td><td>5 points</td><td>0.3</td><td>4.7 (my seat 3.7 left, reviews 1.0)</td><td>0</td></tr>
+<tr><td>Codex (resets Dec 26)</td><td>20 points</td><td>0.7</td><td>4.8 (reviews)</td><td>14.5</td></tr>
+</tbody>
+</table>
+<p>A <i>point</i> is 1% of a provider's weekly quota. Score: 3 kept of 3 measured, plus 1 ended by mistake before it could be measured. The bug dialog build cost 0.5 Codex points against an estimate of 3. You cast no votes.</p>
+
+<h3>Next week's picks</h3>
+<ol>
+<li>Report the inbox change's result after sm measures it on Dec 28.</li>
+<li>Look for the next steady wait among actions you take every week, and plan one change if there is one worth building.</li>
+</ol>
+
+<!-- memo-dark-mode: screen-only dark theme + toggle. Print always uses the light palette.
+     The block is self-contained and appended to every memo that uses the house tokens;
+     it only overrides custom properties, so the original stylesheet stays untouched. -->
+<style id="memo-dark-style">
+  :root[data-theme="dark"] {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+  }
+  #memo-theme-toggle, #memo-print-toggle {
+    position: fixed; top: .8rem; right: .8rem; z-index: 10;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: .78rem; line-height: 1;
+    color: var(--ink-2); background: var(--surface-2);
+    border: 1px solid var(--rule); border-radius: 999px;
+    padding: .45em .9em; cursor: pointer;
+  }
+  #memo-print-toggle { right: 6.2rem; }
+  #memo-theme-toggle:hover, #memo-print-toggle:hover { color: var(--ink); border-color: var(--ink-3); }
+  @media print {
+    #memo-theme-toggle, #memo-print-toggle { display: none; }
+    :root[data-theme="dark"] {
+      --ink: #0b0b0b; --ink-2: #52514e; --ink-3: #8a8880; --ink2: #52514e;
+      --surface: #fcfcfb; --surface-2: #f4f3f0; --surface2: #f4f3f0;
+      --rule: #e2e1dc;
+      --blue: #2a78d6; --orange: #eb6834; --red: #e34948;
+      --green: #008300; --violet: #4a3aa7;
+    }
+  }
+</style>
+<script>
+(function () {
+  var root = document.documentElement;
+  var KEY = 'memo-theme';
+  var saved = null;
+  try { saved = localStorage.getItem(KEY); } catch (e) {}
+  if (saved === 'dark') root.setAttribute('data-theme', 'dark');
+  var btn = document.createElement('button');
+  btn.id = 'memo-theme-toggle';
+  btn.type = 'button';
+  function label() {
+    btn.textContent = root.getAttribute('data-theme') === 'dark' ? '☀︎ Light' : '☾ Dark';
+  }
+  btn.onclick = function () {
+    var dark = root.getAttribute('data-theme') === 'dark';
+    if (dark) { root.removeAttribute('data-theme'); } else { root.setAttribute('data-theme', 'dark'); }
+    try { localStorage.setItem(KEY, dark ? 'light' : 'dark'); } catch (e) {}
+    label();
+  };
+  label();
+  document.body.appendChild(btn);
+  var pbtn = document.createElement('button');
+  pbtn.id = 'memo-print-toggle';
+  pbtn.type = 'button';
+  function plabel() {
+    pbtn.textContent = root.getAttribute('data-print') === 'all' ? '⎙ Print: all' : '⎙ Print: memo only';
+  }
+  pbtn.onclick = function () {
+    if (root.getAttribute('data-print') === 'all') { root.removeAttribute('data-print'); } else { root.setAttribute('data-print', 'all'); }
+    plabel();
+  };
+  plabel();
+  document.body.appendChild(pbtn);
+})();
+</script>
