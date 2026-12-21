@@ -523,7 +523,6 @@ pub const ACTIONS: &[(&str, &str, &str, Option<&str>)] = &[
     ("DELETE", "/queue-jobs/{job_id}/follow", "queue.unfollow", Some("queue_job")),
     ("POST", "/client/bug-reports", "bug.report", None),
     ("GET", "/client/bug-reports/options", "bug.options", None),
-    ("GET", "/client/bug-reports/{bug_id}/progress", "bug.progress", Some("bug")),
     ("GET", "/bug-reports/{bug_id}", "bug.open", Some("bug")),
     ("GET", "/bug-reports/{bug_id}/screenshot.png", "bug.screenshot", Some("bug")),
     ("GET", "/bugs/{bug_id}", "bug.open", Some("bug")),
