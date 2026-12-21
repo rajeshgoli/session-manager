@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Close the bug dialog as soon as the bug is filed</title>
+<!--
+  House format for owner-facing design documents.
+
+  Provenance: the stylesheet is lifted verbatim from
+  docs/working/359_sweep_and_toward_pivot.html, which the owner named as the best of the
+  lot and the standard for this repo. It lives here rather than there because docs/working
+  is deleted at arc close, and a standard that points at an ephemeral file stops existing.
+
+  Structure, per AGENTS.md section 1:
+    - The memo is the owner's entire decision surface, 6-9 printed pages. If a decision is
+      not in the memo, he will not make it.
+    - A FAQ *inside* the memo carries what changed between revisions. It counts against the
+      same page budget.
+    - Appendices are unlimited and must be exhaustive enough that an implementing agent
+      cannot come back with a blocking question.
+    - Present tense throughout. No tombstones. Define every term before using it.
+    - Charts inline wherever one beats a paragraph. Keep the file self-contained: embed
+      images as data URIs, no external stylesheets or scripts.
+    - The memo-dark-mode block at the end of this file adds a screen-only dark theme with
+      a fixed toggle (remembered per browser via localStorage). Keep it at the end of any
+      new memo; print always uses the light palette.
+    - Print stops at the appendix divider by default (memo-print-scope rule in the print
+      block): the memo is what the owner reads on paper. The on-screen "Print: memo only /
+      all" toggle sets <html data-print="all"> for the rare full print.
+-->
+<style>
+:root {
+    --ink:        #0b0b0b;
+    --ink-2:      #52514e;
+    --ink-3:      #8a8880;
+    --surface:    #fcfcfb;
+    --surface-2:  #f4f3f0;
+    --rule:       #e2e1dc;
+    --blue:       #2a78d6;   /* price / entries */
+    --orange:     #eb6834;   /* sweep rungs / attention */
+    --red:        #e34948;   /* stops, death levels */
+    --green:      #008300;   /* targets, recovery */
+    --violet:     #4a3aa7;   /* toward-pivot accents */
+  }
+  html { background: var(--surface); }
+  body {
+    margin: 0 auto; padding: 2.5rem 1.25rem 6rem;
+    max-width: 50rem;
+    color: var(--ink); background: var(--surface);
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: 1.02rem; line-height: 1.55;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact;
+  }
+  h1, h2, h3, h4, .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  h1 { font-size: 1.55rem; line-height: 1.25; margin: 0 0 .25rem; }
+  h2 { font-size: 1.22rem; margin: 2.4rem 0 .6rem; border-bottom: 2px solid var(--ink); padding-bottom: .25rem; }
+  h3 { font-size: 1.02rem; margin: 1.6rem 0 .4rem; }
+  h4 { font-size: .95rem; margin: 1.2rem 0 .3rem; }
+  p { margin: .55rem 0; }
+  .meta { color: var(--ink-2); font-size: .88rem; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; margin-bottom: 1.6rem; }
+  .meta b { color: var(--ink); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .88em; background: var(--surface-2); padding: .05em .3em; border-radius: 3px; }
+  pre { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .7rem .9rem; overflow-x: auto; font-size: .82rem; line-height: 1.45; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: .8rem 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .86rem; }
+  th { text-align: left; border-bottom: 2px solid var(--ink); padding: .3rem .5rem; vertical-align: bottom; }
+  td { border-bottom: 1px solid var(--rule); padding: .3rem .5rem; vertical-align: top; }
+  tr:last-child td { border-bottom: 1px solid var(--ink-3); }
+  figure { margin: 1.4rem 0; }
+  figcaption { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .84rem; color: var(--ink-2); margin-top: .45rem; line-height: 1.45; }
+  svg, img { max-width: 100%; height: auto; display: block; }
+  .vocab { background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem 1rem; font-size: .92rem; }
+  .vocab dt { font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; margin-top: .5rem; }
+  .vocab dd { margin: .1rem 0 0 0; }
+  .callout { border-left: 4px solid var(--blue); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .ruling { border-left: 4px solid var(--green); background: var(--surface-2); padding: .6rem .9rem; margin: .9rem 0; font-size: .95rem; }
+  .appendix-divider { margin: 3.5rem 0 2rem; border: none; border-top: 4px double var(--ink); }
+  .toc { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: .88rem; column-count: 2; column-gap: 2rem; background: var(--surface-2); border: 1px solid var(--rule); border-radius: 6px; padding: .9rem 1.2rem; }
+  .toc a { color: var(--blue); text-decoration: none; }
+  .toc div { break-inside: avoid; margin: .18rem 0; }
+  a { color: var(--blue); }
+  @media print {
+    /* memo-print-scope: printing stops at the appendix divider. To print appendices too,
+       set <html data-print="all"> (the on-screen "Print: memo only / all" toggle does this). */
+    :root:not([data-print="all"]) .appendix-divider,
+    :root:not([data-print="all"]) .appendix-divider ~ * { display: none !important; }
+    body { font-size: 10.5pt; max-width: none; padding: 0; }
+    h2, h3, h4 { break-after: avoid; }
+    /* memo-print-breaks: `break-inside: avoid` is a trap on anything that can
+       grow past one page — a decision table, a long code block, a ruling. The
+       browser obeys by moving the element to a fresh page, blanking the rest of
+       the current one, and then splits it anyway because it still does not fit.
+       So prose and tables break in place, with orphans/widows holding at least
+       two lines either side of the break, and a table's <thead> repeating on
+       the continuation page. Put the header row in <thead> for that to work. */
+    table { break-inside: auto; }
+    thead { display: table-header-group; }
+    p, li, dd, td, th, pre, .callout, .ruling, .vocab { orphans: 2; widows: 2; }
+    /* Figures keep the avoid: half a diagram on each page is unreadable, and
+       moving a whole figure to its own page is right where a table's move is
+       wrong. A diagram taller than a page still needs capping, but the cap
+       depends on the figure's own layout, so it belongs in the document: give
+       that figure's diagram a print `max-height` a little under the page. */
+    figure { break-inside: avoid; }
+    .toc { column-count: 2; }
+    a { color: var(--ink); text-decoration: none; }
+  }
+</style>
+
+<h1>Auto PM plan — close the bug dialog as soon as the bug is filed</h1>
+<p class="sans"><small>Author: Auto PM, Claude Opus 5.5 <code>328284a0</code> · Experiment <code>x-2026w52-bug-report-early-close</code> · Cycle #2879 · Goal #2170 · 2026-12-21</small></p>
+
+<h2>Memo</h2>
+
+<p><b>Filing a bug from the web app should hold the dialog for about 1.3 seconds instead of 7.3.</b> Today the dialog stays open, buttons disabled, until sm has filed the GitHub issue, tidied the Bugs lane on the board and started the agent, one step after another. The bug itself is safely filed after the first second or so. With this change the dialog closes then, sm finishes the rest on its own, and a short notice says when the agent is running or that it could not start. It also gets the agent started sooner, because tidying old links moves behind it. The change ships behind a switch and undoes itself when switched off, so no yes is needed.</p>
+
+<p><b>Terms.</b> The <i>bug dialog</i> is "Report a bug" in the web app: type what is wrong, optionally start an agent on it. The <i>Bugs lane</i> is the row on the Board that lists open bugs; sm keeps it by linking each bug to a standing GitHub ticket named "Bugs" (#1894). A <i>notice</i> here is the small dark bar the web app shows at the bottom of the screen for a few seconds, not a push. A <i>switch</i> is an on/off setting sm reads live; off means exactly today's behaviour.</p>
+
+<h3>Evidence</h3>
+
+<p>Every bug filed from the web app, from the activity log. The time is how long the server took to answer, which is how long the dialog stayed blocked:</p>
+<table>
+<thead><tr><th>Week</th><th>Bugs filed</th><th>Mean wait</th></tr></thead>
+<tbody>
+<tr><td>Oct 12 – 18</td><td>14</td><td>5.0 s</td></tr>
+<tr><td>Oct 19 – 25</td><td>13</td><td>6.4 s</td></tr>
+<tr><td>Oct 26 – Nov 1</td><td>11</td><td>5.7 s</td></tr>
+<tr><td>Nov 2 – 22 (three weeks)</td><td>7</td><td>5.8 s</td></tr>
+<tr><td>Nov 23 – 29</td><td>0</td><td>—</td></tr>
+<tr><td>Nov 30 – Dec 6</td><td>11</td><td>9.1 s</td></tr>
+<tr><td>Dec 7 – 13</td><td>11</td><td>7.8 s</td></tr>
+<tr><td>Dec 14 – 20</td><td>9</td><td>6.7 s</td></tr>
+</tbody>
+</table>
+<p>No filing in December took under 4.5 s, and the wait sits in the middle of other work: 8 of last week's 9 bugs were filed from the terminal page. All 20 bugs filed in the last two weeks also started an agent. The board's own event log shows when each issue existed on GitHub: between 0.8 and 1.8 s after the press on average (the log keeps whole seconds). Everything after that is work Rajesh does not need to wait for:</p>
+
+<figure>
+<svg viewBox="0 0 640 150" role="img" aria-label="How long the bug dialog blocks, today and with the switch on">
+  <style>.l{font:12px -apple-system,Helvetica,Arial,sans-serif;fill:var(--ink-2)}.v{font:12px -apple-system,Helvetica,Arial,sans-serif;fill:var(--ink)}.k{font:12px -apple-system,Helvetica,Arial,sans-serif;fill:#0b0b0b}.w{font:12px -apple-system,Helvetica,Arial,sans-serif;fill:#fff}</style>
+  <text class="l" x="0" y="26">Today</text>
+  <rect x="120" y="12" width="88" height="22" fill="#e34948"/><text class="w" x="126" y="27">file issue</text>
+  <rect x="210" y="12" width="406" height="22" fill="#eb6834"/><text class="w" x="218" y="27">tidy the Bugs lane, link the bug, start the agent (≈ 6 s)</text>
+  <text class="v" x="120" y="50">dialog blocked for 7.3 s (mean of 20)</text>
+  <line x1="0" y1="64" x2="640" y2="64" stroke="#e2e1dc"/>
+  <text class="l" x="0" y="92">Switch on</text>
+  <rect x="120" y="78" width="88" height="22" fill="#e34948"/><text class="w" x="126" y="93">file issue</text>
+  <rect x="210" y="78" width="338" height="22" fill="#d9d7d0"/><text class="k" x="218" y="93">link the bug, start the agent</text>
+  <rect x="550" y="78" width="66" height="22" fill="#eceae5"/><text class="k" x="556" y="93">tidy lane</text>
+  <text class="v" x="120" y="116">dialog closes at ≈ 1.3 s (expected); the grey steps run on the server</text>
+  <text class="l" x="0" y="142">Red and orange: Rajesh waits. Grey: he does not. Bars share one scale.</text>
+</svg>
+<figcaption>Bugs filed Dec 7 – 20. "Tidy the lane" removes the links to bugs closed since the last report, two GitHub calls each. It ran in 13 of the 20 filings; those averaged 8.1 s against 5.9 s for the rest.</figcaption>
+</figure>
+
+<p>Size, honestly: about 6 seconds per bug at 9 to 11 bugs a week, so about a minute a week, on a button Rajesh presses in most weeks. It costs about 3 Codex points that would otherwise expire.</p>
+
+<h3>The change</h3>
+<p>The dialog closes when the bug is filed. If GitHub refuses the issue, the dialog stays open with the error and the typed text, as today. After it closes, one of three notices follows. No push is sent and nothing changes on the phone app.</p>
+
+<figure>
+<style>
+.mk{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;font:13px -apple-system,Helvetica,Arial,sans-serif}
+.mk .s{border:1px solid #cfcdc6;border-radius:8px;background:#f4f3f0;padding:12px;min-height:190px;position:relative;color:#0b0b0b}
+.mk .c{font-size:12px;color:#52514e;margin-bottom:8px}
+.mk .d{background:#fff;border:1px solid #d6d4cd;border-radius:8px;padding:10px;box-shadow:0 2px 8px rgba(0,0,0,.12)}
+.mk .d b{display:block;margin-bottom:6px}
+.mk .t{border:1px solid #d6d4cd;border-radius:5px;padding:6px;color:#0b0b0b;margin-bottom:8px}
+.mk .r{display:flex;justify-content:flex-end;gap:6px}
+.mk .b{border:1px solid #d6d4cd;border-radius:5px;padding:4px 10px;color:#8a8880}
+.mk .p{background:#9dbfe8;color:#fff;border-color:#9dbfe8}
+.mk .n{position:absolute;left:12px;right:12px;bottom:14px;display:flex;justify-content:center}
+.mk .n span{background:#0b0b0b;color:#fff;border-radius:8px;padding:7px 14px;max-width:100%}
+.mk .n u{font-weight:600;margin-left:10px}
+.mk .g{height:9px;background:#e2e1dc;border-radius:3px;margin:7px 0}
+</style>
+<div class="mk">
+<div class="s"><div class="c">Today, for 7.3 s: dialog blocked</div><div class="d"><b>Report a bug</b><div class="t">Reviewer agent not started.</div><div class="r"><span class="b">Cancel</span><span class="b p">Filing and starting…</span></div></div></div>
+<div class="s"><div class="c">Switch on, after about 1.3 s: dialog gone, page usable</div><div class="g"></div><div class="g" style="width:80%"></div><div class="g" style="width:90%"></div><div class="n"><span>Filed #2857 · starting an agent</span></div></div>
+<div class="s"><div class="c">A few seconds later: agent running. A click opens it</div><div class="g"></div><div class="g" style="width:80%"></div><div class="g" style="width:90%"></div><div class="n"><span>Started sm-2857</span></div></div>
+<div class="s"><div class="c">If the agent could not start (shown 30 s)</div><div class="g"></div><div class="g" style="width:80%"></div><div class="g" style="width:90%"></div><div class="n"><span>Filed #2857, but no agent started: model unavailable<u>Start</u></span></div></div>
+</div>
+<figcaption>Web app only; the phone app has no change. On a phone-width browser the dialog and the notices are the same components at full width. Without "Start an agent" the only notice is today's "Filed #2857".</figcaption>
+</figure>
+
+<h3>Path, test and timing</h3>
+<table>
+<tbody>
+<tr><td>Path</td><td><b>Switch, ships alone.</b> Key <code>autopm.bug-report-early-close</code>. Off is today's behaviour. The same GitHub writes happen as today, in a different order. Two columns are added to the private bug-report table; no existing row is rewritten. No messages, no text agents rely on.</td></tr>
+<tr><td>Metric</td><td>Mean seconds the server takes to answer a filed bug, from the activity log. Lower is better; the bar is 50% lower in both halves. Baseline 7.3 s over the 20 bugs filed Dec 7 – 20; sm freezes the real baseline from the 14 days before go-live. I predict about 80% lower.</td></tr>
+<tr><td>Guards</td><td>The change is reverted if any of these happens twice within 14 days: (1) a filing fails with a server error; (2) a bug is filed but its agent does not start; (3) a bug report is about the bug dialog. In the last 14 days: none, none and one (Dec 7). Plus the built-in ones: any 👎, or Rajesh switching it off.</td></tr>
+<tr><td>Window</td><td>28 days, not the usual 14: sm needs 10 bugs in each half, and the holidays may bring fewer than the recent 9–11 a week.</td></tr>
+<tr><td>Timeline</td><td>Plan review now; build ticket on merge; deploy dark, switch on after a clean dark check; measured 28 days after go-live, about Jan 18.</td></tr>
+<tr><td>Lasting side effects</td><td>The two added columns stay if the change is reverted. Nothing reads them with the switch off.</td></tr>
+<tr><td>Cost</td><td>One build ticket, Mid tier, Codex <code>gpt-6-sol</code> medium: 3 Codex points. No Claude build points.</td></tr>
+</tbody>
+</table>
+
+<p><b>What gets worse.</b> If sm restarts in the few seconds between closing the dialog and starting the agent, the agent does not start; the page then shows the "no agent started" notice with its Start button. If the page is also reloaded in those seconds, no notice appears, and the bug sits in the Bugs lane without an agent. The Board shows it as ready to start.</p>
+
+<p><b>Collisions.</b> No other agent holds session-manager work today and no pull request is open. None of Rajesh's open session-manager tickets (#2873, #2861, #2164, #2155) touches the bug dialog.</p>
+
+<hr class="appendix-divider">
+
+<h2>Appendices</h2>
+
+<h3>A. Behaviour</h3>
+<p><b>A.1 Today.</b> <code>POST /client/bug-reports</code> (<code>file_bug_report</code>, <code>crates/sm-server/src/http/bugs.rs</code>) runs in order: (1) validate, and check the provider and reviewer when <code>start</code> is present; (2) store the report; (3) <code>create_issue</code> and <code>mark_filed</code>; (4) <code>put_on_board</code>, which through <code>link_bug</code> checks the Bugs ticket on GitHub, removes each link from it to a closed bug (one read and one mutation each), adds the new bug's link (one read, one mutation) and recomputes the board, all under <code>board_lock</code>, then adds the lane if absent; (5) <code>request_pass</code>; (6) when <code>start</code> is present, <code>start_on_bug</code>, which waits up to 15 s for the ticket's board facts and runs board Start. It then answers with <code>bug_id</code>, <code>issue</code>, <code>facts_url</code>, <code>on_board</code>, <code>board_note</code>, <code>started</code>, <code>start_error</code>. The web dialog (<code>fileBug</code>, <code>crates/sm-server/src/web/board-start.js</code>) closes on the answer and shows one notice from <code>filedText</code>; on <code>start_error</code> it stays open in its "filed" state with a Start button.</p>
+
+<p><b>A.2 Early answer.</b> The request gains an optional boolean <code>answer_early</code>, default false. The server answers early only when the switch is on <i>and</i> <code>answer_early</code> is true. Then:</p>
+<ol>
+<li>Steps 1–3 of A.1 run as today, with today's errors and status codes. A refused issue still answers 502 with <code>bug_id</code>.</li>
+<li>If <code>start</code> is present, the server writes <code>start_state = 'starting'</code> on the report row in the same statement or transaction as <code>mark_filed</code>.</li>
+<li>It records the report as pending in an in-memory map keyed by bug id, spawns a background task, and answers 200 with today's fields plus <code>"pending": true</code>. In this answer <code>on_board</code>, <code>board_note</code>, <code>started</code> and <code>start_error</code> are null.</li>
+<li>The background task runs, in order: put the bug on the board as step 4 but <b>without</b> removing closed links; <code>request_pass</code>; when <code>start</code> is present, start the agent with today's rules, including "not on the board: …" as the start error when the board step failed; record the outcome (next item); remove the Bugs ticket's links to closed bugs with today's rules, under <code>board_lock</code>, then recompute, send board alerts as <code>link_bug</code> does, and <code>request_pass</code>. A failure to remove a link is logged as today and affects nothing else; the next filing removes it.</li>
+<li>Outcome: the map entry becomes done with <code>on_board</code>, <code>board_note</code>, <code>started</code>, <code>start_error</code> exactly as today's answer would carry them. When <code>start</code> was present the row gets <code>start_state = 'started'</code>, or <code>'failed'</code> with the error in <code>start_error</code>. A panic in the board or start step counts as a failed start with the error "sm hit an internal error". Done entries leave the map after 10 minutes.</li>
+</ol>
+<p>With the switch off, or without <code>answer_early</code>, the handler is today's code in today's order, <code>pending</code> is absent, and the new columns stay null. The Android app does not send <code>answer_early</code>. A tab running older JavaScript does not either, so it keeps today's behaviour until it reloads.</p>
+
+<p><b>A.3 Stored columns.</b> <code>bug_reports</code> gains <code>start_state TEXT</code> and <code>start_error TEXT</code> through the existing <code>ADDED_COLUMNS</code> list in <code>crates/sm-server/src/bug_reports.rs</code>. Null means no agent was requested or the row predates this change.</p>
+
+<p><b>A.4 Progress route.</b> <code>GET /client/bug-reports/{bug_id}/progress</code>, guarded exactly as <code>GET /client/bug-reports/options</code>. It answers <code>{"state": "pending" | "done", "on_board", "board_note", "started", "start_error"}</code>; the last four are null while pending. It writes nothing. Resolution order: the map entry if there is one; else the stored row, always <code>done</code>: <code>start_state = 'starting'</code> gives <code>start_error</code> "sm restarted before the agent started"; <code>'failed'</code> gives the stored error; anything else gives nulls. An unknown bug id answers 404. Register the action as <code>bug.progress</code> in <code>owner_events.rs</code>, and add the path wherever the options route is listed (the read-surface check in <code>http.rs</code>, the route contract manifest and its tests).</p>
+
+<p><b>A.5 Web.</b> The dialog reads the switch with <code>useSwitch('autopm.bug-report-early-close')</code> and sends <code>answer_early: true</code> only when it is on. For an answer without <code>pending: true</code> it does what it does today. For <code>pending: true</code>:</p>
+<ol>
+<li>Emit <code>board-changed</code>, close the dialog, and show <code>Filed #N · starting an agent</code> (agent requested) or <code>Filed #N</code> (none). A click opens the issue, as today.</li>
+<li>Outside the dialog component, which is now unmounted, ask the progress route once a second until <code>done</code>, for at most 90 s. These requests carry <code>x-sm-bg: 1</code>, so the activity log does not count them as owner actions. A failed request (network, or 5xx while sm restarts) is retried at the next second; a 404 ends the wait.</li>
+<li>On <code>done</code>, emit <code>board-changed</code>, then show one notice:
+<ul>
+<li><code>started</code>: <code>Started &lt;name&gt;</code>; a click opens the agent's panel, as today.</li>
+<li><code>start_error</code>: <code>Filed #N, but no agent started: &lt;error&gt;</code> for 30 s with the action <b>Start</b>. It sends today's <code>POST /client/board/start</code> with the same choices (<code>bugStartBody</code>); success shows <code>Started &lt;name&gt;</code>, failure shows this same notice with the new error. While that request runs, a second click does nothing.</li>
+<li>no agent requested and <code>board_note</code> set: <code>#N is not on the board</code>; a click opens the issue.</li>
+<li>no agent requested and no note: no notice.</li>
+</ul></li>
+<li>After 90 s without <code>done</code>, or on 404, when an agent was requested: <code>Filed #N. Check the Board for its agent</code>; a click opens the Board. When none was requested, nothing.</li>
+</ol>
+<p>Two bugs filed in quick succession are watched independently. Loading a local model before filing (<code>ensureLocalLoaded</code>) still happens in the dialog, before the request, as today.</p>
+
+<p><b>A.6 Examples.</b> Rajesh files a bug with an agent while two old bugs have closed. Switch off: issue, drop link 1, drop link 2, add link, start agent, answer at about 8 s. Switch on: issue, answer at about 1.3 s; add link; start agent; the page shows "Started sm-N"; then drop links 1 and 2. GitHub ends in the same state. If sm restarts right after the answer: the page's next successful progress request finds no map entry and a row at <code>starting</code>, and shows "Filed #N, but no agent started: sm restarted before the agent started" with Start. If the agent had in fact been created just before the restart, Start answers today's 409 "was claimed while starting", so no second agent appears.</p>
+
+<h3>B. Tests</h3>
+<p>Rust, through <code>scripts/test-rust-isolated.sh</code>, in <code>crates/sm-server/tests/board_http.rs</code> beside the existing bug tests:</p>
+<ol>
+<li><b>Off equals today:</b> switch off with <code>answer_early: true</code>, and switch on without it: the answer has today's fields and values, no <code>pending</code>, the fake GitHub source sees today's calls in today's order, and the new columns are null.</li>
+<li><b>Early answer:</b> switch on with the flag and a fake source that blocks on its first link call: the POST answers with <code>pending: true</code> while blocked; progress says <code>pending</code>; after release it says <code>done</code> with the same <code>started</code> shape as today, and the row says <code>started</code>.</li>
+<li><b>Order:</b> with two closed bugs linked, the new link is added and the agent started before either old link is removed, and the final links equal those of the switch-off run.</li>
+<li><b>Failures:</b> a refused issue answers 502 with <code>bug_id</code> and starts no task; a refused link gives <code>done</code> with the board note and, with an agent requested, the "not on the board" start error and a <code>failed</code> row; a failed start gives its error and a <code>failed</code> row; a failed removal of an old link leaves the outcome <code>started</code>.</li>
+<li><b>Restart:</b> a fresh app state over the same database with a row at <code>starting</code> answers <code>done</code> with the restart error and leaves the row unchanged.</li>
+<li><b>Access and logging:</b> the progress route refuses a non-owner as the options route does, answers 404 for an unknown id, and is not logged when sent with <code>x-sm-bg: 1</code>.</li>
+<li><b>Old database:</b> opening a bug-report database without the new columns adds them and keeps every row.</li>
+</ol>
+<p>Web, beside the existing bug-dialog test in <code>scripts/test-web-notes.mjs</code>: switch off sends no <code>answer_early</code> and behaves as today; switch on closes the dialog on <code>pending</code> and shows each notice in A.5, including retry after a failed progress request, the Start action's success and repeat failure, and the 90 s limit under a fake clock; progress requests carry <code>x-sm-bg: 1</code>. The PR carries screenshots of the four mock states at desktop and phone width.</p>
+
+<h3>C. Measurement</h3>
+<p>The query files carry no comments: the runner requires the text to begin with <code>SELECT</code> or <code>WITH</code>.</p>
+<p><b>C.1 Metric</b> <code>docs/autopm/metrics/x-2026w52-bug-report-early-close.sql</code>: one row per successful web <code>bug.report</code>, value = handler milliseconds. <code>{"query": "docs/autopm/metrics/x-2026w52-bug-report-early-close.sql", "stat": "mean", "direction": "lower", "min_change_pct": 50}</code>. On Dec 7 – 20: n = 20, mean 7,321 ms. Three rejected requests (400, under 0.7 s) are excluded: nothing was filed.</p>
+<p><b>C.2 Guards.</b> <code>[{"query": "docs/autopm/metrics/x-2026w52-bug-report-early-close.guard-errors.sql", "stat": "mean", "bad_direction": "higher", "max_worse_pct": 25}, {"query": "docs/autopm/metrics/x-2026w52-bug-report-early-close.guard-starts.sql", …same…}, {"query": "docs/autopm/metrics/x-2026w52-bug-report-early-close.guard-bugs.sql", …same…}]</code>. Each query returns one row per bad event, valued 1 when another came less than 14 days before it and 0 otherwise. The baseline mean is then 0 unless two came close together, and with a zero baseline the contract fails a mean guard at any value above 0: exactly when a second event follows within 14 days. The usual per-day guard fails only at 2 a day, which at about 1.5 bugs a day would miss almost anything. <code>guard-starts</code> takes report rows at <code>failed</code>, or still at <code>starting</code> 10 minutes after filing. It reads the A.3 column, so it runs only once the build is deployed and the report store has been opened once; the dark check opens a stored report first and runs the query before go-live.</p>
+<p><b>C.3 What the metric does not show.</b> Moving work behind the answer would lower it even if agents started later or not at all. Guard (2) catches agents that do not start. The readout also reports the time from filing to the board's <code>agent_started</code> event, before and after (4–10 s in the baseline).</p>
+
+<h3>D. Build ticket</h3>
+<p>One ticket, <code>Tier: Mid</code>, Codex <code>gpt-6-sol</code> medium, 3 points. Body: experiment id, switch key, A.1–A.6, the tests in B, metric path C.1. Files: <code>http/bugs.rs</code>, <code>bug_reports.rs</code>, <code>owner_events.rs</code>, <code>http.rs</code>, <code>web/board-start.js</code>, their tests and the route manifest. Usual workflow: worktree, PR with <code>Closes #N</code>, <code>sm request-review</code>, merge on a clean review, <code>scripts/restart-rust-server.sh</code> through the sm queue, cleanup. Do not turn the switch on.</p>
+
+<h3>E. FAQ</h3>
+<p><b>Why not just make the steps faster?</b> The remaining steps are several GitHub calls, each needing the one before, plus an agent launch. Running some in parallel saves one or two seconds of the six. Not waiting saves all of them.</p>
+<p><b>Why not close the dialog before the issue exists?</b> GitHub can refuse an issue, and the dialog holds the typed text. Waiting about a second keeps that failure where the text is.</p>
+<p><b>Why a stored state as well as the in-memory map?</b> The map answers quickly while the work runs. The stored state is what remains after a restart, and what the guard counts.</p>
+
+<!-- memo-dark-mode: screen-only dark theme + toggle. Print always uses the light palette.
+     The block is self-contained and appended to every memo that uses the house tokens;
+     it only overrides custom properties, so the original stylesheet stays untouched. -->
+<style id="memo-dark-style">
+  :root[data-theme="dark"] {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+  }
+  @media screen and (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+    --ink: #e6e4de; --ink-2: #b1afa7; --ink-3: #83817a; --ink2: #b1afa7;
+    --surface: #1b1b19; --surface-2: #262622; --surface2: #262622;
+    --rule: #3b3b37;
+    --blue: #6db1f7; --orange: #f5885a; --red: #f37c7b;
+    --green: #5cc95c; --violet: #a89bf0;
+    }
+  }
+  #memo-theme-toggle, #memo-print-toggle {
+    position: fixed; top: .8rem; right: .8rem; z-index: 10;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: .78rem; line-height: 1;
+    color: var(--ink-2); background: var(--surface-2);
+    border: 1px solid var(--rule); border-radius: 999px;
+    padding: .45em .9em; cursor: pointer;
+  }
+  #memo-print-toggle { right: 6.2rem; }
+  #memo-theme-toggle:hover, #memo-print-toggle:hover { color: var(--ink); border-color: var(--ink-3); }
+  @media print {
+    #memo-theme-toggle, #memo-print-toggle { display: none; }
+    :root[data-theme="dark"] {
+      --ink: #0b0b0b; --ink-2: #52514e; --ink-3: #8a8880; --ink2: #52514e;
+      --surface: #fcfcfb; --surface-2: #f4f3f0; --surface2: #f4f3f0;
+      --rule: #e2e1dc;
+      --blue: #2a78d6; --orange: #eb6834; --red: #e34948;
+      --green: #008300; --violet: #4a3aa7;
+    }
+  }
+</style>
+<script>
+(function () {
+  var root = document.documentElement;
+  var KEY = 'memo-theme';
+  var saved = null;
+  if (!window.frameElement) {
+    try { saved = localStorage.getItem(KEY); } catch (e) {}
+    if (saved === 'dark' || saved === 'light') root.setAttribute('data-theme', saved);
+  }
+  function isDark() {
+    return root.getAttribute('data-theme') === 'dark' ||
+      (!root.hasAttribute('data-theme') && matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+  var btn = document.createElement('button');
+  btn.id = 'memo-theme-toggle';
+  btn.type = 'button';
+  function label() {
+    btn.textContent = isDark() ? '☀︎ Light' : '☾ Dark';
+  }
+  btn.onclick = function () {
+    var dark = isDark();
+    root.setAttribute('data-theme', dark ? 'light' : 'dark');
+    if (!window.frameElement) {
+      try { localStorage.setItem(KEY, dark ? 'light' : 'dark'); } catch (e) {}
+    }
+    label();
+  };
+  new MutationObserver(label).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', label);
+  label();
+  document.body.appendChild(btn);
+  var pbtn = document.createElement('button');
+  pbtn.id = 'memo-print-toggle';
+  pbtn.type = 'button';
+  function plabel() {
+    pbtn.textContent = root.getAttribute('data-print') === 'all' ? '⎙ Print: all' : '⎙ Print: memo only';
+  }
+  pbtn.onclick = function () {
+    if (root.getAttribute('data-print') === 'all') { root.removeAttribute('data-print'); } else { root.setAttribute('data-print', 'all'); }
+    plabel();
+  };
+  plabel();
+  document.body.appendChild(pbtn);
+})();
+</script>
