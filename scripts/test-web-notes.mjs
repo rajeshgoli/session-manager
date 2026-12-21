@@ -134,11 +134,10 @@ test('filing a bug immediately signals the mounted board to reload', async () =>
   try {
     const context = await browser.newContext();
     await context.route('**/*', server());
-    const posts = [];
-    await context.route('**/client/bug-reports', route => { posts.push(route.request().postDataJSON()); return route.fulfill({ json: {
+    await context.route('**/client/bug-reports', route => route.fulfill({ json: {
       issue: { repo: 'rajeshgoli/session-manager', number: 43, url: 'https://github.com/rajeshgoli/session-manager/issues/43' },
       on_board: true, started: null, start_error: null,
-    } }); });
+    } }));
     const page = await context.newPage();
     await page.goto(`${origin}/notes`);
     await page.locator('.note-card').first().waitFor();
@@ -157,87 +156,7 @@ test('filing a bug immediately signals the mounted board to reload', async () =>
     await page.getByRole('button', { name: 'File bug', exact: true }).click();
     await page.waitForFunction(() => window.boardChanges === 1);
     assert.equal(await page.locator('.bug-report').count(), 0);
-    assert.equal(posts[0].answer_early, undefined);
     await context.close();
-  } finally { await browser.close(); }
-});
-
-test('early bug answer closes the dialog and watches progress in the background', async () => {
-  const browser = await chromium.launch({ channel: 'chrome', headless: true });
-  try {
-    const context = await browser.newContext();
-    await context.route('**/*', server());
-    await context.route('**/client/settings', route => route.fulfill({ json: { switches: { 'autopm.bug-report-early-close': true }, new_agent: { workspaces: ['/repo'], provider: 'claude', claude: {}, codex: {} } } }));
-    const posts = [], polls = [];
-    await context.route('**/client/bug-reports', route => {
-      posts.push(route.request().postDataJSON());
-      return route.fulfill({ json: { bug_id: 'BR-test', pending: true, issue: { repo: 'rajeshgoli/session-manager', number: 43, url: 'https://github.com/rajeshgoli/session-manager/issues/43' } } });
-    });
-    await context.route('**/client/bug-reports/BR-test/progress', route => {
-      polls.push(route.request().headers()['x-sm-bg']);
-      return route.fulfill({ json: { state: 'done', on_board: true, board_note: null, started: null, start_error: null } });
-    });
-    const page = await context.newPage();
-    await page.goto(`${origin}/notes`);
-    await page.locator('.note-card').first().waitFor();
-    await page.evaluate(async () => {
-      const { h, render } = await import('/assets/vendor/preact.module.js');
-      const { TicketStart } = await import('/assets/board-start.js');
-      const { setShared } = await import('/assets/ui.js');
-      setShared('switches', { 'autopm.bug-report-early-close': true });
-      const host = document.createElement('div');
-      document.body.append(host);
-      render(h(TicketStart, { mode: 'bug', bug: { page: 'Board' }, onClose: () => render(null, host) }), host);
-    });
-    await page.getByRole('textbox', { name: "What's wrong" }).fill('Early report');
-    await page.getByRole('button', { name: 'File bug', exact: true }).click();
-    await page.waitForFunction(() => !document.querySelector('.bug-report'));
-    await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('Filed #43'));
-    await page.waitForTimeout(1200);
-    assert.equal(posts[0].answer_early, true);
-    assert.deepEqual(polls, ['1']);
-    await context.close();
-  } finally { await browser.close(); }
-});
-
-test('bug report states at desktop and phone widths', { skip: !process.env.SHOTS_DIR }, async () => {
-  const browser = await chromium.launch({ channel: 'chrome', headless: true });
-  await mkdir(process.env.SHOTS_DIR, { recursive: true });
-  try {
-    for (const width of [1440, 390]) {
-      const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 900 } });
-      await context.route('**/*', server());
-      const page = await context.newPage();
-      await page.goto(`${origin}/notes`);
-      await page.locator('.note-card').first().waitFor();
-      await page.evaluate(async () => {
-        const { h, render } = await import('/assets/vendor/preact.module.js');
-        const { TicketStart } = await import('/assets/board-start.js');
-        const host = document.createElement('div');
-        host.id = 'bug-shot-host';
-        document.body.append(host);
-        render(h(TicketStart, { mode: 'bug', bug: { page: 'Board' }, onClose: () => render(null, host) }), host);
-      });
-      await page.getByRole('textbox', { name: "What's wrong" }).fill('The Board does not show my new bug');
-      await page.screenshot({ path: `${process.env.SHOTS_DIR}/bug-dialog-${width}.png` });
-      await page.evaluate(async () => {
-        const { render } = await import('/assets/vendor/preact.module.js');
-        const { toast } = await import('/assets/ui.js');
-        render(null, document.getElementById('bug-shot-host'));
-        toast('Filed #2857 · starting an agent');
-      });
-      await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('starting an agent'));
-      await page.screenshot({ path: `${process.env.SHOTS_DIR}/bug-filed-${width}.png` });
-      await page.waitForFunction(() => document.querySelectorAll('.toast').length === 0);
-      await page.evaluate(async () => { const { toast } = await import('/assets/ui.js'); toast('Started sm-2857'); });
-      await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('Started sm-2857'));
-      await page.screenshot({ path: `${process.env.SHOTS_DIR}/bug-started-${width}.png` });
-      await page.waitForFunction(() => document.querySelectorAll('.toast').length === 0);
-      await page.evaluate(async () => { const { toast } = await import('/assets/ui.js'); toast('Filed #2857, but no agent started: model unavailable', null, { ms: 30000, action: { label: 'Start', run: () => {} } }); });
-      await page.waitForFunction(() => document.querySelector('.toast')?.textContent?.includes('model unavailable'));
-      await page.screenshot({ path: `${process.env.SHOTS_DIR}/bug-failed-${width}.png` });
-      await context.close();
-    }
   } finally { await browser.close(); }
 });
 

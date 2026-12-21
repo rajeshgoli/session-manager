@@ -726,7 +726,6 @@ pub struct AppState {
     board_source: Arc<dyn crate::board::sync::BoardSource>,
     /// Serializes board passes, recomputes, and lane and link writes.
     board_lock: Arc<Mutex<()>>,
-    bug_progress: Arc<Mutex<BTreeMap<String, (std::time::Instant, Value)>>>,
     /// Serializes each automatic launch with owner cancellation and Pause.
     board_auto_start_gate: Arc<AsyncMutex<()>>,
     /// When each user last used the web app (`POST /client/web-active`);
@@ -999,7 +998,6 @@ impl AppState {
             merge_hold_source: Arc::new(merge_holds::GhMergeHoldSource),
             board_source: Arc::new(board::GhCliBoardSource),
             board_lock: Arc::new(Mutex::new(())),
-            bug_progress: Arc::new(Mutex::new(BTreeMap::new())),
             board_auto_start_gate: Arc::new(AsyncMutex::new(())),
             owner_web_active: Arc::new(Mutex::new(BTreeMap::new())),
             board_wake,
@@ -2101,10 +2099,6 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/client/bug-reports", post(bugs::file_bug_report))
         .route("/client/bug-reports/options", get(bugs::bug_report_options))
-        .route(
-            "/client/bug-reports/{bug_id}/progress",
-            get(bugs::bug_report_progress),
-        )
         .route("/bug-reports/{bug_id}", get(bugs::bug_report_page))
         .route(
             "/bug-reports/{bug_id}/screenshot.png",
@@ -17265,7 +17259,6 @@ fn is_protected_read_surface(method: &str, path: &str) -> bool {
         || path == "/client/board/badge"
         || path == "/client/board/start-options"
         || path == "/client/bug-reports/options"
-        || (path.starts_with("/client/bug-reports/") && path.ends_with("/progress"))
         || path.starts_with("/bug-reports/")
         || path.starts_with("/client/github/")
         || path == "/client/settings"
@@ -23862,7 +23855,7 @@ mod tests {
     }
 
     /// Spec 1710 D3 reads, by group: queue and Mac, analytics, agents, follows.
-    const OWNER_WEB_READS: [&str; 36] = [
+    const OWNER_WEB_READS: [&str; 35] = [
         "/client/terminal/file?session=fork1001&path=missing.txt",
         "/notes/activity",
         "/notes/missing/activity",
@@ -23897,7 +23890,6 @@ mod tests {
         "/client/follows",
         "/review-policies",
         "/bug-reports/BR-missing",
-        "/client/bug-reports/BR-missing/progress",
         "/bug-reports/BR-missing/screenshot.png",
     ];
 
