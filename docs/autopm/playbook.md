@@ -21,6 +21,8 @@ merge or drop the weakest entries. Keep these six sections.
   Oct 26; message opens come almost all from Android (25 of 27, Nov 30–Dec 13). (readout 2026-W51)
 - Files bugs from the web dialog, always with an agent: 20 in Dec 7–20. Volume swings: 0–14 a week since
   Oct 12. Each filing blocked the dialog 7.3 s on average. (plan #2880, 2026-12-21)
+- Away over the holidays: 165 owner actions Dec 22–28 against 300–1,500 a day before. A test whose half falls in
+  such a week gets extended (x-2026w51: 4 requests); mine the weeks around it instead. (readout 2026-W53)
 
 ## What worked
 - Answering an owner retire before worktree cleanup: mean 2.83 s → 0.21 s and 0.24 s in the two halves
@@ -46,6 +48,8 @@ merge or drop the weakest entries. Keep these six sections.
   Nov 16–22). Dropped again in W52: 18 starts one week, 6 on a single day the next. (readouts 2026-W48, W52)
 - Speeding up image pastes and session starts: paste time looks upload-bound (24 pastes, mean 4.6 s); session
   starts over 10 s were mostly local models loading. Dropped. (readout 2026-W52)
+- Spend page and handover setting: spend's 46 s mean was 13 loads in one 2-minute burst (Dec 10); handover
+  changes take ~1.1 s about half the time, ~10 a week. Too little felt wait to build for. (readout 2026-W53)
 
 ## Rules
 - Never infer disuse or backlog from stored state; check activity by surface. (two misreadings, session 8bbcb31a, 2026-10-15)
