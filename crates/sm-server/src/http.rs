@@ -12880,7 +12880,6 @@ async fn retire_session_after_auth(
     let no_wait = retire_without_cleanup_wait(
         cleanup_policy.allow_no_wait,
         requester_session_id,
-        state.autopm_switches.is_on("autopm.retire-no-wait"),
         owner_events::from_agent(&headers),
         owner_events::owner_surface(&state, &headers, Some(peer_addr)).map(|(surface, _)| surface),
     );
@@ -12981,13 +12980,11 @@ async fn retire_session_after_auth(
 fn retire_without_cleanup_wait(
     allow_no_wait: bool,
     requester_session_id: Option<&str>,
-    switch_on: bool,
     from_agent: bool,
     surface: Option<&str>,
 ) -> bool {
     allow_no_wait
         && requester_session_id.is_none()
-        && switch_on
         && !from_agent
         && matches!(surface, Some("web" | "android"))
 }
@@ -19301,53 +19298,30 @@ mod tests {
 
     #[test]
     fn only_owner_app_retires_can_skip_cleanup_wait() {
+        assert!(retire_without_cleanup_wait(true, None, false, Some("web")));
         assert!(retire_without_cleanup_wait(
             true,
             None,
-            true,
-            false,
-            Some("web")
-        ));
-        assert!(retire_without_cleanup_wait(
-            true,
-            None,
-            true,
             false,
             Some("android")
         ));
         assert!(!retire_without_cleanup_wait(
             true,
             Some("parent-session"),
-            true,
             false,
             Some("web")
         ));
+        assert!(!retire_without_cleanup_wait(true, None, true, Some("web")));
+        assert!(!retire_without_cleanup_wait(true, None, false, None));
         assert!(!retire_without_cleanup_wait(
             true,
             None,
-            false,
-            false,
-            Some("web")
-        ));
-        assert!(!retire_without_cleanup_wait(
-            true,
-            None,
-            true,
-            true,
-            Some("web")
-        ));
-        assert!(!retire_without_cleanup_wait(true, None, true, false, None));
-        assert!(!retire_without_cleanup_wait(
-            true,
-            None,
-            true,
             false,
             Some("guest")
         ));
         assert!(!retire_without_cleanup_wait(
             false,
             None,
-            true,
             false,
             Some("web")
         ));
@@ -19355,12 +19329,7 @@ mod tests {
 
     #[tokio::test]
     async fn owner_retire_skips_wait_but_finishes_reader_cleanup() {
-        for (surface, switch_on, expect_fast) in [
-            ("web", true, true),
-            ("android", true, true),
-            ("web", false, false),
-            ("loopback", true, false),
-        ] {
+        for (surface, expect_fast) in [("web", true), ("android", true), ("loopback", false)] {
             let base = env::temp_dir().join(format!(
                 "sm-retire-no-wait-{}-{}",
                 process::id(),
@@ -19421,16 +19390,6 @@ mod tests {
             docs::owner_doc_store(&state)
                 .set_reader("doc1", "reader1", checkout.to_str().unwrap())
                 .unwrap();
-            let conn = autopm::store(&state).open().unwrap();
-            conn.execute(
-                "INSERT INTO experiment_switches VALUES
-                ('autopm.retire-no-wait', 'test-retire', 1, 0, 1, 'test', NULL)",
-                [],
-            )
-            .unwrap();
-            state.autopm_switches.reload(&conn).unwrap();
-            state.autopm_switches.set_enabled(switch_on);
-
             let mut headers = HeaderMap::new();
             let peer = if surface == "loopback" {
                 headers.insert("host", "localhost:8420".parse().unwrap());
@@ -19507,7 +19466,7 @@ mod tests {
                 // catches a reply that waits for cleanup, which would hang.
                 let reply = tokio::time::timeout(Duration::from_secs(60), retire)
                     .await
-                    .unwrap_or_else(|_| panic!("{surface} switch_on={switch_on} waited"))
+                    .unwrap_or_else(|_| panic!("{surface} waited"))
                     .unwrap();
                 release_tx.send(()).unwrap();
                 reply
@@ -19520,7 +19479,7 @@ mod tests {
             assert_eq!(response["worktrees"], json!([]));
             assert_eq!(
                 checkout_at_reply, expect_fast,
-                "{surface} switch_on={switch_on}: a reply without waiting precedes \
+                "{surface}: a reply without waiting precedes \
                  cleanup; a waiting reply follows it"
             );
             tokio::time::timeout(Duration::from_secs(60), async {
