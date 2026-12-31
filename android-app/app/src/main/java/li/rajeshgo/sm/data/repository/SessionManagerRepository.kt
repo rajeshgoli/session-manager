@@ -27,6 +27,7 @@ import li.rajeshgo.sm.data.model.WhatRequestBody
 import li.rajeshgo.sm.data.model.WhatRequestRecord
 import li.rajeshgo.sm.data.remote.ApiService
 import li.rajeshgo.sm.data.remote.HttpClientFactory
+import li.rajeshgo.sm.data.remote.preferHybridTls
 import li.rajeshgo.sm.data.security.DeviceProof
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -351,7 +352,7 @@ class SessionManagerRepository(
             // Asynchronous I/O lets the coroutine deadline also bound a slow DNS lookup.
             suspendCancellableCoroutine { continuation ->
                 val client = OkHttpClient.Builder().callTimeout(700, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .followRedirects(false).followSslRedirects(false).build()
+                    .followRedirects(false).followSslRedirects(false).build().preferHybridTls()
                 val call = client.newCall(Request.Builder().url(route.lanProbeUrl).build())
                 continuation.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : okhttp3.Callback {
