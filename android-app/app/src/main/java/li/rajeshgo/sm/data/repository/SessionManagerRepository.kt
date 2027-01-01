@@ -19,6 +19,7 @@ import li.rajeshgo.sm.data.model.ClientBootstrapResponse
 import li.rajeshgo.sm.data.model.toShellSession
 import li.rajeshgo.sm.data.model.ClientSession
 import li.rajeshgo.sm.data.model.DeviceGoogleAuthResponse
+import li.rajeshgo.sm.data.model.MobileAttachTicketRequest
 import li.rajeshgo.sm.data.model.MobileAttachTicketResponse
 import li.rajeshgo.sm.data.model.SessionDetail
 import li.rajeshgo.sm.data.model.StudioSshStatusResponse
@@ -662,6 +663,7 @@ class SessionManagerRepository(
                 timestamp = proof.timestamp,
                 nonce = proof.nonce,
                 signature = proof.signature,
+                request = MobileAttachTicketRequest(mlDsa65 = proof.mlDsa65),
             )
         }.mapFailure(::classifyWriteFailure)
     }

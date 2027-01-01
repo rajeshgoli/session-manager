@@ -397,8 +397,15 @@ data class MobileTerminalMetadata(
 )
 
 @Serializable
+class TerminalSignature(
+    @SerialName("public_key") val publicKey: String,
+    val signature: String,
+)
+
+@Serializable
 data class MobileAttachTicketRequest(
     val mode: String = "terminal",
+    @SerialName("ml_dsa_65") val mlDsa65: TerminalSignature? = null,
 )
 
 @Serializable

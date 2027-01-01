@@ -231,6 +231,7 @@ pub(super) async fn create_ticket(
     let ticket_secret = random_urlsafe_token(40);
     let ticket = MobileTerminalTicket {
         kind: TerminalTicketKind::Browser,
+        ml_dsa_65: Default::default(),
         ticket_id: ticket_id.clone(),
         secret_hash: mobile_terminal_secret_hash(&state.mobile_terminal_secret, &ticket_secret)?,
         user_id: mobile_terminal_visible_user(&state.config, &actor_email)
