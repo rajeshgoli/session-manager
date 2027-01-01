@@ -1,23 +1,32 @@
 package li.rajeshgo.sm.data.security
 
+import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import li.rajeshgo.sm.data.model.TerminalSignature
 
 data class DeviceProof(
     val deviceKeyId: String,
     val timestamp: String,
     val nonce: String,
     val signature: String,
+    val mlDsa65: TerminalSignature? = null,
 )
 
-class DeviceKeyManager {
+class SocketProof(val signature: String, val mlDsa65Signature: String?)
+
+class DeviceKeyManager(private val context: Context? = null) {
     private val keyStore: KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
     fun deviceKeyId(): String {
@@ -34,15 +43,17 @@ class DeviceKeyManager {
         return "-----BEGIN PUBLIC KEY-----\n$body\n-----END PUBLIC KEY-----"
     }
 
-    fun signTicketRequest(
+    suspend fun signTicketRequest(
         method: String,
         path: String,
         sessionId: String,
         actorEmail: String,
-    ): DeviceProof {
-        val timestamp = (System.currentTimeMillis() / 1000L).toString()
-        val nonce = randomNonce()
+    ): DeviceProof = withContext(Dispatchers.IO) {
         val keyId = deviceKeyId()
+        val key = signingKey(keyId, create = true)
+        val timestamp = (System.currentTimeMillis() / 1000L).toString()
+        val random = randomNonce()
+        val nonce = optional { key?.bind(random) } ?: random
         val message = listOf(
             "SM-MOBILE-TERMINAL-TICKET-V1",
             method.uppercase(),
@@ -53,21 +64,22 @@ class DeviceKeyManager {
             timestamp,
             nonce,
         ).joinToString("\n")
-        return DeviceProof(
+        DeviceProof(
             deviceKeyId = keyId,
             timestamp = timestamp,
             nonce = nonce,
             signature = sign(message),
+            mlDsa65 = optional { key?.ticket(message) },
         )
     }
 
-    fun signWebSocketAuth(
+    suspend fun signWebSocketAuth(
         ticketId: String,
         sessionId: String,
         actorEmail: String,
         deviceKeyId: String,
         nonce: String,
-    ): String {
+    ): SocketProof = withContext(Dispatchers.IO) {
         val message = listOf(
             "SM-MOBILE-TERMINAL-WS-V1",
             ticketId,
@@ -76,7 +88,30 @@ class DeviceKeyManager {
             deviceKeyId,
             nonce,
         ).joinToString("\n")
-        return sign(message)
+        SocketProof(
+            signature = sign(message),
+            mlDsa65Signature = optional { signingKey(deviceKeyId, create = false)?.sign(message) },
+        )
+    }
+
+    private fun signingKey(id: String, create: Boolean): TerminalSigningKey? {
+        val app = context ?: return null
+        return optional { TerminalKeyStore.load(app.noBackupFilesDir, id, create) }
+    }
+
+    // Optional provider/storage failures never suppress the mandatory P-256
+    // signature. Do not log key material or provider exception messages.
+    private inline fun <T> optional(block: () -> T): T? {
+        try {
+            return block()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            Log.w("MobileTerminal", "ML-DSA-65 observation unavailable")
+        } catch (_: LinkageError) {
+            Log.w("MobileTerminal", "ML-DSA-65 provider unavailable")
+        }
+        return null
     }
 
     private fun sign(message: String): String {

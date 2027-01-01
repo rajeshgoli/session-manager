@@ -105,7 +105,7 @@ class WatchViewModel(application: Application, private val savedState: androidx.
 
     private val settingsRepository = SettingsRepository(application)
     private val sessionRepository = SessionManagerRepository(settingsRepository)
-    private val deviceKeyManager = DeviceKeyManager()
+    private val deviceKeyManager = DeviceKeyManager(application)
     private var refreshJob: Job? = null
     private val whatRequestJobs = mutableMapOf<String, Job>()
     // Bumped on every Studio SSH toggle so status reads that began before the
@@ -692,6 +692,8 @@ class WatchViewModel(application: Application, private val savedState: androidx.
                     return
                 }
                 val connectionGeneration = ++terminalConnectionGeneration
+                fun isCurrent() = terminalAttachToken == attachToken &&
+                    connectionGeneration == terminalConnectionGeneration && terminalForeground
                 updateTerminalIfCurrent(attachToken) {
                     it.copy(
                         status = if (attempt == 0) "requesting ticket" else "retrying attach",
@@ -706,16 +708,19 @@ class WatchViewModel(application: Application, private val savedState: androidx.
                         actorEmail = actorEmail,
                     )
                 }.getOrElse { error ->
-                    failInitialAttach(error)
+                    if (error is CancellationException) throw error
+                    if (isCurrent()) failInitialAttach(error)
                     return
                 }
+                if (!isCurrent()) return
                 val freshAccessToken = settingsRepository.accessToken.first()
                 if (freshAccessToken.isBlank() || settingsRepository.serverUrl.first() != serverUrl || settingsRepository.userEmail.first() != actorEmail) {
                     failInitialAttach(IllegalStateException("Sign in to reconnect"))
                     return
                 }
+                if (!isCurrent()) return
                 val ticketResult = sessionRepository.createMobileAttachTicket(serverUrl, freshAccessToken, session.id, proof)
-                if (terminalAttachToken != attachToken || connectionGeneration != terminalConnectionGeneration || !terminalForeground) return
+                if (!isCurrent()) return
                 ticketResult.onFailure { error ->
                     if (error is SessionManagerTransientException || error is SessionManagerBackendUnavailableException || error is java.io.IOException) {
                         updateTerminalIfCurrent(attachToken) { it.copy(status = "reconnecting", error = "Connection interrupted. Your draft is saved.") }
@@ -737,9 +742,11 @@ class WatchViewModel(application: Application, private val savedState: androidx.
                         nonce = wsNonce,
                     )
                 }.getOrElse { error ->
-                    failInitialAttach(error)
+                    if (error is CancellationException) throw error
+                    if (isCurrent()) failInitialAttach(error)
                     return
                 }
+                if (!isCurrent()) return
                 terminalWriter = null
                 terminalSocket?.close(1000, if (attempt == 0) "new attach" else "retry attach")
                 updateTerminalIfCurrent(attachToken) { it.copy(outputFrames = emptyList(), copyBuffer = "", connectionGeneration = connectionGeneration) }
@@ -755,10 +762,10 @@ class WatchViewModel(application: Application, private val savedState: androidx.
                             .put("ticket_secret", ticket.ticketSecret)
                             .put("device_key_id", ticket.deviceKeyId)
                             .put("nonce", wsNonce)
-                            .put("signature", wsSignature)
+                            .put("signature", wsSignature.signature)
+                            .put("ml_dsa_65_signature", wsSignature.mlDsa65Signature)
                         viewModelScope.launch {
-                            if (terminalSocket != webSocket || terminalAttachToken != attachToken ||
-                                connectionGeneration != terminalConnectionGeneration || !terminalForeground) {
+                            if (terminalSocket != webSocket || !isCurrent()) {
                                 webSocket.cancel()
                                 return@launch
                             }

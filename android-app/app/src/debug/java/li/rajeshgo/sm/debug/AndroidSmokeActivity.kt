@@ -74,7 +74,7 @@ private class AndroidSmokeRunner(
         val includeAttachTicket = intent.getBooleanExtra("include_attach_ticket", true)
 
         val settingsRepository = SettingsRepository(applicationContext)
-        val deviceKeyManager = DeviceKeyManager()
+        val deviceKeyManager = DeviceKeyManager(applicationContext)
         val sessionRepository = SessionManagerRepository(settingsRepository)
         var sessions: List<ClientSession> = emptyList()
         var attachSession: ClientSession? = null
@@ -354,7 +354,8 @@ private class AndroidSmokeRunner(
                         .put("ticket_secret", ticket.ticketSecret)
                         .put("device_key_id", ticket.deviceKeyId)
                         .put("nonce", wsNonce)
-                        .put("signature", wsSignature)
+                        .put("signature", wsSignature.signature)
+                        .put("ml_dsa_65_signature", wsSignature.mlDsa65Signature)
                     webSocket.send(authFrame.toString())
                     webSocket.send(
                         JSONObject()

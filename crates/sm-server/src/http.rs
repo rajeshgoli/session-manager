@@ -231,6 +231,7 @@ pub fn terminal_lan_router(state: Arc<AppState>) -> Router {
 #[allow(dead_code)]
 struct MobileTerminalTicket {
     kind: TerminalTicketKind,
+    ml_dsa_65: terminal_proof::Observation,
     ticket_id: String,
     secret_hash: String,
     user_id: String,
@@ -317,6 +318,10 @@ struct MobileTerminalAuthFrame {
     device_key_id: Option<String>,
     nonce: Option<String>,
     signature: Option<String>,
+    // Parse the extension separately so malformed or duplicate optional
+    // fields cannot invalidate a V1 frame.
+    #[serde(skip)]
+    ml_dsa_65_signature: Option<String>,
     #[serde(default)]
     output_ack: bool,
 }
@@ -399,6 +404,7 @@ mod review_runs;
 mod settings;
 mod ssh_transport;
 mod terminal_files;
+mod terminal_proof;
 mod watch;
 mod web;
 mod worktrees;
@@ -9973,7 +9979,10 @@ async fn create_mobile_attach_ticket(
         &format!("/client/sessions/{}/attach-ticket", session.id),
     );
     ensure_mobile_terminal_ticket_runtime_enabled(&state)?;
+    let (parts, body) = request.into_parts();
+    let extension = terminal_proof::read(&parts.headers, body).await;
     let MobileTerminalAuthorization {
+        ml_dsa_65,
         user_id,
         device_key_id,
         ws_url,
@@ -9983,7 +9992,8 @@ async fn create_mobile_attach_ticket(
         proof_nonce_expires_at_unix,
     } = authorize_mobile_terminal_ticket_request(
         &state,
-        request.headers(),
+        &parts.headers,
+        extension,
         route_prefix.as_deref(),
         &session,
         &actor_email,
@@ -10067,10 +10077,12 @@ async fn create_mobile_attach_ticket(
     drop(active);
 
     ensure_mobile_terminal_ticket_runtime_enabled(&state)?;
+    let observation = ml_dsa_65.status();
     tickets.insert(
         ticket_id.clone(),
         MobileTerminalTicket {
             kind: TerminalTicketKind::Phone,
+            ml_dsa_65,
             ticket_id: ticket_id.clone(),
             secret_hash,
             user_id,
@@ -10086,6 +10098,8 @@ async fn create_mobile_attach_ticket(
         },
     );
 
+    drop(tickets);
+    eprintln!("mobile terminal ML-DSA-65 observation: ticket={observation}");
     Ok(Json(MobileAttachTicketResponse {
         ticket_id,
         ticket_secret,
@@ -10710,11 +10724,12 @@ fn parse_mobile_terminal_auth_message(
         Message::Close(_) => return Err("Invalid terminal auth frame"),
         _ => return Err("First terminal frame must be auth"),
     };
-    let frame: MobileTerminalAuthFrame =
+    let mut frame: MobileTerminalAuthFrame =
         serde_json::from_str(&text).map_err(|_| "Invalid terminal auth frame")?;
     if frame.frame_type.as_deref().map(str::trim) != Some("auth") {
         return Err("First terminal frame must be auth");
     }
+    frame.ml_dsa_65_signature = terminal_proof::socket_signature(&text);
     Ok(frame)
 }
 
@@ -15442,6 +15457,7 @@ fn mobile_terminal_metadata(
 }
 
 struct MobileTerminalAuthorization {
+    ml_dsa_65: terminal_proof::Observation,
     user_id: String,
     device_key_id: String,
     ws_url: String,
@@ -15454,6 +15470,7 @@ struct MobileTerminalAuthorization {
 fn authorize_mobile_terminal_ticket_request(
     state: &AppState,
     headers: &HeaderMap,
+    extension: Option<Bytes>,
     route_prefix: Option<&str>,
     session: &SessionRecord,
     actor_email: &str,
@@ -15581,6 +15598,7 @@ fn authorize_mobile_terminal_ticket_request(
     verify_mobile_terminal_p256_signature(&device_public_key, &signature, &message)?;
 
     Ok(MobileTerminalAuthorization {
+        ml_dsa_65: terminal_proof::ticket(extension, &nonce, &message),
         user_id: user_id.to_owned(),
         device_key_id,
         ws_url,
@@ -16817,6 +16835,7 @@ fn consume_terminal_ticket(
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let ticket =
         mobile_terminal_ticket_for_consume(state, &ticket_id, &ticket_secret, &device_key_id, now)?;
+    let mut socket_observation = None;
     match ticket.kind {
         TerminalTicketKind::Browser => {
             if browser_email != Some(ticket.actor_email.as_str())
@@ -16865,6 +16884,11 @@ fn consume_terminal_ticket(
                 &nonce,
             );
             verify_mobile_terminal_p256_signature(&device_public_key, &signature, &message)?;
+            socket_observation = Some(
+                ticket
+                    .ml_dsa_65
+                    .socket(frame.ml_dsa_65_signature.as_deref(), &message),
+            );
         }
     }
 
@@ -16963,6 +16987,14 @@ fn consume_terminal_ticket(
             stop: stop.clone(),
         },
     );
+    drop(active);
+    drop(tickets);
+    if let Some(status) = socket_observation {
+        eprintln!(
+            "mobile terminal ML-DSA-65 observation: ticket={} socket={status}",
+            ticket.ml_dsa_65.status()
+        );
+    }
     if ticket.kind == TerminalTicketKind::Browser {
         eprintln!(
             "browser terminal attach: email={} session={}",
@@ -23036,6 +23068,7 @@ mod tests {
             device_key_id: Some("test-device".to_owned()),
             nonce: Some(nonce.to_owned()),
             signature: Some(STANDARD.encode(signature.to_der().as_bytes())),
+            ml_dsa_65_signature: None,
             output_ack: false,
         }
     }
@@ -23066,6 +23099,7 @@ mod tests {
     fn test_mobile_terminal_ticket() -> MobileTerminalTicket {
         MobileTerminalTicket {
             kind: TerminalTicketKind::Phone,
+            ml_dsa_65: Default::default(),
             ticket_id: "att_test".to_owned(),
             secret_hash: "secret-hash".to_owned(),
             user_id: "local_bypass".to_owned(),
@@ -30133,6 +30167,7 @@ esc to cancel                                                 accept-edits · Ge
     }
 
     include!("http/browser_terminal_tests.rs");
+    include!("http/terminal_proof_tests.rs");
     include!("http/plain_terminal_tests.rs");
     include!("http/ssh_transport_tests.rs");
     include!("http/public_host_tests.rs");
