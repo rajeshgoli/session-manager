@@ -10,7 +10,7 @@
 # Steps (all idempotent):
 #   1. Create the `studio-ssh` cloudflared tunnel (if absent) + write its config.yml.
 #   2. Route DNS studio-ssh.rajeshgo.li -> the tunnel.
-#   3. Generate a dedicated ed25519 host key + write the key-only, loopback sshd_config.
+#   3. Generate a dedicated hybrid SSH host key + write the key-only, loopback sshd_config.
 #   4. Write both LaunchAgent plists (sshd + tunnel).
 #   5. Bootout (if loaded) + disable both agents  => default OFF.
 #
@@ -18,6 +18,7 @@
 #   scripts/setup_studio_ssh.sh            # real run (orchestrator runs this)
 #   scripts/setup_studio_ssh.sh --local-only # upgrade sshd/plists without DNS or toggle changes
 #   scripts/setup_studio_ssh.sh --dry-run  # print every action, touch nothing outward-facing
+#   scripts/setup_studio_ssh.sh --sshd-assets-only --hybrid-only  # retire legacy algorithms once all devices have migrated
 #   scripts/setup_studio_ssh.sh --sshd-assets-only   # only step 3 (local sshd assets); used for verification
 #
 # Test/override env vars (all default to the frozen spec constants; the orchestrator's
@@ -56,7 +57,8 @@ LA_DIR="${STUDIO_SSH_LA_DIR:-${HOME}/Library/LaunchAgents}"
 CF_DIR="${REPO_DIR}/.local/studio-ssh/cloudflared"
 CF_CONFIG="${CF_DIR}/config.yml"
 
-HOST_KEY="${ASSETS_DIR}/ssh_host_ed25519_key"
+HOST_KEY="${ASSETS_DIR}/ssh_host_mldsa44_ed25519_key"
+LEGACY_HOST_KEY="${ASSETS_DIR}/ssh_host_ed25519_key"
 SSHD_CONFIG="${ASSETS_DIR}/sshd_config"
 SSHD_PID="${ASSETS_DIR}/sshd.pid"
 
@@ -65,6 +67,7 @@ TUNNEL_PLIST="${LA_DIR}/${TUNNEL_LABEL}.plist"
 
 DRY_RUN=0
 SSHD_ASSETS_ONLY=0
+HYBRID_ONLY=0
 LOCAL_ONLY=0
 
 # ---------------------------------------------------------------------------
@@ -197,27 +200,51 @@ setup_sshd_assets() {
   step "Step 3: dedicated sshd assets in ${ASSETS_DIR}"
   mkdirp "${ASSETS_DIR}"
 
+  # Keep an existing host identity available during a staged upgrade. A rerun
+  # must never re-enable an identity that has already been retired.
+  local algorithms="ssh-mldsa44-ed25519" legacy_host="" candidate="${SSHD_CONFIG}"
+  if [[ "${HYBRID_ONLY}" -eq 0 && -f "${LEGACY_HOST_KEY}" ]] &&
+     { [[ ! -f "${SSHD_CONFIG}" ]] || grep -Fxq "HostKey ${LEGACY_HOST_KEY}" "${SSHD_CONFIG}"; }; then
+    algorithms+=",ssh-ed25519"
+    legacy_host="HostKey ${LEGACY_HOST_KEY}"
+  fi
+  if [[ -z "$legacy_host" && -e "${AUTHORIZED_KEYS}" ]]; then
+    awk '!/^[[:space:]]*(#|$)/ && $1 != "ssh-mldsa44-ed25519" && !($1 == "restrict,pty" && $2 == "ssh-mldsa44-ed25519") { exit 1 }' "${AUTHORIZED_KEYS}" || {
+      warn "Migrate and revoke all non-hybrid device keys before switching to hybrid-only SSH."
+      return 1
+    }
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log "[dry-run] ssh-keygen -t ed25519 -f ${HOST_KEY} -N '' (if absent)"
+    log "[dry-run] ssh-keygen -t mldsa44-ed25519 -f ${HOST_KEY} -N '' (if absent)"
   else
     if [[ -f "${HOST_KEY}" ]]; then
       log "Host key already exists: ${HOST_KEY}"
     else
-      /usr/bin/ssh-keygen -t ed25519 -f "${HOST_KEY}" -N "" -C "studio-ssh-host" >/dev/null
+      /usr/bin/ssh-keygen -t mldsa44-ed25519 -f "${HOST_KEY}" -N "" -C "studio-ssh-host" >/dev/null
       log "Generated host key: ${HOST_KEY}"
     fi
-    chmod 600 "${HOST_KEY}" 2>/dev/null || true
+    chmod 600 "${HOST_KEY}"
+    # The authenticated route response supplies the public host key to Termux.
+    local public_key
+    public_key=$(/usr/bin/ssh-keygen -y -P '' -f "${HOST_KEY}")
+    [[ "$public_key" == ssh-mldsa44-ed25519\ * ]] || { warn "Unexpected host key type"; return 1; }
+    printf '%s\n' "$public_key" > "${HOST_KEY}.pub"
   fi
 
   if [[ "${DRY_RUN}" -eq 0 ]]; then
     mkdir -p "$(dirname "${AUTHORIZED_KEYS}")"
     touch "${AUTHORIZED_KEYS}"
     chmod 600 "${AUTHORIZED_KEYS}"
+    candidate=$(mktemp "${SSHD_CONFIG}.XXXXXX")
   fi
-  write_file "${SSHD_CONFIG}" <<EOF
+  write_file "$candidate" <<EOF
 Port ${SSHD_PORT}
 ListenAddress 127.0.0.1
 HostKey ${HOST_KEY}
+${legacy_host}
+KexAlgorithms mlkem768x25519-sha256
+HostKeyAlgorithms ${algorithms}
+PubkeyAcceptedAlgorithms ${algorithms}
 PidFile ${SSHD_PID}
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -231,6 +258,14 @@ SetEnv PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 LogLevel VERBOSE
 LogVerbose auth.c:auth_log():*
 EOF
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    if ! "${SSHD_BIN}" -t -f "$candidate"; then
+      rm -f -- "$candidate"
+      warn "SSH configuration validation failed. Keeping the previous configuration."
+      return 1
+    fi
+    mv -f -- "$candidate" "${SSHD_CONFIG}"
+  fi
   log "Wrote ${SSHD_CONFIG}"
 }
 
@@ -379,6 +414,7 @@ main() {
     case "$1" in
       --dry-run)          DRY_RUN=1 ;;
       --sshd-assets-only) SSHD_ASSETS_ONLY=1 ;;
+      --hybrid-only) HYBRID_ONLY=1 ;;
       --local-only)       LOCAL_ONLY=1 ;;
       -h|--help)          usage; exit 0 ;;
       *) warn "Unknown argument: $1"; usage; exit 2 ;;
@@ -400,7 +436,7 @@ main() {
     setup_sshd_assets
     setup_plists
     log "Local sshd assets installed; tunnel plist, credentials, DNS and switch state are unchanged."
-    log "Offer to import existing Ed25519 keys: GET /devices/imported/ssh-keys."
+    log "Preview eligible SSH device keys: GET /devices/imported/ssh-keys."
     log 'Accept with POST /devices/imported/ssh-keys {"import_authorized_keys":true}.'
     exit 0
   fi

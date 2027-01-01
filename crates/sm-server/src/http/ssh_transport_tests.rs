@@ -6,6 +6,51 @@ fn plain_ssh_key() -> String {
 }
 
 #[tokio::test]
+async fn plain_terminal_hybrid_ssh_registration_and_host_pin() {
+    use base64::Engine;
+    let (state, _tmux) = plain_test_state();
+    let cfg = &state.config.external_access.studio_ssh;
+    let assets = expand_home(&cfg.assets_dir);
+    fs::create_dir_all(&assets).unwrap();
+    let host = assets.join("ssh_host_mldsa44_ed25519_key");
+    let kind = crate::device_ssh::HYBRID_KEY_TYPE;
+    let key = |value: u8| {
+        let mut wire = (kind.len() as u32).to_be_bytes().to_vec();
+        wire.extend(kind.as_bytes());
+        wire.extend(1344_u32.to_be_bytes());
+        wire.extend([value; 1344]);
+        format!("{kind} {}", base64::engine::general_purpose::STANDARD.encode(wire))
+    };
+    let host_key = key(1);
+    let client = key(2);
+    let legacy = expand_home(&cfg.legacy_authorized_keys_file);
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, format!("{}\n{client}\n", plain_ssh_key())).unwrap();
+    assert!(ssh_transport::hybrid_host_key(&state).is_none());
+    fs::write(assets.join("sshd_config"), format!("HostKey {}\nPubkeyAcceptedAlgorithms {kind}\n", host.display())).unwrap();
+    fs::write(host.with_extension("pub"), format!("{host_key} local-comment\n")).unwrap();
+    let path = "/devices/imported/ssh-keys";
+    let (status, preview) = plain_call(&state, Method::GET, path, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["hybrid_only"], true);
+    assert_eq!(preview["import_candidates"], json!([client]));
+    let (status, _) = plain_call(&state, Method::POST, path, json!({"public_key":plain_ssh_key()})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = plain_call(&state, Method::POST, path, json!({"import_authorized_keys":true})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fs::read_to_string(expand_home(&cfg.device_keys_file)).unwrap(), format!("restrict,pty {client}\n"));
+    // Routing only needs the terminal record, not an interactive prompt.
+    let (status, created) = plain_call(&state, Method::POST, "/terminals", json!({"cwd":"/tmp"})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap();
+    let (status, route) = plain_call(&state, Method::POST, &format!("/terminals/{id}/route"), json!({"where":"home"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(route["ssh_host_key"], host_key);
+    fs::write(host.with_extension("pub"), plain_ssh_key()).unwrap();
+    assert!(ssh_transport::hybrid_host_key(&state).is_none());
+}
+
+#[tokio::test]
 async fn plain_terminal_ssh_key_import_projection_revocation_and_disabled_routes() {
     let (state,_tmux) = plain_test_state();
     let cfg = &state.config.external_access.studio_ssh;

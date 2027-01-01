@@ -89,6 +89,7 @@ data class WatchUiState(
     val studioSshError: String? = null,
     val terminal: TerminalUiState? = null,
     val shellSetupId: String? = null,
+    val shellHasExistingKey: Boolean = false,
     val shellAttachStatus: String? = null,
     val shellAttachError: String? = null,
     val lastSync: String? = null,
@@ -106,6 +107,7 @@ class WatchViewModel(application: Application, private val savedState: androidx.
     private val settingsRepository = SettingsRepository(application)
     private val sessionRepository = SessionManagerRepository(settingsRepository)
     private val deviceKeyManager = DeviceKeyManager(application)
+    private val termuxSetup = application.getSharedPreferences("termux-setup", android.content.Context.MODE_PRIVATE)
     private var refreshJob: Job? = null
     private val whatRequestJobs = mutableMapOf<String, Job>()
     // Bumped on every Studio SSH toggle so status reads that began before the
@@ -525,8 +527,10 @@ class WatchViewModel(application: Application, private val savedState: androidx.
             _uiState.value = _uiState.value.copy(shellAttachStatus = "Checking Termux setup…", shellAttachError = null)
             try {
                 val keys = sessionRepository.deviceSshKeys(settingsRepository.serverUrl.first(), settingsRepository.accessToken.first(), deviceKeyManager.deviceKeyId())
-                if (keys.none { it.revokedAt == null }) {
-                    _uiState.value = _uiState.value.copy(shellSetupId = id)
+                val configured = termuxSetup.getString("configuredFingerprint", null)
+                val active = keys.filter { it.revokedAt == null }
+                if (active.none { it.fingerprint == configured }) {
+                    _uiState.value = _uiState.value.copy(shellSetupId = id, shellHasExistingKey = active.isNotEmpty())
                 } else attachPlainTerminal(id)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { _uiState.value = _uiState.value.copy(shellAttachError = error.message ?: "Could not open Termux") }
@@ -537,6 +541,19 @@ class WatchViewModel(application: Application, private val savedState: androidx.
     fun dismissShellSetup() { _uiState.value = _uiState.value.copy(shellSetupId = null, shellAttachError = null) }
     fun dismissShellError() { _uiState.value = _uiState.value.copy(shellAttachError = null) }
 
+    fun useExistingShellKey() {
+        val id = _uiState.value.shellSetupId ?: return
+        if (!_uiState.value.shellHasExistingKey || _uiState.value.shellAttachStatus != null) return
+        dismissShellSetup()
+        viewModelScope.launch {
+            try {
+                attachPlainTerminal(id)
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { _uiState.value = _uiState.value.copy(shellAttachError = error.message ?: "Could not open Termux") }
+            finally { _uiState.value = _uiState.value.copy(shellAttachStatus = null) }
+        }
+    }
+
     fun setupTermuxShell() {
         val id = _uiState.value.shellSetupId ?: return
         if (_uiState.value.shellAttachStatus != null) return
@@ -546,8 +563,20 @@ class WatchViewModel(application: Application, private val savedState: androidx.
                 val base = settingsRepository.serverUrl.first()
                 val token = settingsRepository.accessToken.first()
                 val home = sessionRepository.plainTerminalRoute(base, token, id, "home")
-                val stdout = li.rajeshgo.sm.util.TermuxCommandResultReceiver.run(getApplication(), li.rajeshgo.sm.util.termuxShellSetupScript(home))
-                sessionRepository.registerDeviceSshKey(base, token, deviceKeyManager.deviceKeyId(), li.rajeshgo.sm.util.termuxPublicKey(stdout))
+                val stdout = li.rajeshgo.sm.util.TermuxCommandResultReceiver.run(
+                    getApplication(), li.rajeshgo.sm.util.termuxPrepareKeyScript(home),
+                )
+                val key = li.rajeshgo.sm.util.termuxPublicKey(stdout)
+                val fingerprint = li.rajeshgo.sm.util.termuxFingerprint(key)
+                val device = deviceKeyManager.deviceKeyId()
+                val previous = sessionRepository.deviceSshKeys(base, token, device).find { it.fingerprint == fingerprint }
+                check(previous?.revokedAt == null) { "This Termux key was revoked. Move it aside in Termux before creating a replacement." }
+                if (previous == null) sessionRepository.registerDeviceSshKey(base, token, device, key)
+                // Change routes only after the public key is accepted. A failed setup stays retryable.
+                li.rajeshgo.sm.util.TermuxCommandResultReceiver.run(
+                    getApplication(), li.rajeshgo.sm.util.termuxShellSetupScript(home, key),
+                )
+                termuxSetup.edit().putString("configuredFingerprint", fingerprint).apply()
                 _uiState.value = _uiState.value.copy(shellSetupId = null)
                 attachPlainTerminal(id, home)
             } catch (error: CancellationException) { throw error }

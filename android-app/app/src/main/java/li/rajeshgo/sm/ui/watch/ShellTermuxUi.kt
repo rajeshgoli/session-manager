@@ -17,7 +17,7 @@ import li.rajeshgo.sm.ui.theme.TextMuted
 import li.rajeshgo.sm.ui.theme.TextSecondary
 
 @Composable
-fun ShellTermuxDialogs(state: WatchUiState, setup: () -> Unit, dismiss: () -> Unit, dismissError: () -> Unit) {
+fun ShellTermuxDialogs(state: WatchUiState, setup: () -> Unit, dismiss: () -> Unit, dismissError: () -> Unit, useExisting: () -> Unit) {
     val context = LocalContext.current
     var permissionDenied by remember { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -25,10 +25,13 @@ fun ShellTermuxDialogs(state: WatchUiState, setup: () -> Unit, dismiss: () -> Un
     }
     if (state.shellSetupId != null) AlertDialog(
         onDismissRequest = { if (state.shellAttachStatus == null) dismiss() },
-        title = { Text("Set up Termux for shells") },
+        title = { Text(if (state.shellHasExistingKey) "Upgrade Termux SSH" else "Set up Termux for shells") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Open Termux once and run: pkg install openssh cloudflared\n\nSet allow-external-apps=true in ~/.termux/termux.properties.")
-            Text("Setup keeps your SSH private key in Termux, registers its public key with this phone, and adds studio-lan and studio-away to your SSH config.")
+            Text("Setup creates a separate hybrid SSH key in Termux, registers only its public key and checks the server identity on both routes. Your old key stays in place.")
+            if (state.shellHasExistingKey) {
+                TextButton(enabled = state.shellAttachStatus == null, onClick = useExisting) { Text("Use current setup") }
+            }
             if (permissionDenied) Text("Allow Run commands in Termux in Android Settings → Apps → Session Manager → Permissions.", color = MaterialTheme.colorScheme.error)
             state.shellAttachStatus?.let { Text(it) }
             state.shellAttachError?.let { Text(it, color = MaterialTheme.colorScheme.error) }

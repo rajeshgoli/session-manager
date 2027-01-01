@@ -427,6 +427,7 @@ pub(super) async fn route(
         Ok(
             json!({"ssh_host":host,"ssh_port":port,"ssh_user":user,"tmux_session":t.tmux_session,
             "tmux_socket_name":runtime.socket_name(),
+            "ssh_host_key":ssh_transport::hybrid_host_key(&state),
             "lan_probe_url":format!("https://{}:{}/client/terminal/probe", state.config.terminal_direct.lan.hostname, state.config.terminal_direct.lan.port),
             "server_instance":state.server_instance,
             "command":format!("ssh -t{port_flag} {target} tmux{socket} attach-session -t {}",t.tmux_session)}),

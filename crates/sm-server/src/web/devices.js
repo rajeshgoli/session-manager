@@ -63,7 +63,7 @@ export function DevicesList() {
 }
 
 
-/** SSH private keys stay on the device; Settings only accepts public Ed25519 keys. */
+/** SSH private keys stay on the device; The server advertises when legacy enrollment is closed. */
 function DeviceSshKeys({ device }) {
   const base = `/devices/${encodeURIComponent(device.device_key_id)}/ssh-keys`;
   const [data, error, reload] = usePoll(() => api(base), 30000, [base]);
@@ -72,6 +72,7 @@ function DeviceSshKeys({ device }) {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState('');
   const keys = (data?.keys || []).filter(key => key.revoked_at == null);
+  const hybridOnly = data?.hybrid_only === true;
   const write = async (path, method, body) => {
     setBusy(true); setFailure('');
     try {
@@ -83,8 +84,11 @@ function DeviceSshKeys({ device }) {
   };
   const add = () => {
     const publicKey = draft.trim();
-    if (!/^ssh-ed25519\s+\S+(?:\s+[^\r\n]+)?$/.test(publicKey)) {
-      setFailure('Paste one Ed25519 public key beginning with ssh-ed25519.'); return;
+    const hybrid = /^ssh-mldsa44-ed25519[ \t]+\S+(?:[ \t]+[^\r\n]+)?$/.test(publicKey);
+    const legacy = /^ssh-ed25519[ \t]+\S+(?:[ \t]+[^\r\n]+)?$/.test(publicKey);
+    if (!hybrid && (hybridOnly || !legacy)) {
+      setFailure(hybridOnly ? 'Paste one hybrid public key beginning with ssh-mldsa44-ed25519.'
+        : 'Paste one public key beginning with ssh-mldsa44-ed25519 or ssh-ed25519.'); return;
     }
     write(base, 'POST', { public_key: publicKey });
   };
@@ -95,12 +99,13 @@ function DeviceSshKeys({ device }) {
       <button type="button" class="btn sm" onClick=${reload}>Retry</button></p>` : null}
     ${data && !keys.length ? html`<p class="sub">No SSH keys.</p>` : null}
     <ul>${keys.map(key => html`<li key=${key.fingerprint}>
+      <span>${key.public_key?.startsWith('ssh-mldsa44-ed25519 ') ? 'Hybrid' : 'Ed25519'}</span>
       <code>${key.fingerprint}</code>
       <button type="button" class="btn sm danger" disabled=${busy}
         aria-label=${`Remove SSH key ${key.fingerprint}`} onClick=${() => write(`${base}/${encodeURIComponent(key.fingerprint)}`, 'DELETE')}>Remove</button>
     </li>`)}</ul>
-    ${adding ? html`<label class="device-ssh-paste">Ed25519 public key
-      <textarea class="inp mono" rows="3" placeholder="ssh-ed25519 AAAA… device" value=${draft} disabled=${busy}
+    ${adding ? html`<label class="device-ssh-paste">${hybridOnly ? 'Hybrid SSH public key' : 'SSH public key'}
+      <textarea class="inp mono" rows="3" placeholder="ssh-mldsa44-ed25519 AAAA… device" value=${draft} disabled=${busy}
         onInput=${e => setDraft(e.target.value)} /></label>
       <div class="row"><button type="button" class="btn sm" disabled=${busy || !draft.trim()} onClick=${add}>${busy ? 'Adding…' : 'Save key'}</button>
         <button type="button" class="btn sm" disabled=${busy} onClick=${() => { setAdding(false); setFailure(''); }}>Cancel</button></div>`

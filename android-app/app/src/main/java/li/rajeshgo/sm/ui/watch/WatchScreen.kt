@@ -554,7 +554,7 @@ fun WatchScreen(
                 }
             }
         }
-        ShellTermuxDialogs(state, viewModel::setupTermuxShell, viewModel::dismissShellSetup, viewModel::dismissShellError)
+        ShellTermuxDialogs(state, viewModel::setupTermuxShell, viewModel::dismissShellSetup, viewModel::dismissShellError, viewModel::useExistingShellKey)
         state.terminal?.let { terminal ->
             MobileTerminalOverlay(
                 terminal = terminal,
