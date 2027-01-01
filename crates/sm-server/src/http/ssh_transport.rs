@@ -163,6 +163,62 @@ fn validate_device(state: &AppState, id: &str) -> Result<(), ApiError> {
     })
 }
 
+// Read only the explicit settings written by setup_studio_ssh.sh. Until an
+// existing installation is upgraded it can continue using its original keys.
+fn daemon_config(state: &AppState) -> anyhow::Result<String> {
+    let path = expand_home(&state.config.external_access.studio_ssh.assets_dir).join("sshd_config");
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        other => Ok(other?),
+    }
+}
+
+fn hybrid_only(state: &AppState) -> anyhow::Result<bool> {
+    Ok(daemon_config(state)?.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("PubkeyAcceptedAlgorithms"))
+            && words.next() == Some(device_ssh::HYBRID_KEY_TYPE)
+    }))
+}
+
+/// Supply the public host identity on the authenticated route. Clients pin it
+/// for both network paths instead of accepting an unknown key on first use.
+pub(super) fn hybrid_host_key(state: &AppState) -> Option<String> {
+    let dir = expand_home(&state.config.external_access.studio_ssh.assets_dir);
+    let host = dir.join("ssh_host_mldsa44_ed25519_key");
+    let enabled = format!("HostKey {}", host.display());
+    if !daemon_config(state)
+        .ok()?
+        .lines()
+        .any(|s| s.trim() == enabled)
+    {
+        return None;
+    }
+    let public = std::fs::read_to_string(host.with_extension("pub")).ok()?;
+    let (_, key) = device_ssh::parse(public.trim()).ok()?;
+    let mut words = key.split_whitespace();
+    if words.next()? != device_ssh::HYBRID_KEY_TYPE {
+        return None;
+    }
+    Some(format!("{} {}", device_ssh::HYBRID_KEY_TYPE, words.next()?))
+}
+
+fn import_candidates(state: &AppState, strict: bool) -> anyhow::Result<Vec<String>> {
+    let mut keys = transport::migration_candidates(&expand_home(
+        &state
+            .config
+            .external_access
+            .studio_ssh
+            .legacy_authorized_keys_file,
+    ))?;
+    if strict {
+        keys.retain(|k| k.split_whitespace().next() == Some(device_ssh::HYBRID_KEY_TYPE));
+    }
+    Ok(keys)
+}
+
 pub(super) async fn list(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -175,18 +231,15 @@ pub(super) async fn list(
             .into_iter()
             .filter(|k| k.device_id == id)
             .collect();
+        let strict = hybrid_only(state)?;
         let migration = if id == "imported" {
-            transport::migration_candidates(&expand_home(
-                &state
-                    .config
-                    .external_access
-                    .studio_ssh
-                    .legacy_authorized_keys_file,
-            ))?
+            import_candidates(state, strict)?
         } else {
             Vec::new()
         };
-        Ok(Json(json!({"keys":keys,"import_candidates":migration})))
+        Ok(Json(
+            json!({"keys":keys,"import_candidates":migration,"hybrid_only":strict}),
+        ))
     })
     .await
 }
@@ -203,14 +256,9 @@ pub(super) async fn add(
         let _gate = state.ssh_key_gate.lock().unwrap_or_else(|p| p.into_inner());
         plain_terminals::enabled(state)?;
         validate_device(state, &id)?;
+        let strict = hybrid_only(state)?;
         let public_keys = if id == "imported" && payload["import_authorized_keys"] == true {
-            transport::migration_candidates(&expand_home(
-                &state
-                    .config
-                    .external_access
-                    .studio_ssh
-                    .legacy_authorized_keys_file,
-            ))?
+            import_candidates(state, strict)?
         } else {
             vec![payload["public_key"]
                 .as_str()
@@ -222,6 +270,12 @@ pub(super) async fn add(
         };
         let mut added = Vec::new();
         for public_key in public_keys {
+            if strict && public_key.split_whitespace().next() != Some(device_ssh::HYBRID_KEY_TYPE) {
+                return Err(ApiError::Status {
+                    status: StatusCode::BAD_REQUEST,
+                    detail: "This server requires an ssh-mldsa44-ed25519 public key".into(),
+                });
+            }
             added.push(
                 keys(state)
                     .add(&id, &public_key)

@@ -96,7 +96,7 @@ async function setup(browser, { width = 1440, home = false, failDirect = false, 
     if (/^\/devices\/macbook\/ssh-keys/.test(path)) {
       if (req.method() === 'POST') state.keys.push({ fingerprint: 'SHA256:new', public_key: req.postDataJSON().public_key });
       if (req.method() === 'DELETE') state.keys = state.keys.filter(k => k.fingerprint !== decodeURIComponent(path.split('/').at(-1)));
-      return json({ keys: state.keys });
+      return json({ keys: state.keys, hybrid_only: state.hybridOnly === true });
     }
     return json({});
   });
@@ -264,7 +264,7 @@ test('Agent New shell here follows Clone, reports cap, then opens shell from tha
 test('New agent Terminal requests only folder; Settings save limits and manage device keys', async () => {
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
-    const { page, requests, errors } = await setup(browser);
+    const { page, requests, state, errors } = await setup(browser);
     await page.goto(`${ORIGIN}/`);
     // Desktop home redirects after watch loads; use the persistent sidebar action.
     await page.waitForURL('**/terminal/*');
@@ -286,6 +286,7 @@ test('New agent Terminal requests only folder; Settings save limits and manage d
     assert.equal(await page.getByRole('spinbutton', { name: 'Close unused SSH tunnel after (minutes)', exact: true }).getAttribute('max'), '120');
     await page.getByRole('switch', { name: 'Enable plain shells', exact: true }).click();
     await page.waitForFunction(() => document.body.textContent.includes('Saved'));
+    state.hybridOnly = true;
     await page.goto(`${ORIGIN}/settings#devices-access`);
     const keys = page.getByRole('region', { name: 'SSH keys for MacBook', exact: true });
     await keys.getByText('SHA256:abc+/=', { exact: true }).waitFor();
@@ -293,10 +294,14 @@ test('New agent Terminal requests only folder; Settings save limits and manage d
     await keys.getByRole('button', { name: 'Add key', exact: true }).click();
     await keys.getByRole('textbox').fill('ssh-rsa not-supported');
     await keys.getByRole('button', { name: 'Save key', exact: true }).click();
-    await keys.getByText('Paste one Ed25519 public key beginning with ssh-ed25519.').waitFor();
-    await keys.getByRole('textbox').fill('ssh-ed25519 AAAA test-device');
+    await keys.getByText('Paste one hybrid public key beginning with ssh-mldsa44-ed25519.').waitFor();
+    await keys.getByRole('textbox').fill('ssh-ed25519 AAAA old-device');
+    await keys.getByRole('button', { name: 'Save key', exact: true }).click();
+    assert.ok(!requests.some(r => r.path.endsWith('/ssh-keys') && r.method === 'POST'));
+    await keys.getByRole('textbox').fill('ssh-mldsa44-ed25519 AAAA test-device');
     await keys.getByRole('button', { name: 'Save key', exact: true }).click();
     await keys.getByText('SHA256:new', { exact: true }).waitFor();
+    await keys.getByText('Hybrid', { exact: true }).waitFor();
     await keys.getByRole('button', { name: 'Remove SSH key SHA256:abc+/=', exact: true }).click();
     await keys.getByText('SHA256:abc+/=', { exact: true }).waitFor({ state: 'detached' });
     assert.ok(requests.some(r => r.path === '/devices/macbook/ssh-keys/SHA256%3Aabc%2B%2F%3D' && r.method === 'DELETE'));

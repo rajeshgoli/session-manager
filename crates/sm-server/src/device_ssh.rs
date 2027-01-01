@@ -27,27 +27,35 @@ pub struct Key {
     pub revoked_at: Option<String>,
 }
 
+pub const HYBRID_KEY_TYPE: &str = "ssh-mldsa44-ed25519";
+const LEGACY_KEY_TYPE: &str = "ssh-ed25519";
+
 /// Reject options, multiple lines and malformed SSH wire encodings, even if base64 is valid.
 pub fn parse(public_key: &str) -> Result<(String, String)> {
     ensure!(
         public_key.len() <= 4096 && !public_key.contains(['\n', '\r', '\0']),
-        "Expected one Ed25519 public key without options"
+        "Expected one SSH public key without options"
     );
     let mut words = public_key.split_whitespace();
-    ensure!(
-        words.next() == Some("ssh-ed25519"),
-        "Only Ed25519 public keys without options are accepted"
-    );
+    let kind = words.next().context("Missing key type")?;
+    // OpenSSH encodes the hybrid public key as a single SSH string
+    // containing the 1312-byte ML-DSA-44 and 32-byte Ed25519 public keys.
+    let key_len: u32 = match kind {
+        HYBRID_KEY_TYPE => 1312 + 32,
+        LEGACY_KEY_TYPE => 32,
+        _ => bail!("Expected ssh-mldsa44-ed25519 or ssh-ed25519 without options"),
+    };
     let encoded = words.next().context("Missing public key")?;
     let wire = STANDARD
         .decode(encoded)
         .or_else(|_| STANDARD_NO_PAD.decode(encoded))?;
+    let name_end = 4 + kind.len();
     ensure!(
-        wire.len() == 51
-            && wire[..4] == 11_u32.to_be_bytes()
-            && &wire[4..15] == b"ssh-ed25519"
-            && wire[15..19] == 32_u32.to_be_bytes(),
-        "Invalid Ed25519 public key"
+        wire.len() == name_end + 4 + key_len as usize
+            && wire[..4] == (kind.len() as u32).to_be_bytes()
+            && &wire[4..name_end] == kind.as_bytes()
+            && wire[name_end..name_end + 4] == key_len.to_be_bytes(),
+        "Invalid {kind} public key"
     );
     let comment = words.collect::<Vec<_>>().join(" ");
     ensure!(
@@ -55,7 +63,7 @@ pub fn parse(public_key: &str) -> Result<(String, String)> {
         "Invalid key comment"
     );
     let canonical = format!(
-        "ssh-ed25519 {}{}",
+        "{kind} {}{}",
         STANDARD.encode(&wire),
         if comment.is_empty() {
             String::new()
@@ -172,6 +180,33 @@ pub(crate) fn atomic_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hybrid_wire_checks_type_both_lengths_and_exact_end() {
+        let mut wire = (HYBRID_KEY_TYPE.len() as u32).to_be_bytes().to_vec();
+        wire.extend(HYBRID_KEY_TYPE.as_bytes());
+        wire.extend(1344_u32.to_be_bytes());
+        wire.extend([7; 1344]);
+        let line = |bytes: &[u8]| format!("{HYBRID_KEY_TYPE} {} phone", STANDARD.encode(bytes));
+        let key = line(&wire);
+        let (fp, canonical) = parse(&key).unwrap();
+        assert_eq!(canonical, key);
+        assert_eq!(
+            fp,
+            format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(&wire)))
+        );
+        assert!(parse(&key.replacen(HYBRID_KEY_TYPE, LEGACY_KEY_TYPE, 1)).is_err());
+        assert!(parse(&format!("restrict {key}")).is_err());
+        assert!(parse(&format!("{key}\n{key}")).is_err());
+        assert!(parse(&line(&wire[..wire.len() - 1])).is_err());
+        for index in [3, 4, 4 + HYBRID_KEY_TYPE.len() + 3] {
+            let mut invalid = wire.clone();
+            invalid[index] ^= 1;
+            assert!(parse(&line(&invalid)).is_err());
+        }
+        wire.push(0);
+        assert!(parse(&line(&wire)).is_err());
+    }
+
     #[test]
     fn ed25519_wire_validation_and_canonical_fingerprint() {
         let mut wire = Vec::from(11_u32.to_be_bytes());

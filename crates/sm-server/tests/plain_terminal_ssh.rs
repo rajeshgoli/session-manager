@@ -55,7 +55,7 @@ impl Fixture {
     }
     fn key(&self, name: &str) -> String {
         assert!(Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"])
+            .args(["-q", "-t", "mldsa44-ed25519", "-N", "", "-C", name, "-f"])
             .arg(self.dir.join(name))
             .status()
             .unwrap()
@@ -71,9 +71,22 @@ impl Fixture {
             "-o",
             "BatchMode=yes",
             "-o",
-            "StrictHostKeyChecking=no",
+            "StrictHostKeyChecking=yes",
             "-o",
-            "UserKnownHostsFile=/dev/null",
+            "HostKeyAlias=sm-hybrid-fixture",
+            "-o",
+            "IdentityAgent=none",
+            "-o",
+            "HostKeyAlgorithms=ssh-mldsa44-ed25519",
+            "-o",
+            "PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519",
+            "-o",
+            "KexAlgorithms=mlkem768x25519-sha256",
+            "-o",
+            &format!(
+                "UserKnownHostsFile={}",
+                self.dir.join("known_hosts").display()
+            ),
             "-o",
             "IdentitiesOnly=yes",
             "-o",
@@ -93,6 +106,56 @@ impl Fixture {
 }
 
 #[test]
+fn hybrid_installer_preserves_access_during_migration_and_does_not_reenable_old_keys() {
+    let f = Fixture::new();
+    let legacy = f.dir.join("ssh_host_ed25519_key");
+    assert!(Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&legacy)
+        .status()
+        .unwrap()
+        .success());
+    let config = f.dir.join("sshd_config");
+    let keys = f.dir.join("device_keys");
+    let legacy_line = format!("HostKey {}", legacy.display());
+    fs::write(&config, format!("{legacy_line}\n")).unwrap();
+    fs::copy(legacy.with_extension("pub"), &keys).unwrap();
+    let setup = |strict: bool| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/setup_studio_ssh.sh"),
+        )
+        .arg("--sshd-assets-only")
+        .env("STUDIO_SSH_ASSETS_DIR", &f.dir)
+        .env("STUDIO_SSH_AUTHORIZED_KEYS", &keys)
+        .env("STUDIO_SSH_PORT", f.port.to_string());
+        if strict {
+            cmd.arg("--hybrid-only");
+        }
+        cmd.output().unwrap().status.success()
+    };
+    assert!(setup(false));
+    let staged = fs::read_to_string(&config).unwrap();
+    assert!(staged.contains(&legacy_line));
+    assert!(staged.contains("PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519,ssh-ed25519"));
+    let host = f.dir.join("ssh_host_mldsa44_ed25519_key.pub");
+    let pin = fs::read(&host).unwrap();
+    assert!(!setup(true));
+    assert_eq!(staged, fs::read_to_string(&config).unwrap());
+    fs::write(&keys, format!("restrict,pty {}\n", f.key("new_device"))).unwrap();
+    assert!(setup(true));
+    assert!(setup(false));
+    let strict = fs::read_to_string(config).unwrap();
+    assert!(strict.contains("PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519\n"));
+    assert!(!strict.contains(&legacy_line));
+    assert_eq!(fs::read(host).unwrap(), pin);
+    assert!(
+        legacy.exists(),
+        "installer must never delete existing private keys"
+    );
+}
+
+#[test]
 fn device_keys_real_sshd_selective_revocation_restart_and_linger() {
     let mut f = Fixture::new();
     let a = f.key("phone");
@@ -107,6 +170,18 @@ fn device_keys_real_sshd_selective_revocation_restart_and_linger() {
     let store = Store::new(f.dir.join("usage.db"));
     store.ensure_schema().unwrap();
     let a = store.add("phone", &a).unwrap();
+    let record = Command::new("ssh-keygen")
+        .args(["-l", "-f"])
+        .arg(f.dir.join("phone.pub"))
+        .output()
+        .unwrap();
+    assert!(record.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&record.stdout)
+            .split_whitespace()
+            .nth(1),
+        Some(a.fingerprint.as_str())
+    );
     store.add("laptop", &b).unwrap();
     assert!(store.add("another-device", &a.public_key).is_err());
     store
@@ -123,7 +198,7 @@ fn device_keys_real_sshd_selective_revocation_restart_and_linger() {
     assert!(fs::read_to_string(&cfg.device_keys_file)
         .unwrap()
         .lines()
-        .all(|l| l.starts_with("restrict,pty ssh-ed25519 ")));
+        .all(|l| l.starts_with("restrict,pty ssh-mldsa44-ed25519 ")));
     let installer =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/setup_studio_ssh.sh");
     assert!(Command::new("bash")
@@ -136,6 +211,12 @@ fn device_keys_real_sshd_selective_revocation_restart_and_linger() {
         .status()
         .unwrap()
         .success());
+    let host = fs::read_to_string(f.dir.join("ssh_host_mldsa44_ed25519_key.pub")).unwrap();
+    fs::write(
+        f.dir.join("known_hosts"),
+        format!("sm-hybrid-fixture {host}"),
+    )
+    .unwrap();
     let fixture_config = fs::read_to_string(f.dir.join("sshd_config"))
         .unwrap()
         .replace("AllowUsers rajesh", &format!("AllowUsers {}", f.user));

@@ -21,6 +21,7 @@ data class PlainTerminalRoute(
     @SerialName("ssh_port") val sshPort: Int,
     @SerialName("ssh_user") val sshUser: String,
     @SerialName("tmux_session") val tmuxSession: String,
+    @SerialName("ssh_host_key") val sshHostKey: String? = null,
 )
 
 @Serializable

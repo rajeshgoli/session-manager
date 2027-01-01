@@ -10,6 +10,8 @@ import li.rajeshgo.sm.ui.watch.isHiddenShell
 import li.rajeshgo.sm.ui.watch.rowFactsLine
 import li.rajeshgo.sm.ui.watch.sessionDisplayName
 import li.rajeshgo.sm.util.termuxPublicKey
+import li.rajeshgo.sm.util.termuxFingerprint
+import li.rajeshgo.sm.util.termuxPrepareKeyScript
 import li.rajeshgo.sm.util.termuxShellSetupScript
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -117,31 +119,66 @@ class PlainTerminalTest {
             val bin = dir.resolve("bin").apply { mkdirs() }
             bin.resolve("cloudflared").apply { writeText("#!/bin/sh\nexit 0\n"); setExecutable(true) }
             // Use bash -c so the temporary HOME is not replaced by a host login profile.
-            fun setup(): String {
-                val process = ProcessBuilder("/bin/bash", "-c", termuxShellSetupScript(home)).apply {
+            fun runScript(script: String, ok: Boolean = true): String {
+                val process = ProcessBuilder("/bin/bash", "-c", script).apply {
                     environment()["HOME"] = dir.path
                     environment()["PATH"] = "${bin.path}:/usr/bin:/bin"
                 }.start()
                 val stdout = process.inputStream.bufferedReader().readText()
                 val stderr = process.errorStream.bufferedReader().readText()
-                assertEquals(stderr, 0, process.waitFor())
-                return termuxPublicKey(stdout)
+                assertEquals(stderr, ok, process.waitFor() == 0)
+                return stdout
             }
-            val key = setup()
-            val privateKey = ssh.resolve("id_ed25519").readText()
-            ssh.resolve("id_ed25519.pub").delete()
-            assertEquals(key, setup())
-            assertEquals(privateKey, ssh.resolve("id_ed25519").readText())
+            val old = ssh.resolve("id_ed25519").apply { writeText("unrelated key") }
+            runScript("ssh-keygen -qt mldsa44-ed25519 -f ~/.ssh/host -N ''")
+            val host = termuxPublicKey(ssh.resolve("host.pub").readText())
+            val route = home.copy(sshHostKey = host)
+            val original = ssh.resolve("config").readText()
+            val key = termuxPublicKey(runScript(termuxPrepareKeyScript(route)))
+            assertTrue(key.startsWith("ssh-mldsa44-ed25519 "))
+            assertNotEquals(host, key)
+            assertEquals(original, ssh.resolve("config").readText())
+            runScript(termuxShellSetupScript(route, host), ok = false)
+            assertEquals(original, ssh.resolve("config").readText())
+            val install = termuxShellSetupScript(route, key)
+            runScript(install)
+            val privateKey = ssh.resolve("sm_mldsa44_ed25519")
+            val originalFingerprint = runScript("ssh-keygen -lf ~/.ssh/sm_mldsa44_ed25519.pub").split(" ")[1]
+            assertEquals(originalFingerprint, termuxFingerprint(key))
+            ssh.resolve("sm_mldsa44_ed25519.pub").delete()
+            assertEquals(key, termuxPublicKey(runScript(termuxPrepareKeyScript(route))))
+            assertTrue(privateKey.isFile)
+            runScript(install)
+            assertEquals("unrelated key", old.readText())
+            assertEquals("sm-studio-hybrid $host", ssh.resolve("sm_studio_known_hosts").readText().trim())
+            for (target in listOf("studio-lan", "studio-lan.rajeshgo.li", "studio-away")) {
+                val parameters = runScript("ssh -G -F ~/.ssh/config $target").lowercase()
+                assertTrue(parameters.contains("hostkeyalias sm-studio-hybrid"))
+                assertTrue(parameters.contains("pubkeyacceptedalgorithms ssh-mldsa44-ed25519"))
+                assertTrue(parameters.contains("hostkeyalgorithms ssh-mldsa44-ed25519"))
+                assertTrue(parameters.contains("kexalgorithms mlkem768x25519-sha256"))
+                assertTrue(parameters.contains("identityfile ~/.ssh/sm_mldsa44_ed25519"))
+            }
             val config = ssh.resolve("config").readText()
             assertEquals(1, Regex("Host studio-away").findAll(config).count())
             assertTrue(config.contains("Host other\n  HostName other.example"))
             assertTrue(config.contains("cloudflared access ssh --hostname %h"))
             assertFalse(key.contains("PRIVATE"))
+            val broken = config + "# BEGIN SM SHELLS\nHost unclosed\n"
+            ssh.resolve("config").writeText(broken)
+            runScript(install, ok = false)
+            assertEquals(broken, ssh.resolve("config").readText())
+            bin.resolve("ssh").apply { writeText("#!/bin/sh\nexit 1\n"); setExecutable(true) }
+            runScript(termuxPrepareKeyScript(route), ok = false)
+            assertEquals(broken, ssh.resolve("config").readText())
         } finally { dir.deleteRecursively() }
     }
 
     @Test fun setupRejectsUnsafeMetadataAndUnexpectedOutput() {
-        assertThrows(IllegalArgumentException::class.java) { termuxShellSetupScript(home.copy(sshUser = "a\nHost *")) }
+        assertThrows(IllegalArgumentException::class.java) { termuxPrepareKeyScript(home.copy(sshUser = "a\nHost *")) }
+        assertThrows(IllegalStateException::class.java) { termuxPrepareKeyScript(home) }
+        assertThrows(IllegalArgumentException::class.java) { termuxPrepareKeyScript(home.copy(sshHostKey = "ssh-mldsa44-ed25519 AAAA")) }
+        assertThrows(IllegalArgumentException::class.java) { termuxPublicKey("ssh-ed25519 AAAA") }
         assertThrows(IllegalArgumentException::class.java) { termuxPublicKey("ssh-rsa AAAA") }
         assertThrows(IllegalArgumentException::class.java) { termuxPublicKey("ssh-ed25519 AAAA\nextra") }
     }
